@@ -33,6 +33,7 @@ namespace ADDIN
             });
             try
             {
+                nativeModelCommandPage.RunCompletion = CompleteAddinCommand;
                 nativeModelCommandPage.Show();
                 if (nativeModelCommandPage != null && nativeModelCommandPage.IsOpen) Enabled = false;
             }
@@ -170,10 +171,23 @@ namespace ADDIN
             if (IsDisposed || Disposing || solidWorksClosing || !IsHandleCreated) return;
             // Let SOLIDWORKS finish its native AfterClose callback before
             // creating the next page and its hosted HWND.
-            BeginInvoke((Action)(() => {
-                if (!IsDisposed && !Disposing && !solidWorksClosing)
-                    OpenNativeVCutBendPage(draft, model, configuration, path, saved);
-            }));
+            deferredAddinCommandCount++;
+            try
+            {
+                BeginInvoke((Action)(() => {
+                    try
+                    {
+                        if (!IsDisposed && !Disposing && !solidWorksClosing)
+                            CompleteAddinCommand(() => OpenNativeVCutBendPage(draft, model, configuration, path, saved));
+                    }
+                    finally { deferredAddinCommandCount--; }
+                }));
+            }
+            catch
+            {
+                deferredAddinCommandCount--;
+                throw;
+            }
         }
         private bool SameVCutDraftContext(ModelDoc2 current, ModelDoc2 previous,
             string configuration, string path)

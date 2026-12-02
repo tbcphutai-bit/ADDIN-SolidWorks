@@ -29,10 +29,14 @@ namespace ADDIN.HoleManagement
         private readonly Dictionary<long, List<long>> patternSeeds = new Dictionary<long, List<long>>();
         private readonly Dictionary<long, Dictionary<long, int>> patternFaceCounts =
             new Dictionary<long, Dictionary<long, int>>();
+        private readonly HashSet<long> bodyPatterns = new HashSet<long>();
+        private readonly HashSet<long> patternHasNonHoleSeeds = new HashSet<long>();
         private readonly Dictionary<long, int> rootCounts = new Dictionary<long, int>();
         private readonly Dictionary<long, HoleGeometry> rootGeometries = new Dictionary<long, HoleGeometry>();
         private readonly Dictionary<long, HoleFamily> byFeature = new Dictionary<long, HoleFamily>();
         private readonly Dictionary<long, HashSet<HoleFamily>> patternFamilies = new Dictionary<long, HashSet<HoleFamily>>();
+        private readonly HashSet<HoleFamily> liveGeometryFamilies = new HashSet<HoleFamily>();
+        private readonly HashSet<HoleFamily> geometricHoleFamilies = new HashSet<HoleFamily>();
         private readonly List<HoleFamily> families = new List<HoleFamily>();
 
         public HoleFamilyResolver(ModelDoc2 model)
@@ -69,8 +73,10 @@ namespace ADDIN.HoleManagement
                     HoleMetadata metadata = HoleMetadataService.Read(model, pair.Value);
                     if (metadata != null)
                     {
-                        if (family.FamilyId == null) family.FamilyId = metadata.FamilyId;
-                        if (family.Label == null) family.Label = metadata.Label;
+                        if (string.IsNullOrWhiteSpace(family.FamilyId) && !string.IsNullOrWhiteSpace(metadata.FamilyId))
+                            family.FamilyId = metadata.FamilyId;
+                        if (string.IsNullOrWhiteSpace(family.Label) && !string.IsNullOrWhiteSpace(metadata.Label))
+                            family.Label = metadata.Label;
                     }
                 }
                 else if (owners.Count > 1)
@@ -81,6 +87,17 @@ namespace ADDIN.HoleManagement
                 foreach (Feature pattern in family.Patterns)
                 {
                     long id = HoleFeatureClassifier.Identity(pattern);
+                    int physicalAdded;
+                    if (!bodyPatterns.Contains(id) && geometricHoleFamilies.Contains(family) &&
+                        TryCountPatternPhysicalHoles(pattern, id, family, out physicalAdded))
+                    {
+                        family.PhysicalHoleCount += physicalAdded;
+                        Debug.WriteLine("[HOLE FAMILY] Pattern=" + pattern.Name + ", PhysicalAdded=" + physicalAdded +
+                            ", DialogInstances=" + HoleFeatureClassifier.GetPatternInstances(pattern) +
+                            ", HoleKey=" + family.HoleKey);
+                        continue;
+                    }
+
                     List<long> seeds;
                     if (!patternSeeds.TryGetValue(id, out seeds)) continue;
                     int input = 0;
@@ -94,6 +111,7 @@ namespace ADDIN.HoleManagement
                 Debug.WriteLine("[HOLE FAMILY] HoleKey=" + family.HoleKey + ", Label=" + family.Label +
                     ", Quantity=" + family.PhysicalHoleCount);
             }
+            families.RemoveAll(f => f.PhysicalHoleCount <= 0);
         }
 
         public IList<HoleFamily> Families { get { return families; } }
@@ -114,6 +132,16 @@ namespace ADDIN.HoleManagement
                 ? owners.Count : 0;
         }
 
+        public bool IsBodyPattern(Feature feature)
+        {
+            return feature != null && bodyPatterns.Contains(HoleFeatureClassifier.Identity(feature));
+        }
+
+        public bool PatternHasNonHoleSeeds(Feature feature)
+        {
+            return feature != null && ResolvePatternHasNonHoleSeeds(HoleFeatureClassifier.Identity(feature), new HashSet<long>());
+        }
+
         private void BuildRootFamilies()
         {
             var byId = new Dictionary<string, HoleFamily>(StringComparer.OrdinalIgnoreCase);
@@ -127,19 +155,35 @@ namespace ADDIN.HoleManagement
                 int count = geometry == null ? 0 : geometry.Count;
                 double slotWidth, slotLength;
                 bool legacySlot = TryLegacySlot(feature.Name, out slotWidth, out slotLength);
-                if (count == 0 && (metadata != null ||
+                if (geometry == null && (metadata != null ||
                     (kinds[id] != HoleFeatureKind.Unsupported &&
                      (TryLegacyDiameter(feature.Name).HasValue || legacySlot)))) count = 1;
-                if (count <= 0) continue;
+                bool hasLiveSize = geometry != null && geometry.DiameterMm.HasValue;
+                if (count <= 0 && !hasLiveSize) continue;
 
                 HoleFamily family = null;
+                bool splitDuplicateFamilyId = false;
                 if (metadata != null && !string.IsNullOrWhiteSpace(metadata.FamilyId))
-                    byId.TryGetValue(metadata.FamilyId, out family);
+                {
+                    HoleFamily existing;
+                    if (byId.TryGetValue(metadata.FamilyId, out existing))
+                    {
+                        if (hasLiveSize && liveGeometryFamilies.Contains(existing) &&
+                            !SameGeometry(existing, geometry))
+                        {
+                            splitDuplicateFamilyId = true;
+                        }
+                        else
+                        {
+                            family = existing;
+                        }
+                    }
+                }
                 if (family == null)
                 {
                     family = new HoleFamily();
                     families.Add(family);
-                    if (metadata != null && !string.IsNullOrWhiteSpace(metadata.FamilyId))
+                    if (!splitDuplicateFamilyId && metadata != null && !string.IsNullOrWhiteSpace(metadata.FamilyId))
                         byId[metadata.FamilyId] = family;
                 }
                 family.Roots.Add(feature);
@@ -147,26 +191,45 @@ namespace ADDIN.HoleManagement
                 byFeature[id] = family;
                 rootCounts[id] = count;
                 rootGeometries[id] = geometry;
+                if (geometry != null)
+                    geometricHoleFamilies.Add(family);
                 family.PhysicalHoleCount += count;
                 if (metadata != null)
                 {
-                    if (family.FamilyId == null) family.FamilyId = metadata.FamilyId;
-                    if (family.Label == null) family.Label = metadata.Label;
-                    if (!family.DiameterMm.HasValue) family.DiameterMm = metadata.DiameterMm;
+                    if (!splitDuplicateFamilyId && string.IsNullOrWhiteSpace(family.FamilyId) &&
+                        !string.IsNullOrWhiteSpace(metadata.FamilyId))
+                        family.FamilyId = metadata.FamilyId;
+                    if (string.IsNullOrWhiteSpace(family.Label) && !string.IsNullOrWhiteSpace(metadata.Label))
+                        family.Label = metadata.Label;
                 }
-                if (geometry != null)
+                // Live CAD geometry is authoritative for hole size and slot shape.
+                // Saved attribute metadata and feature names are fallback-only when
+                // current geometry cannot be analyzed.
+                if (hasLiveSize)
                 {
-                    if (!family.DiameterMm.HasValue) family.DiameterMm = geometry.DiameterMm;
-                    if (!family.SlotLengthMm.HasValue) family.SlotLengthMm = geometry.SlotLengthMm;
+                    if (!liveGeometryFamilies.Contains(family))
+                    {
+                        family.DiameterMm = geometry.DiameterMm;
+                        family.SlotLengthMm = geometry.SlotLengthMm;
+                        liveGeometryFamilies.Add(family);
+                    }
                 }
-                if (legacySlot)
+                else if (!liveGeometryFamilies.Contains(family))
                 {
-                    if (!family.DiameterMm.HasValue) family.DiameterMm = slotWidth;
-                    if (!family.SlotLengthMm.HasValue) family.SlotLengthMm = slotLength;
+                    if (metadata != null && !family.DiameterMm.HasValue)
+                        family.DiameterMm = metadata.DiameterMm;
+                    if (legacySlot)
+                    {
+                        if (!family.DiameterMm.HasValue) family.DiameterMm = slotWidth;
+                        if (!family.SlotLengthMm.HasValue &&
+                            (!family.DiameterMm.HasValue || Math.Abs(family.DiameterMm.Value - slotWidth) <= 0.05))
+                            family.SlotLengthMm = slotLength;
+                    }
+                    if (!family.DiameterMm.HasValue) family.DiameterMm = TryLegacyDiameter(feature.Name);
                 }
-                if (!family.DiameterMm.HasValue) family.DiameterMm = TryLegacyDiameter(feature.Name);
                 Debug.WriteLine("[HOLE FAMILY] Root=" + feature.Name + ", Type=" + feature.GetTypeName2() +
-                    ", Width=" + family.DiameterMm + ", SlotLength=" + family.SlotLengthMm + ", Count=" + count);
+                    ", Width=" + family.DiameterMm + ", SlotLength=" + family.SlotLengthMm +
+                    ", LiveGeometry=" + hasLiveSize + ", Count=" + count);
             }
             foreach (HoleFamily family in families)
                 family.HoleKey = family.SlotLengthMm.HasValue && family.DiameterMm.HasValue
@@ -181,6 +244,8 @@ namespace ADDIN.HoleManagement
                 if (kinds[pair.Key] != HoleFeatureKind.Pattern) continue;
                 long patternId = pair.Key;
                 patternSeeds[patternId] = new List<long>();
+                if (HoleFeatureClassifier.IsBodyPattern(pair.Value))
+                    bodyPatterns.Add(patternId);
                 HoleFeatureClassifier.VisitPatternSeeds(pair.Value, model, (featureItems, faceItems, bodyItems) =>
                 {
                     var fullSources = new HashSet<long>();
@@ -192,6 +257,8 @@ namespace ADDIN.HoleManagement
                         long id = FindFeatureId(seed);
                         AddSource(patternId, id);
                         fullSources.Add(id);
+                        if (id == 0 || (!byFeature.ContainsKey(id) && kinds[id] != HoleFeatureKind.Pattern))
+                            patternHasNonHoleSeeds.Add(patternId);
                     }
                     foreach (object item in Items(faceItems))
                     {
@@ -209,6 +276,8 @@ namespace ADDIN.HoleManagement
                             if (owner == null) continue;
                             long id = FindFeatureId(owner);
                             if (id == 0) continue;
+                            if (!byFeature.ContainsKey(id) && kinds[id] != HoleFeatureKind.Pattern)
+                                patternHasNonHoleSeeds.Add(patternId);
                             List<Face2> list;
                             if (!selectedFaces.TryGetValue(id, out list))
                                 selectedFaces[id] = list = new List<Face2>();
@@ -220,6 +289,7 @@ namespace ADDIN.HoleManagement
                     {
                         Body2 body = item as Body2;
                         if (body == null) continue;
+                        bodyPatterns.Add(patternId);
                         foreach (var root in rootCounts)
                             if (RootTouchesBody(features[root.Key], body))
                             {
@@ -248,6 +318,155 @@ namespace ADDIN.HoleManagement
                     }
                 });
             }
+        }
+
+        private bool TryCountPatternPhysicalHoles(Feature pattern, long patternId, HoleFamily family,
+            out int physicalAdded)
+        {
+            physicalAdded = 0;
+            try
+            {
+                Array rawFaces = pattern.GetFaces() as Array;
+                if (rawFaces == null || rawFaces.Length == 0)
+                {
+                    physicalAdded = 0;
+                    return true;
+                }
+
+                var ownedFaces = new List<Face2>();
+                var unassignedFaces = new List<Face2>();
+                foreach (object item in rawFaces)
+                {
+                    Face2 face = item as Face2;
+                    if (face == null) continue;
+                    Feature seedFeature = TryGetPatternSeedFeature(face);
+                    if (seedFeature == null)
+                    {
+                        unassignedFaces.Add(face);
+                        continue;
+                    }
+
+                    HashSet<HoleFamily> faceOwners = ResolveFeatureFamilies(seedFeature);
+                    if (faceOwners == null)
+                    {
+                        unassignedFaces.Add(face);
+                    }
+                    else if (faceOwners.Count == 1)
+                    {
+                        if (faceOwners.Contains(family)) ownedFaces.Add(face);
+                    }
+                    else if (faceOwners.Count > 1 && faceOwners.Contains(family))
+                    {
+                        unassignedFaces.Add(face);
+                    }
+                }
+
+                if (unassignedFaces.Count == 0)
+                {
+                    physicalAdded = HoleGeometryAnalyzer.CountPhysicalHolesFromFaces(
+                        ownedFaces, family.DiameterMm, family.SlotLengthMm,
+                        true, false, false);
+                    return true;
+                }
+
+                HashSet<HoleFamily> patternOwners = ResolvePatternFamilies(patternId, new HashSet<long>());
+                bool hasNonHole = ResolvePatternHasNonHoleSeeds(patternId, new HashSet<long>());
+                if (patternOwners.Count == 1 && !hasNonHole)
+                {
+                    var allFaces = new List<Face2>(ownedFaces.Count + unassignedFaces.Count);
+                    allFaces.AddRange(ownedFaces);
+                    allFaces.AddRange(unassignedFaces);
+                    physicalAdded = HoleGeometryAnalyzer.CountPhysicalHolesFromFaces(
+                        allFaces, family.DiameterMm, family.SlotLengthMm,
+                        true, false, false);
+                    return true;
+                }
+
+                foreach (HoleFamily other in patternOwners)
+                {
+                    if (other != family && SameFamilyGeometry(family, other))
+                        return false;
+                }
+
+                var combinedFaces = new List<Face2>(ownedFaces);
+                combinedFaces.AddRange(HoleGeometryAnalyzer.FilterFacesByDiameter(
+                    unassignedFaces, family.DiameterMm, true));
+                physicalAdded = HoleGeometryAnalyzer.CountPhysicalHolesFromFaces(
+                    combinedFaces, family.DiameterMm, family.SlotLengthMm,
+                    true, false, false);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("[HOLE FAMILY] Pattern face count failed for " + pattern.Name + ": " + ex.Message);
+                return false;
+            }
+        }
+
+        private static Feature TryGetPatternSeedFeature(Face2 face)
+        {
+            if (face == null) return null;
+            try { return face.GetPatternSeedFeature() as Feature; }
+            catch { return null; }
+        }
+
+        private HashSet<HoleFamily> ResolveFeatureFamilies(Feature feature)
+        {
+            long id = FindFeatureId(feature);
+            if (id == 0) return null;
+            HoleFamily direct;
+            if (byFeature.TryGetValue(id, out direct))
+                return new HashSet<HoleFamily> { direct };
+            HoleFeatureKind kind;
+            if (kinds.TryGetValue(id, out kind) && kind == HoleFeatureKind.Pattern)
+                return ResolvePatternFamilies(id, new HashSet<long>());
+            return new HashSet<HoleFamily>();
+        }
+
+        private bool ResolvePatternHasNonHoleSeeds(long patternId, HashSet<long> visiting)
+        {
+            if (patternHasNonHoleSeeds.Contains(patternId)) return true;
+            if (!visiting.Add(patternId)) return false;
+            try
+            {
+                List<long> seeds;
+                if (patternSeeds.TryGetValue(patternId, out seeds))
+                {
+                    foreach (long seed in seeds)
+                    {
+                        HoleFeatureKind kind;
+                        if (kinds.TryGetValue(seed, out kind) && kind == HoleFeatureKind.Pattern &&
+                            ResolvePatternHasNonHoleSeeds(seed, visiting))
+                            return true;
+                    }
+                }
+                return false;
+            }
+            finally { visiting.Remove(patternId); }
+        }
+
+        private static bool SameGeometry(HoleFamily family, HoleGeometry geometry)
+        {
+            if (family == null || geometry == null || !family.DiameterMm.HasValue || !geometry.DiameterMm.HasValue)
+                return true;
+            if (Math.Abs(family.DiameterMm.Value - geometry.DiameterMm.Value) > 0.05)
+                return false;
+            if (family.SlotLengthMm.HasValue != geometry.SlotLengthMm.HasValue)
+                return false;
+            return !family.SlotLengthMm.HasValue ||
+                Math.Abs(family.SlotLengthMm.Value - geometry.SlotLengthMm.Value) <= 0.05;
+        }
+
+        private static bool SameFamilyGeometry(HoleFamily first, HoleFamily second)
+        {
+            if (first == null || second == null || !first.DiameterMm.HasValue || !second.DiameterMm.HasValue)
+                return true;
+            if (Math.Abs(first.DiameterMm.Value - second.DiameterMm.Value) > 0.15)
+                return false;
+            if (first.SlotLengthMm.HasValue != second.SlotLengthMm.HasValue)
+                return false;
+            return !first.SlotLengthMm.HasValue ||
+                Math.Abs(first.SlotLengthMm.Value - second.SlotLengthMm.Value) <= 0.15;
         }
 
         private static IEnumerable<object> Items(object value)

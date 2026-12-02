@@ -16,25 +16,35 @@ namespace ADDIN.UI
         private readonly Action<DrawingCheckItemResult, DrawingBomFieldResult> navigate;
         private readonly DataGridView drawingItems = Grid("drawingItems");
         private readonly DataGridView drawingFields = Grid("drawingFields");
-        private readonly Label selectedDrawing = TextLabel("Chọn Drawing để xem kết quả.", true);
+        private readonly Label selectedDrawing = TextLabel("Chọn bản vẽ để xem kết quả.", true);
         private readonly Label selectedSubtext = TextLabel("", false);
         private readonly Label itemCountBadge = new Label();
-        private readonly Label fieldDetails = TextLabel("", false);
         private readonly Label calloutHeader = new Label();
-        private readonly Label calloutBody = new Label();
+        private readonly TextBox calloutBody = new TextBox
+        {
+            ReadOnly = true, Multiline = true, WordWrap = true,
+            ScrollBars = ScrollBars.Vertical, BorderStyle = BorderStyle.None
+        };
         private readonly Label calloutFooter = new Label();
         private readonly Label status = TextLabel("", false);
         private readonly Panel calloutCard = new Panel();
         private readonly Panel detailBanner = new Panel();
-        private readonly ModernButton openDrawing = Button("Mở Drawing", true, 140);
+        private readonly ModernButton openDrawing = Button("Mở bản vẽ", true, 140);
         private readonly ModernButton location = Button("Đến vị trí", false, 130);
-        private readonly ModernButton report = Button("Mở báo cáo", false, 128);
+        private readonly ModernButton report = Button("Xuất Excel", false, 128);
         private readonly FilterPillButton pillAll;
         private readonly FilterPillButton pillOk;
         private readonly FilterPillButton pillNg;
         private readonly FilterPillButton pillWarning;
         private DrawingBomCheckStatus? activeFilter;
         private bool selecting;
+        private bool exportingReport;
+        private DataGridView keyboardGrid;
+        private CompletedCheckReviewForm.ReviewKeyboardHook keyboardHook;
+
+        internal string ReportButtonText => report.Text;
+        internal bool IsReportButtonEnabled => report.Enabled;
+        internal string StatusMessage => status.Text;
 
         internal DrawingCheckItemResult SelectedItem
         {
@@ -60,8 +70,12 @@ namespace ADDIN.UI
             ForeColor = TaiTheme.Text;
             BackColor = TaiTheme.Page;
             DoubleBuffered = true;
+            KeyPreview = true;
 
             ConfigureGrids();
+            keyboardGrid = drawingItems;
+            drawingItems.Enter += (sender, args) => keyboardGrid = drawingItems;
+            drawingFields.Enter += (sender, args) => keyboardGrid = drawingFields;
 
             var root = new TableLayoutPanel
             {
@@ -88,6 +102,7 @@ namespace ADDIN.UI
             ribbon.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 330));
             ribbon.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             ribbon.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 136));
+            ribbon.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
             var brandPanel = new Panel { Dock = DockStyle.Fill, BackColor = TaiTheme.Surface, Margin = Padding.Empty };
             brandPanel.Paint += PaintBrandHeader;
@@ -106,14 +121,14 @@ namespace ADDIN.UI
             pillAll = new FilterPillButton("Tổng", result.TotalSelected, null, TaiTheme.Accent, TaiTheme.AccentSoft, TaiTheme.AccentBorder);
             pillOk = new FilterPillButton("OK", result.OkCount, DrawingBomCheckStatus.OK, TaiTheme.Success, TaiTheme.SuccessSoft, TaiTheme.SuccessBorder);
             pillNg = new FilterPillButton("NG", result.NgCount, DrawingBomCheckStatus.NG, TaiTheme.Danger, TaiTheme.DangerSoft, TaiTheme.DangerBorder);
-            pillWarning = new FilterPillButton("Warning", result.WarningCount, DrawingBomCheckStatus.Warning, TaiTheme.Warning, TaiTheme.WarningSoft, TaiTheme.WarningBorder);
+            pillWarning = new FilterPillButton("Cần xem lại", result.WarningCount, DrawingBomCheckStatus.Warning, TaiTheme.Warning, TaiTheme.WarningSoft, TaiTheme.WarningBorder);
 
             pillAll.Click += (s, e) => ApplyFilter(null);
             pillOk.Click += (s, e) => ApplyFilter(activeFilter == DrawingBomCheckStatus.OK ? (DrawingBomCheckStatus?)null : DrawingBomCheckStatus.OK);
             pillNg.Click += (s, e) => ApplyFilter(activeFilter == DrawingBomCheckStatus.NG ? (DrawingBomCheckStatus?)null : DrawingBomCheckStatus.NG);
             pillWarning.Click += (s, e) => ApplyFilter(activeFilter == DrawingBomCheckStatus.Warning ? (DrawingBomCheckStatus?)null : DrawingBomCheckStatus.Warning);
 
-            // RightToLeft flow: add in reverse visual order so visual left-to-right is: Tổng | OK | NG | Warning
+            // Right-to-left flow needs the buttons in reverse display order.
             filterBar.Controls.Add(pillWarning);
             filterBar.Controls.Add(pillNg);
             filterBar.Controls.Add(pillOk);
@@ -123,7 +138,7 @@ namespace ADDIN.UI
             var reportWrap = new Panel { Dock = DockStyle.Fill, BackColor = TaiTheme.Surface, Padding = new Padding(4, 9, 0, 9), Margin = Padding.Empty };
             report.Name = "report";
             report.Height = 34;
-            report.Dock = DockStyle.Fill;
+            report.Dock = DockStyle.Top;
             reportWrap.Controls.Add(report);
             ribbon.Controls.Add(reportWrap, 2, 0);
 
@@ -167,7 +182,7 @@ namespace ADDIN.UI
             };
             itemHeader.Paint += PaintLeftHeader;
 
-            var itemTitle = TextLabel("DRAWING ĐÃ KIỂM TRA", true);
+            var itemTitle = TextLabel("BẢN VẼ ĐÃ KIỂM TRA", true);
             itemTitle.Font = new Font("Segoe UI", 10F, FontStyle.Bold);
             itemTitle.ForeColor = Color.White;
 
@@ -203,13 +218,13 @@ namespace ADDIN.UI
             };
             detailPane.RowStyles.Add(new RowStyle(SizeType.Absolute, 64));
             detailPane.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            detailPane.RowStyles.Add(new RowStyle(SizeType.Absolute, 130));
+            detailPane.RowStyles.Add(new RowStyle(SizeType.Absolute, 158));
             detailPane.RowStyles.Add(new RowStyle(SizeType.Absolute, 52));
 
             // Selected Drawing Header Banner (Style C Dark Navy)
             detailBanner.Dock = DockStyle.Fill;
             detailBanner.BackColor = Color.FromArgb(30, 41, 59); // Slate-800 Dark Navy
-            detailBanner.Padding = new Padding(26, 10, 110, 8);
+            detailBanner.Padding = new Padding(26, 10, 144, 8);
             detailBanner.Margin = Padding.Empty;
             UIHelper.EnableDoubleBuffer(detailBanner);
             detailBanner.Paint += PaintDetailBanner;
@@ -251,17 +266,19 @@ namespace ADDIN.UI
             calloutHeader.Font = new Font("Segoe UI", 10F, FontStyle.Bold);
             calloutHeader.ForeColor = TaiTheme.Danger;
             calloutHeader.BackColor = Color.Transparent;
+            calloutHeader.AutoEllipsis = true;
 
             calloutBody.Dock = DockStyle.Fill;
             calloutBody.Font = new Font("Segoe UI", 10F, FontStyle.Regular);
             calloutBody.ForeColor = TaiTheme.Text;
-            calloutBody.BackColor = Color.Transparent;
+            calloutBody.BackColor = TaiTheme.WarningSoft;
 
             calloutFooter.Dock = DockStyle.Bottom;
             calloutFooter.Height = 24;
             calloutFooter.Font = new Font("Segoe UI", 9.5F, FontStyle.Regular);
             calloutFooter.ForeColor = TaiTheme.TextMuted;
             calloutFooter.BackColor = Color.Transparent;
+            calloutFooter.AutoEllipsis = true;
 
             calloutCard.Controls.Add(calloutBody);
             calloutCard.Controls.Add(calloutHeader);
@@ -297,7 +314,7 @@ namespace ADDIN.UI
             actions.Controls.Add(openDrawing);
             actions.Controls.Add(location);
 
-            var hintLabel = TextLabel("Double-click vào dòng để nhảy đến vị trí trên bản vẽ", false);
+            var hintLabel = TextLabel("Nhấp đúp vào dòng để đến vị trí trên bản vẽ", false);
             hintLabel.Dock = DockStyle.Fill;
             hintLabel.TextAlign = ContentAlignment.MiddleRight;
             hintLabel.Font = new Font("Segoe UI", 9.5F, FontStyle.Regular);
@@ -324,12 +341,12 @@ namespace ADDIN.UI
 
             Controls.Add(root);
 
-            drawingItems.SelectionChanged += (sender, args) =>
+            drawingItems.CurrentCellChanged += (sender, args) =>
             {
                 drawingItems.Invalidate();
                 SelectItem();
             };
-            drawingFields.SelectionChanged += (sender, args) =>
+            drawingFields.CurrentCellChanged += (sender, args) =>
             {
                 drawingFields.Invalidate();
                 SelectField();
@@ -349,10 +366,18 @@ namespace ADDIN.UI
             openDrawing.Click += (sender, args) => NavigateSelected(false);
             location.Click += (sender, args) => NavigateSelected(true);
             report.Click += (sender, args) => OpenReport();
-            report.Enabled = !string.IsNullOrWhiteSpace(result.ReportPath) && File.Exists(result.ReportPath);
+            UpdateReportButtonState();
 
             UpdateFilterPills();
             DisplayResults();
+
+            Shown += (sender, args) =>
+            {
+                if (drawingItems.Rows.Count > 0)
+                {
+                    drawingItems.Focus();
+                }
+            };
         }
 
         private void ConfigureGrids()
@@ -361,12 +386,12 @@ namespace ADDIN.UI
             drawingItems.Columns.Add("Status", "Kết quả");
             drawingItems.Columns.Add("Item", "BOM");
             drawingItems.Columns.Add("Part", "Số chi tiết");
-            drawingItems.Columns.Add("Drawing", "Drawing");
-            drawingItems.Columns[0].Width = 92;
+            drawingItems.Columns.Add("Drawing", "Bản vẽ");
+            drawingItems.Columns[0].Width = 120;
             drawingItems.Columns[1].Width = 62;
             drawingItems.Columns[1].DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
             drawingItems.Columns[1].HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleCenter;
-            drawingItems.Columns[2].Width = 140;
+            drawingItems.Columns[2].Width = 88;
             drawingItems.Columns[2].DefaultCellStyle.Font = new Font("Segoe UI", 10F, FontStyle.Bold);
             drawingItems.Columns[3].AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
             drawingItems.Columns[3].DefaultCellStyle.ForeColor = TaiTheme.TextMuted;
@@ -374,13 +399,17 @@ namespace ADDIN.UI
             // Right Inspector Grid
             drawingFields.Columns.Add("Status", "Kết quả");
             drawingFields.Columns.Add("Field", "Nội dung kiểm tra");
-            drawingFields.Columns.Add("Bom", "BOM / Model");
-            drawingFields.Columns.Add("Drawing", "Drawing");
-            drawingFields.Columns[0].Width = 92;
-            drawingFields.Columns[1].Width = 220;
+            drawingFields.Columns.Add("Bom", "Đối chiếu với");
+            drawingFields.Columns.Add("Drawing", "Trên bản vẽ");
+            drawingFields.Columns[0].Width = 120;
+            drawingFields.Columns[1].Width = 182;
             drawingFields.Columns[1].DefaultCellStyle.Font = new Font("Segoe UI", 10F, FontStyle.Bold);
             drawingFields.Columns[2].AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
             drawingFields.Columns[3].AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
+            drawingFields.Columns[2].DefaultCellStyle.WrapMode = DataGridViewTriState.True;
+            drawingFields.Columns[3].DefaultCellStyle.WrapMode = DataGridViewTriState.True;
+            drawingFields.Columns[3].FillWeight = 135;
+            drawingFields.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.DisplayedCellsExceptHeaders;
 
             drawingItems.CellPainting += PaintGridCell;
             drawingFields.CellPainting += PaintGridCell;
@@ -424,7 +453,7 @@ namespace ADDIN.UI
 
                 foreach (DrawingCheckItemResult item in filtered)
                 {
-                    int index = drawingItems.Rows.Add(StatusText(item.Status), item.BomItemNumber,
+                    int index = drawingItems.Rows.Add(ReviewStatusText(item.Status), item.BomItemNumber,
                         item.PartNumber, Path.GetFileName(item.DrawingPath ?? ""));
                     drawingItems.Rows[index].Tag = item;
                     ColorRow(drawingItems.Rows[index], item.Status, false);
@@ -446,6 +475,7 @@ namespace ADDIN.UI
             if (selecting) return;
             DrawingCheckItemResult item = SelectedItem;
             selecting = true;
+            bool itemsHadFocus = drawingItems.Focused;
             try
             {
                 drawingFields.Rows.Clear();
@@ -453,15 +483,16 @@ namespace ADDIN.UI
                 {
                     selectedDrawing.Text = activeFilter == null
                         ? "Chưa có Drawing được xử lý."
-                        : "Không có Drawing ở bộ lọc " + StatusText(activeFilter.Value) + ".";
+                        : "Không có bản vẽ trong bộ lọc này.";
                     selectedSubtext.Text = "Chọn bộ lọc khác trên thanh thống kê để xem danh sách.";
                 }
                 else
                 {
                     selectedDrawing.Text = item.PartNumber + "   ·   " + Path.GetFileName(item.DrawingPath ?? "");
-                    selectedSubtext.Text = string.IsNullOrWhiteSpace(item.Component)
-                        ? (item.DrawingPath ?? "")
-                        : item.Component;
+                    int errors = item.Fields.Count(field => field?.Status == DrawingBomCheckStatus.NG);
+                    int warnings = item.Fields.Count(field => field?.Status == DrawingBomCheckStatus.Warning);
+                    int matches = item.Fields.Count(field => field?.Status == DrawingBomCheckStatus.OK);
+                    selectedSubtext.Text = errors + " sai lệch   ·   " + warnings + " cần xem lại   ·   " + matches + " khớp";
                 }
                 detailBanner.Invalidate();
 
@@ -470,7 +501,7 @@ namespace ADDIN.UI
                 {
                     foreach (DrawingBomFieldResult field in item.Fields.Where(field => field != null))
                     {
-                        int index = drawingFields.Rows.Add(StatusText(field.Status), field.FieldName,
+                        int index = drawingFields.Rows.Add(ReviewStatusText(field.Status), ReviewFieldText(field),
                             field.BomValue, field.DrawingValue);
                         drawingFields.Rows[index].Tag = field;
                         ColorRow(drawingFields.Rows[index], field.Status, true);
@@ -483,7 +514,14 @@ namespace ADDIN.UI
                     if (first != null) drawingFields.CurrentCell = first.Cells[0];
                 }
             }
-            finally { selecting = false; }
+            finally
+            {
+                selecting = false;
+                if (itemsHadFocus && !drawingItems.Focused)
+                {
+                    drawingItems.Focus();
+                }
+            }
             SelectField();
         }
 
@@ -497,39 +535,57 @@ namespace ADDIN.UI
 
             if (field == null)
             {
-                calloutHeader.Text = "THÔNG TIN CHI TIẾT";
+                calloutHeader.Text = "Thông tin bản vẽ";
                 calloutHeader.ForeColor = TaiTheme.TextMuted;
                 calloutBody.Text = item == null ? "Không có kết quả để hiển thị." : item.Note;
+                calloutBody.BackColor = CalloutFill(item?.Status ?? DrawingBomCheckStatus.OK);
                 calloutFooter.Text = "";
-                fieldDetails.Text = calloutBody.Text;
                 calloutCard.Invalidate();
                 return;
             }
 
             DrawingBomCheckStatus st = field.Status;
+            string friendlySource = ExcelDrawingCheckExporter.FormatReadableSource(field.Source);
             if (st == DrawingBomCheckStatus.NG)
             {
-                calloutHeader.Text = "● PHÁT HIỆN SAI LỆCH (NG)  —  [ Nguồn: " + field.Source + " ]";
+                calloutHeader.Text = "Sai lệch · " + ReviewFieldText(field);
                 calloutHeader.ForeColor = TaiTheme.Danger;
             }
             else if (st == DrawingBomCheckStatus.Warning)
             {
-                calloutHeader.Text = "▲ CẢNH BÁO CẦN LƯU Ý (WARNING)  —  [ Nguồn: " + field.Source + " ]";
+                calloutHeader.Text = IsFlatSideField(field) ? "Chưa xác minh được mặt trải" : "Cần xem lại · " + ReviewFieldText(field);
                 calloutHeader.ForeColor = TaiTheme.Warning;
+            }
+            else if (st == DrawingBomCheckStatus.NotApplicable)
+            {
+                calloutHeader.Text = "Không áp dụng · " + ReviewFieldText(field);
+                calloutHeader.ForeColor = TaiTheme.TextMuted;
             }
             else
             {
-                calloutHeader.Text = "✔ ĐỐI CHIẾU KHỚP HOÀN TOÀN (OK)  —  [ Nguồn: " + field.Source + " ]";
+                calloutHeader.Text = "Đã đối chiếu · " + ReviewFieldText(field);
                 calloutHeader.ForeColor = TaiTheme.Success;
             }
 
             calloutBody.Text = field.Message;
+            calloutBody.BackColor = CalloutFill(st);
+            calloutBody.Select(0, 0);
+            calloutBody.ScrollToCaret();
             calloutFooter.Text = !string.IsNullOrWhiteSpace(field.DrawingViewName)
-                ? "View: " + field.DrawingViewName + "   ·   Bấm nút \"Đến vị trí\" hoặc Double-click để phóng tới vị trí trên Drawing."
-                : "Bấm nút \"Đến vị trí\" hoặc Double-click để phóng tới vị trí trên Drawing.";
+                ? "Hình chiếu " + field.DrawingViewName
+                : "Nguồn " + friendlySource;
 
-            fieldDetails.Text = field.Message + "\r\nNguồn: " + field.Source + "\r\n" + calloutFooter.Text;
             calloutCard.Invalidate();
+        }
+
+        private static bool IsFlatSideField(DrawingBomFieldResult field)
+        {
+            return field.Source == "DRAWING_FLAT_SIDE" || field.Source == "DRAWING_FLAT_SIDE_API_ERROR";
+        }
+
+        private static string ReviewFieldText(DrawingBomFieldResult field)
+        {
+            return IsFlatSideField(field) ? "Mặt trải (表 / ウラ)" : field.FieldName;
         }
 
         private void NavigateSelected(bool atField)
@@ -552,20 +608,263 @@ namespace ADDIN.UI
             }
         }
 
+        private bool HasExistingReportFile()
+        {
+            return result != null &&
+                   !string.IsNullOrWhiteSpace(result.ReportPath) &&
+                   File.Exists(result.ReportPath);
+        }
+
+        private void UpdateReportButtonState()
+        {
+            if (IsDisposed) return;
+            bool hasFile = HasExistingReportFile();
+            bool hasItems = result != null && result.Items != null && result.Items.Count > 0;
+            report.Text = exportingReport ? "Đang xuất..." : (hasFile ? "Mở báo cáo" : "Xuất Excel");
+            report.Enabled = !exportingReport && (hasFile || hasItems);
+        }
+
         private void OpenReport()
         {
-            if (string.IsNullOrWhiteSpace(result.ReportPath) || !File.Exists(result.ReportPath)) return;
-            try { Process.Start(new ProcessStartInfo(result.ReportPath) { UseShellExecute = true }); }
-            catch (Exception ex)
+            TriggerReportAction(null, true, Visible);
+        }
+
+        internal bool TriggerReportAction(
+            Action<DrawingBatchCheckResult, string> customExporter = null,
+            bool openAfterExport = false,
+            bool showErrorDialog = false)
+        {
+            if (exportingReport || IsDisposed || result == null)
+                return false;
+
+            // Nếu đã tạo báo cáo hợp lệ trước đó, chỉ mở lại file hiện có, không tạo file trùng lặp
+            if (HasExistingReportFile())
+            {
+                UpdateReportButtonState();
+                if (openAfterExport)
+                {
+                    try
+                    {
+                        Process.Start(new ProcessStartInfo(result.ReportPath) { UseShellExecute = true });
+                        status.ForeColor = TaiTheme.TextMuted;
+                        status.Text = "Đã mở báo cáo Excel: " + Path.GetFileName(result.ReportPath);
+                    }
+                    catch (Exception ex)
+                    {
+                        status.ForeColor = TaiTheme.Warning;
+                        status.Text = "Đã lưu báo cáo nhưng không mở được: " + ex.Message;
+                        if (showErrorDialog && !IsDisposed)
+                        {
+                            MessageBox.Show(this,
+                                "Đã có file báo cáo tại:\n" + result.ReportPath + "\n\nNhưng không thể mở tự động:\n" + ex.Message,
+                                "CHECK DRAWING — MỞ BÁO CÁO",
+                                MessageBoxButtons.OK,
+                                MessageBoxIcon.Warning);
+                        }
+                        return false;
+                    }
+                }
+                else
+                {
+                    status.ForeColor = TaiTheme.TextMuted;
+                    status.Text = "Báo cáo Excel đã sẵn sàng: " + Path.GetFileName(result.ReportPath);
+                }
+                return true;
+            }
+
+            if (result.Items == null || result.Items.Count == 0)
             {
                 status.ForeColor = TaiTheme.Warning;
-                status.Text = "Đã lưu báo cáo nhưng không mở được: " + ex.Message;
+                status.Text = "Không có dữ liệu kết quả để xuất Excel.";
+                UpdateReportButtonState();
+                return false;
+            }
+
+            exportingReport = true;
+            UpdateReportButtonState();
+            status.ForeColor = TaiTheme.TextMuted;
+            status.Text = "Đang xuất báo cáo Excel từ kết quả hiện tại...";
+            Cursor previousCursor = Cursor.Current;
+            if (Visible)
+            {
+                Cursor.Current = Cursors.WaitCursor;
+                report.Refresh();
+                status.Refresh();
+            }
+
+            string targetPath = "";
+            try
+            {
+                targetPath = ExcelDrawingCheckExporter.ResolveDefaultReportPath(result);
+                if (customExporter != null)
+                {
+                    customExporter(result, targetPath);
+                }
+                else
+                {
+                    ExcelDrawingCheckExporter.ExportToFile(result, targetPath);
+                }
+
+                if (string.IsNullOrWhiteSpace(targetPath) || !File.Exists(targetPath))
+                    throw new IOException("File báo cáo Excel chưa được tạo tại đường dẫn đích.");
+
+                result.ReportPath = targetPath;
+                if (!IsDisposed)
+                {
+                    status.ForeColor = TaiTheme.Success;
+                    status.Text = "Đã xuất báo cáo Excel: " + Path.GetFileName(result.ReportPath);
+                }
+
+                if (openAfterExport && !IsDisposed)
+                {
+                    try
+                    {
+                        Process.Start(new ProcessStartInfo(result.ReportPath) { UseShellExecute = true });
+                    }
+                    catch (Exception openEx)
+                    {
+                        status.ForeColor = TaiTheme.Warning;
+                        status.Text = "Đã xuất Excel nhưng không mở tự động được: " + openEx.Message;
+                    }
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                if (!string.IsNullOrWhiteSpace(targetPath) && !File.Exists(targetPath))
+                    result.ReportPath = "";
+
+                if (!IsDisposed)
+                {
+                    status.ForeColor = TaiTheme.Warning;
+                    status.Text = "Không thể xuất Excel: " + ex.Message;
+                    if (showErrorDialog)
+                    {
+                        MessageBox.Show(this,
+                            "Không thể xuất báo cáo Excel:\n" + ex.Message,
+                            "CHECK DRAWING — LỖI XUẤT EXCEL",
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Warning);
+                    }
+                }
+                return false;
+            }
+            finally
+            {
+                exportingReport = false;
+                if (Visible)
+                    Cursor.Current = previousCursor;
+                if (!IsDisposed)
+                    UpdateReportButtonState();
             }
         }
 
-        private static string StatusText(DrawingBomCheckStatus value)
+        internal static string StatusText(DrawingBomCheckStatus value)
         {
-            return value == DrawingBomCheckStatus.Warning ? "Warning" : value.ToString();
+            if (value == DrawingBomCheckStatus.Warning) return "Warning";
+            if (value == DrawingBomCheckStatus.NotApplicable) return "N/A";
+            return value.ToString();
+        }
+
+        private static string ReviewStatusText(DrawingBomCheckStatus value)
+        {
+            return value == DrawingBomCheckStatus.Warning ? "Cần xem lại" : StatusText(value);
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            keyboardHook = new CompletedCheckReviewForm.ReviewKeyboardHook(this, MoveReviewSelection);
+        }
+
+        protected override void OnHandleDestroyed(EventArgs e)
+        {
+            keyboardHook?.Dispose();
+            keyboardHook = null;
+            base.OnHandleDestroyed(e);
+        }
+
+        protected override void OnActivated(EventArgs e)
+        {
+            base.OnActivated(e);
+            if (!calloutBody.ContainsFocus && keyboardGrid?.CanFocus == true)
+                keyboardGrid.Focus();
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (MoveReviewSelection(e.KeyData, IntPtr.Zero))
+            {
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+            }
+            base.OnKeyDown(e);
+        }
+
+        private bool MoveReviewSelection(Keys keyData, IntPtr window)
+        {
+            if ((keyData != Keys.Up && keyData != Keys.Down) ||
+                calloutBody.ContainsFocus || ActiveControl == calloutBody ||
+                (window != IntPtr.Zero && calloutBody.IsHandleCreated && window == calloutBody.Handle))
+                return false;
+            var grid = drawingFields.ContainsFocus ? drawingFields
+                : drawingItems.ContainsFocus ? drawingItems : keyboardGrid ?? drawingItems;
+            if (grid.Rows.Count == 0) return true;
+
+            keyboardGrid = grid;
+            int current = grid.CurrentCell?.RowIndex ?? -1;
+            int next = current < 0 ? (keyData == Keys.Down ? 0 : grid.Rows.Count - 1)
+                : Math.Max(0, Math.Min(grid.Rows.Count - 1, current + (keyData == Keys.Down ? 1 : -1)));
+            int column = grid.CurrentCell?.ColumnIndex ?? 0;
+            grid.CurrentCell = grid.Rows[next].Cells[column];
+            grid.Rows[next].Selected = true;
+            if (!grid.Focused && grid.CanFocus) grid.Focus();
+            return true;
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (calloutBody.Focused)
+                return base.ProcessCmdKey(ref msg, keyData);
+            Keys keyCode = keyData & Keys.KeyCode;
+
+            if (MoveReviewSelection(keyData, msg.HWnd)) return true;
+            if (keyCode == Keys.Left)
+            {
+                if (drawingFields.Focused && drawingItems.Rows.Count > 0)
+                {
+                    drawingItems.Focus();
+                    return true;
+                }
+            }
+            else if (keyCode == Keys.Right)
+            {
+                if (drawingItems.Focused && drawingFields.Rows.Count > 0)
+                {
+                    drawingFields.Focus();
+                    return true;
+                }
+            }
+            else if (keyCode == Keys.Enter)
+            {
+                if (drawingFields.Focused)
+                {
+                    NavigateSelected(true);
+                    return true;
+                }
+                else if (drawingItems.Focused)
+                {
+                    NavigateSelected(false);
+                    return true;
+                }
+            }
+            else if (keyCode == Keys.Escape)
+            {
+                Close();
+                return true;
+            }
+
+            return base.ProcessCmdKey(ref msg, keyData);
         }
 
         private static void ColorRow(DataGridViewRow row, DrawingBomCheckStatus value, bool isFieldGrid)
@@ -576,10 +875,11 @@ namespace ADDIN.UI
             row.DefaultCellStyle.SelectionForeColor = TaiTheme.Text;
 
             Color statusColor = value == DrawingBomCheckStatus.NG ? TaiTheme.Danger
-                : value == DrawingBomCheckStatus.Warning ? TaiTheme.Warning : TaiTheme.Success;
+                : value == DrawingBomCheckStatus.Warning ? TaiTheme.Warning
+                : value == DrawingBomCheckStatus.NotApplicable ? TaiTheme.TextMuted : TaiTheme.Success;
             row.Cells[0].Style.ForeColor = statusColor;
 
-            if (isFieldGrid && value != DrawingBomCheckStatus.OK && row.Cells.Count > 3)
+            if (isFieldGrid && value != DrawingBomCheckStatus.OK && value != DrawingBomCheckStatus.NotApplicable && row.Cells.Count > 3)
             {
                 row.Cells[3].Style.ForeColor = statusColor;
                 row.Cells[3].Style.SelectionForeColor = statusColor;
@@ -645,7 +945,7 @@ namespace ADDIN.UI
             DrawingCheckItemResult item = SelectedItem;
             if (item == null) return;
 
-            Rectangle badgeRect = new Rectangle(detailBanner.Width - 100, (detailBanner.Height - 28) / 2, 86, 28);
+            Rectangle badgeRect = new Rectangle(detailBanner.Width - 130, (detailBanner.Height - 28) / 2, 116, 28);
             DrawStatusPill(g, badgeRect, item.Status);
         }
 
@@ -658,14 +958,14 @@ namespace ADDIN.UI
                 ?? SelectedItem?.Status
                 ?? DrawingBomCheckStatus.OK;
 
-            Color fill = currentStatus == DrawingBomCheckStatus.NG ? TaiTheme.DangerSoft
-                : currentStatus == DrawingBomCheckStatus.Warning ? TaiTheme.WarningSoft
-                : TaiTheme.SuccessSoft;
+            Color fill = CalloutFill(currentStatus);
             Color border = currentStatus == DrawingBomCheckStatus.NG ? TaiTheme.DangerBorder
                 : currentStatus == DrawingBomCheckStatus.Warning ? TaiTheme.WarningBorder
+                : currentStatus == DrawingBomCheckStatus.NotApplicable ? Color.FromArgb(210, 210, 210)
                 : TaiTheme.SuccessBorder;
             Color stripe = currentStatus == DrawingBomCheckStatus.NG ? TaiTheme.Danger
                 : currentStatus == DrawingBomCheckStatus.Warning ? TaiTheme.Warning
+                : currentStatus == DrawingBomCheckStatus.NotApplicable ? TaiTheme.TextMuted
                 : TaiTheme.Success;
 
             e.Graphics.Clear(TaiTheme.Surface);
@@ -677,6 +977,14 @@ namespace ADDIN.UI
             {
                 g.FillRectangle(stripeBrush, new Rectangle(1, 6, 5, Math.Max(4, calloutCard.Height - 12)));
             }
+        }
+
+        private static Color CalloutFill(DrawingBomCheckStatus status)
+        {
+            return status == DrawingBomCheckStatus.NG ? TaiTheme.DangerSoft
+                : status == DrawingBomCheckStatus.Warning ? TaiTheme.WarningSoft
+                : status == DrawingBomCheckStatus.NotApplicable ? Color.FromArgb(245, 245, 245)
+                : TaiTheme.SuccessSoft;
         }
 
         private static void PaintGridCell(object sender, DataGridViewCellPaintingEventArgs e)
@@ -703,7 +1011,7 @@ namespace ADDIN.UI
                 if (tag is DrawingCheckItemResult itemTag) cellStatus = itemTag.Status;
                 else if (tag is DrawingBomFieldResult fieldTag) cellStatus = fieldTag.Status;
 
-                int pillW = Math.Min(76, e.CellBounds.Width - 10);
+                int pillW = Math.Min(108, e.CellBounds.Width - 10);
                 int pillH = 24;
                 Rectangle pillRect = new Rectangle(
                     e.CellBounds.X + (e.CellBounds.Width - pillW) / 2,
@@ -721,12 +1029,15 @@ namespace ADDIN.UI
             TaiTheme.Prepare(g);
             Color fill = status == DrawingBomCheckStatus.NG ? TaiTheme.DangerSoft
                 : status == DrawingBomCheckStatus.Warning ? TaiTheme.WarningSoft
+                : status == DrawingBomCheckStatus.NotApplicable ? Color.FromArgb(245, 245, 245)
                 : TaiTheme.SuccessSoft;
             Color border = status == DrawingBomCheckStatus.NG ? TaiTheme.DangerBorder
                 : status == DrawingBomCheckStatus.Warning ? TaiTheme.WarningBorder
+                : status == DrawingBomCheckStatus.NotApplicable ? Color.FromArgb(210, 210, 210)
                 : TaiTheme.SuccessBorder;
             Color fg = status == DrawingBomCheckStatus.NG ? TaiTheme.Danger
                 : status == DrawingBomCheckStatus.Warning ? TaiTheme.Warning
+                : status == DrawingBomCheckStatus.NotApplicable ? TaiTheme.TextMuted
                 : TaiTheme.Success;
 
             TaiTheme.FillRound(g, bounds, bounds.Height / 2, fill, border);
@@ -740,7 +1051,7 @@ namespace ADDIN.UI
             Rectangle textRect = new Rectangle(dotX + dotSize + 4, bounds.Y, bounds.Width - (dotSize + 16), bounds.Height);
             using (var font = new Font("Segoe UI", 9F, FontStyle.Bold))
             {
-                TextRenderer.DrawText(g, StatusText(status), font, textRect, fg,
+                TextRenderer.DrawText(g, ReviewStatusText(status), font, textRect, fg,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
             }
         }
@@ -806,6 +1117,15 @@ namespace ADDIN.UI
                     SelectionForeColor = TaiTheme.Text,
                     Padding = new Padding(8, 2, 8, 2),
                     Font = new Font("Segoe UI", 10F, FontStyle.Regular)
+                }
+            };
+            grid.PreviewKeyDown += (s, e) =>
+            {
+                if (e.KeyCode == Keys.Up || e.KeyCode == Keys.Down ||
+                    e.KeyCode == Keys.Left || e.KeyCode == Keys.Right ||
+                    e.KeyCode == Keys.Tab || e.KeyCode == Keys.Enter)
+                {
+                    e.IsInputKey = true;
                 }
             };
             UIHelper.EnableDoubleBuffer(grid);

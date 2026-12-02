@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003" ToolsVersion="15.0">
   <Import Project="$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props" Condition="Exists('$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props')" />
   <PropertyGroup>
@@ -113,6 +113,9 @@
       <SubType>UserControl</SubType>
     </Compile>
     <Compile Include="UI\NativeToolPropertyManagerPage.cs" />
+    <Compile Include="UI\AddinCommandLock.cs">
+      <SubType>UserControl</SubType>
+    </Compile>
     <Compile Include="UI\NativeToolWorkflow.cs">
       <SubType>UserControl</SubType>
     </Compile>
@@ -122,15 +125,6 @@
     <Compile Include="Commands\NativeToolBridges.cs" />
     <Compile Include="Commands\RepairDanglingDimensions.Native.cs" />
     <Compile Include="UI\MirrorAssemblyPropertyManagerPage.cs" />
-    <Compile Include="UI\AutoFrameJointTaskPaneLauncher.cs">
-      <SubType>UserControl</SubType>
-    </Compile>
-    <Compile Include="UI\AutoFrameJoint\AutoFrameJointSelectionPage.cs" />
-    <Compile Include="Commands\AutoFrameJoint\AutoFrameJointCommandEntry.cs" />
-    <Compile Include="Commands\AutoFrameJoint\AutoFrameJointReadOnlyProbe.cs" />
-    <Compile Include="Commands\AutoFrameJoint\AutoFrameJointGeometryMath.cs" />
-    <Compile Include="Commands\AutoFrameJoint\AutoFrameJointGhostPreview.cs" />
-    <Compile Include="Commands\AutoFrameJoint\AutoFrameJointGhostSessionManager.cs" />
     <Compile Include="UI\VCutBendAssignmentControl.cs">
       <SubType>UserControl</SubType>
     </Compile>
@@ -217,7 +211,6 @@
     <Compile Include="Commands\AutoVCutSectionCommand.Assembly.cs" />
     <Compile Include="Commands\AutoVCutSectionCommand.PartLayout.cs" />
     <Compile Include="Commands\AutoVCutSectionCommand.PartMarks.cs" />
-    <Compile Include="Commands\AutoVCutSectionCommand.OmoteMark.cs" />
     <Compile Include="Commands\PartSectionLayoutPlanner.cs" />
     <Compile Include="Commands\VCutPropertySetupCommand.cs" />
     <Compile Include="Commands\BendPanelGeometry.cs" />
@@ -265,6 +258,7 @@
     <Compile Include="Commands\LenhMakeHole.cs" />
     <Compile Include="Commands\MakeHoleOptions.cs" />
     <Compile Include="Commands\SoSanhDfTk.cs" />
+    <Compile Include="Commands\DfTkFlatPatternOverlay.cs" />
     <Compile Include="Commands\CheckUraOmote.cs" />
     <Compile Include="Commands\CheckKegaki.cs" />
     <Compile Include="Commands\CheckKegaki.TableContent.cs" />
@@ -317,6 +311,8 @@
     </Compile>
     <Compile Include="Commands\CheckBalloon.cs" />
     <Compile Include="Commands\CheckDrawingBom.cs" />
+    <Compile Include="Commands\CdFlatSidePilotPolicy.cs" />
+    <Compile Include="Commands\CdIsolatedVisibleFlatSideVerifier.cs" />
     <Compile Include="Commands\ExcelDrawingCheckExporter.cs" />
     <Compile Include="Commands\CheckRound.cs" />
     <Compile Include="Commands\CheckSamePart.cs" />
@@ -327,6 +323,34 @@
       <DependentUpon>SamePartToleranceInputDialog.cs</DependentUpon>
     </Compile>
     <Compile Include="Commands\CheckAssemblyHole.cs" />
+    <Compile Include="Commands\CheckAssemblyHole.Results.cs" />
+    <Compile Include="Commands\CheckAssemblyHole.MissingPattern.cs" />
+    <Compile Include="Commands\CheckAssemblyHole.SkippedPattern.cs" />
+    <Compile Include="UI\AutoFrameJointTaskPaneLauncher.cs">
+      <SubType>UserControl</SubType>
+    </Compile>
+    <Compile Include="UI\AutoFrameJoint\AutoFrameJointSelectionPage.cs" />
+    <Compile Include="Commands\AutoFrameJoint\AutoFrameJointCommandEntry.cs" />
+    <Compile Include="Commands\AutoFrameJoint\AutoFrameJointReadOnlyProbe.cs" />
+    <Compile Include="Commands\AutoFrameJoint\AutoFrameJointGeometryMath.cs" />
+    <Compile Include="Commands\AutoFrameJoint\AutoFrameJointGhostPreview.cs" />
+    <Compile Include="Commands\AutoFrameJoint\AutoFrameJointLayerSolver.cs" />
+    <Compile Include="Commands\AutoFrameJoint\AutoFrameJointLayerSolver.UnequalStepped.cs" />
+    <Compile Include="Commands\AutoFrameJoint\AutoFrameJointGhostSessionManager.cs" />
+    <Compile Include="UI\CircleFaceTubeLayoutTaskPaneLauncher.cs">
+      <SubType>UserControl</SubType>
+    </Compile>
+    <Compile Include="Commands\CircleFaceTubeLayout\BoundaryRails.cs" />
+    <Compile Include="Commands\CircleFaceTubeLayout\CircleFaceTubeLayoutCommand.cs" />
+    <Compile Include="Commands\CircleFaceTubeLayout\CircleFaceTubeLayoutCommandEntry.cs" />
+    <Compile Include="Commands\CircleFaceTubeLayout\CircleFaceTubeLayoutForm.cs">
+      <SubType>Form</SubType>
+    </Compile>
+    <Compile Include="Commands\CircleFaceTubeLayout\SwFaceLayout.cs" />
+    <Compile Include="Commands\CircleFaceTubeLayout\TubeGeometry.cs" />
+    <Compile Include="Commands\CircleFaceTubeLayout\TubeLayoutSolver.cs" />
+    <Compile Include="Commands\AutoVCutSectionCommand.OmoteMark.cs" />
+    <Compile Include="Commands\ExcelBalloonCheckExporter.cs" />
     <Compile Include="Commands\CheckAssemblyHole.ConnectionGroups.cs" />
     <Compile Include="Commands\CheckAssemblyHole.PartRelations.cs" />
     <Compile Include="Commands\CheckAssemblyHole.MaterialEvidence.cs" />
@@ -341,10 +365,47 @@
     <Compile Include="Commands\CheckAssemblyHole.Cg34GroundTruthAudit.cs" />
     <Compile Include="Commands\CheckAssemblyHole.Cg35ContrastAudit.cs" />
     <Compile Include="Commands\CheckAssemblyHole.Cg36ManualLabels.cs" />
-    <Compile Include="Commands\CheckAssemblyHole.Results.cs" />
-    <Compile Include="Commands\CheckAssemblyHole.MissingPattern.cs" />
-    <Compile Include="Commands\CheckAssemblyHole.SkippedPattern.cs" />
+    <Compile Include="Commands\CheckAssemblyHole.Intent.cs" />
+    <Compile Include="Commands\CheckHoleIntent.cs" />
+    <Compile Include="Commands\CheckHoleProductionHeader.cs">
+      <SubType>UserControl</SubType>
+    </Compile>
+    <Compile Include="Commands\CheckHoleUiPolicy.cs" />
+    <Compile Include="Commands\CheckAssemblyHole.ProductionPreview.cs" />
+    <Compile Include="Commands\CheckHoleDirectMark.cs" />
+    <Compile Include="Commands\CheckHoleViewportLayer.cs" />
+    <Compile Include="Commands\CheckHoleVisibilityMesh.cs" />
+    <Compile Include="Commands\CheckAssemblyHole.PreviewGeometry.cs" />
+    <Compile Include="UI\BalloonCheckReviewForm.cs">
+      <SubType>Form</SubType>
+    </Compile>
+    <Compile Include="UI\BalloonCheckReviewIntegration.cs">
+      <SubType>UserControl</SubType>
+    </Compile>
+    <Compile Include="UI\SamePartCheckReviewForm.cs">
+      <SubType>Form</SubType>
+    </Compile>
+    <Compile Include="UI\SamePartCheckReviewIntegration.cs">
+      <SubType>UserControl</SubType>
+    </Compile>
+    <Compile Include="Commands\ThaoTacBomTaskPane.CheckReview.cs" />
+    <Compile Include="UI\BomCheckReviewAdapter.cs" />
+    <Compile Include="UI\CompletedCheckExcelExporter.cs" />
+    <Compile Include="UI\CompletedCheckReviewData.cs" />
+    <Compile Include="UI\CompletedCheckReviewForm.cs">
+      <SubType>Form</SubType>
+    </Compile>
+    <Compile Include="UI\SheetCheckReviewAdapter.cs" />
     <Compile Include="Commands\CheckHoleResultsForm.cs" />
+    <Compile Include="Commands\CheckStudInterference.cs" />
+    <Compile Include="Commands\CheckStudInterference.Layout.cs" />
+    <Compile Include="Commands\NameStudFeatureCommand.cs" />
+    <Compile Include="Commands\CheckStudResultsView.cs">
+      <SubType>UserControl</SubType>
+    </Compile>
+    <Compile Include="UI\BomTaskPaneControl.CheckHole.cs">
+      <SubType>UserControl</SubType>
+    </Compile>
     <Compile Include="Commands\CheckHolePointCache.cs" />
     <Compile Include="Commands\RoundHolePreviewForm.cs">
       <SubType>Form</SubType>
@@ -372,6 +433,7 @@
     <Compile Include="HoleManagement\HoleMetadataService.cs" />
     <Compile Include="HoleManagement\HoleGeometryAnalyzer.cs" />
     <Compile Include="HoleManagement\HoleFamilyResolver.cs" />
+    <Compile Include="HoleManagement\HoleHighlightPreview.cs" />
     <Compile Include="Properties\Resources.Designer.cs">
       <AutoGen>True</AutoGen>
       <DesignTime>True</DesignTime>
@@ -453,12 +515,6 @@
       <SubType>Form</SubType>
     </Compile>
     <Compile Include="UI\DrawingBomCheckReviewIntegration.cs">
-      <SubType>UserControl</SubType>
-    </Compile>
-    <Compile Include="UI\SamePartCheckReviewForm.cs">
-      <SubType>Form</SubType>
-    </Compile>
-    <Compile Include="UI\SamePartCheckReviewIntegration.cs">
       <SubType>UserControl</SubType>
     </Compile>
     <Compile Include="UI\DxfBomDrawingReviewForm.cs">
@@ -618,6 +674,26 @@
     <Content Include="Images\vcutsection.png">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="UI\BomTaskPaneControl.Kadai.cs">
+      <SubType>UserControl</SubType>
+    </Compile>
+    <Compile Include="UI\KadaiForm.cs">
+      <SubType>Form</SubType>
+    </Compile>
+    <Compile Include="Commands\Kadai\KadaiCadContracts.cs" />
+    <Compile Include="Commands\Kadai\KadaiJointGeometry.cs" />
+    <Compile Include="Commands\Kadai\KadaiNativePrototype.cs" />
+    <Compile Include="Commands\Kadai\KadaiNativePrototype.Mates.cs" />
+    <Compile Include="Commands\Kadai\KadaiNativePrototype.References.cs" />
+    <Compile Include="Commands\Kadai\KadaiPlanner.cs" />
+    <Compile Include="Commands\Kadai\KadaiPreviewBackend.cs" />
+    <Compile Include="Commands\Kadai\KadaiTubeLayout.cs" />
+    <Compile Include="Commands\Kadai\KadaiNativePrototype.Tubes.cs" />
+    <Compile Include="UI\KadaiTubeOptionsDialog.cs">
+      <SubType>UserControl</SubType>
+    </Compile>
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
   <PropertyGroup>

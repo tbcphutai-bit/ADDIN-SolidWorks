@@ -18,7 +18,7 @@ namespace ADDIN.UI
         private const int SelectionGroupId = 1, EdgeId = 2, FaceId = 3, SidePointId = 4, SeedId = 5;
         private const int HoleGroupId = 10, SizeId = 11, LabelId = 12;
         private const int SpacingGroupId = 20, DirectionId = 21, EdgeOffsetId = 22;
-        private const int LeftOffsetId = 23, RightOffsetId = 24, PitchId = 25;
+        private const int LeftOffsetId = 23, RightOffsetId = 24, PitchId = 25, WizardModeId = 27;
         private const int HintGroupId = 30, HintId = 31;
         private const int PatternGroupId = 40, PatternId = 41, PatternSummaryId = 42;
         private const int EdgeMark = 1, FaceMark = 2, PointMark = 4, SeedMark = 8;
@@ -47,7 +47,7 @@ namespace ADDIN.UI
         private string selectionError;
         private PropertyManagerPage2 page;
         private PropertyManagerPageSelectionbox edgeBox;
-        private PropertyManagerPageCombobox sizeBox, labelBox, directionBox;
+        private PropertyManagerPageCombobox sizeBox, labelBox, directionBox, wizardModeBox;
         private PropertyManagerPageNumberbox edgeOffsetBox, leftOffsetBox, rightOffsetBox, pitchBox;
 
         private bool updateRequested, resetRequested, acceptedUpdate;
@@ -156,8 +156,10 @@ namespace ADDIN.UI
                 "Chọn cạnh để tạo mới bằng ✓; chọn Curve Pattern trên cây để dùng Update hole.",
                 swSelectType_e.swSelEDGES, swSelectType_e.swSelBODYFEATURES);
 
-            // The four distances first, then the sketch that explains them.
             var spacing = Group(SpacingGroupId, "2. Bố trí lỗ (mm)", true);
+            wizardModeBox = Combo(spacing, WizardModeId, "Định vị Hole Wizard", new[] { "3D", "2D / Slot" }, false,
+                "3D: đặt lỗ trên một hoặc nhiều mặt. 2D / Slot: mở Hole Wizard với mặt phẳng để chọn kiểu slot.");
+            wizardModeBox.CurrentSelection = draft.UsePlanarHoleWizard ? (short)1 : (short)0;
             edgeOffsetBox = Length(spacing, EdgeOffsetId, "X – cách cạnh", draft.EdgeOffsetMm);
             leftOffsetBox = Length(spacing, LeftOffsetId, "L – cách đầu cạnh", draft.LeftOffsetMm);
             rightOffsetBox = Length(spacing, RightOffsetId, "R – cách cuối cạnh", draft.RightOffsetMm);
@@ -576,14 +578,22 @@ namespace ADDIN.UI
             }
             catch (Exception ex) { acceptedOptions = null; acceptedUpdate = false; acceptedPattern = false; closeError = ex.Message; }
         }
+        internal Action<Action> RunCompletion { get; set; }
+
         public void AfterClose()
+        {
+            if (RunCompletion == null) FinishAfterClose();
+            else RunCompletion(FinishAfterClose);
+        }
+
+        private void FinishAfterClose()
         {
             if (released) return;
             released = true; shown = false; closing = true;
             ++selectionRequest; selectionPending = false;
             selectionBoxes.Clear(); currentSelection.Clear();
             DeleteDiagram();
-            page = null; edgeBox = null; sizeBox = null; labelBox = null; directionBox = null;
+            page = null; edgeBox = null; sizeBox = null; labelBox = null; directionBox = null; wizardModeBox = null;
             edgeOffsetBox = null; leftOffsetBox = null; rightOffsetBox = null; pitchBox = null; patternButton = null;
             closed?.Invoke(this);
             if (dismissed)
@@ -677,6 +687,7 @@ namespace ADDIN.UI
         {
             if (closing) return;
             if (id == DirectionId) draft.Direction = index >= 0 && index < MakeHolePageValues.Directions.Length ? MakeHolePageValues.Directions[index] : "";
+            else if (id == WizardModeId && index >= 0 && index <= 1) draft.UsePlanarHoleWizard = index == 1;
             else if (id == SizeId && index >= 0 && index < sizes.Length) draft.SizeText = sizes[index];
             else if (id == LabelId && index >= 0 && index < labels.Length) draft.HoleLabel = labels[index];
             UpdateReadyState();
@@ -744,6 +755,7 @@ namespace ADDIN.UI
                     labelBox.EditText = draft.HoleLabel ?? "";
                     int direction = Array.IndexOf(MakeHolePageValues.Directions, draft.Direction);
                     directionBox.CurrentSelection = (short)Math.Max(0, direction);
+                    wizardModeBox.CurrentSelection = draft.UsePlanarHoleWizard ? (short)1 : (short)0;
                     edgeOffsetBox.Value = draft.EdgeOffsetMm / 1000;
                     leftOffsetBox.Value = draft.LeftOffsetMm / 1000;
                     rightOffsetBox.Value = draft.RightOffsetMm / 1000;

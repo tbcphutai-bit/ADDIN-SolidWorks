@@ -23,16 +23,20 @@ namespace ADDIN.HoleManagement
 
         public static void Initialize(ISldWorks app)
         {
-            if (definition != null || app == null) return;
+            if (definition != null) return;
+            if (app == null) return;
             definition = app.DefineAttribute(DefinitionName) as AttributeDef;
             if (definition == null) throw new InvalidOperationException("Khong tao duoc Hole AttributeDef.");
-            // DefineAttribute can attach to a definition already registered in this session.
-            definition.AddParameter("ManagedBy", (int)swParamType_e.swParamTypeString, 0, 0);
-            definition.AddParameter("FamilyId", (int)swParamType_e.swParamTypeString, 0, 0);
-            definition.AddParameter("Label", (int)swParamType_e.swParamTypeString, 0, 0);
-            definition.AddParameter("DiameterMm", (int)swParamType_e.swParamTypeString, 0, 0);
-            definition.AddParameter("Role", (int)swParamType_e.swParamTypeString, 0, 0);
-            definition.Register();
+            // DefineAttribute may return an already registered definition when the add-in
+            // is reloaded. AddParameter returns false for existing parameters; only register
+            // if a new parameter was added.
+            bool added = false;
+            added |= definition.AddParameter("ManagedBy", (int)swParamType_e.swParamTypeString, 0, 0);
+            added |= definition.AddParameter("FamilyId", (int)swParamType_e.swParamTypeString, 0, 0);
+            added |= definition.AddParameter("Label", (int)swParamType_e.swParamTypeString, 0, 0);
+            added |= definition.AddParameter("DiameterMm", (int)swParamType_e.swParamTypeString, 0, 0);
+            added |= definition.AddParameter("Role", (int)swParamType_e.swParamTypeString, 0, 0);
+            if (added) definition.Register();
         }
 
         public static HoleMetadata Read(ModelDoc2 model, Feature feature)
@@ -67,7 +71,7 @@ namespace ADDIN.HoleManagement
             if (attribute == null)
                 attribute = definition.CreateInstance5(model, feature,
                     "ADDIN_HOLE_" + Guid.NewGuid().ToString("N"), 1,
-                    (int)swInConfigurationOpts_e.swThisConfiguration);
+                    (int)swInConfigurationOpts_e.swAllConfiguration);
             if (attribute == null) throw new InvalidOperationException("Khong gan duoc attribute vao feature.");
             Set(attribute, "ManagedBy", "ADDIN");
             Set(attribute, "FamilyId", value.FamilyId);
@@ -89,6 +93,7 @@ namespace ADDIN.HoleManagement
             // Some interop wrappers do not expose IEntity on Feature. Attribute features
             // are still discoverable by their owner entity.
             long target = ComIdentity(feature);
+            string targetName = SafeFeatureName(feature);
             for (Feature candidate = model.FirstFeature() as Feature; candidate != null;
                 candidate = candidate.GetNextFeature() as Feature)
             {
@@ -97,12 +102,26 @@ namespace ADDIN.HoleManagement
                     if (!string.Equals(candidate.GetTypeName2(), "Attribute", StringComparison.OrdinalIgnoreCase))
                         continue;
                     SwAttribute found = candidate.GetSpecificFeature2() as SwAttribute;
-                    object owner = found == null ? null : found.GetEntity();
-                    if (owner != null && ComIdentity(owner) == target) return found;
+                    if (found == null || found.GetParameter("ManagedBy") == null ||
+                        found.GetParameter("FamilyId") == null)
+                        continue;
+                    object owner = found.GetEntity();
+                    if (owner == null) continue;
+                    if (ComIdentity(owner) == target) return found;
+                    Feature ownerFeature = owner as Feature;
+                    if (ownerFeature != null && !string.IsNullOrEmpty(targetName) &&
+                        string.Equals(SafeFeatureName(ownerFeature), targetName, StringComparison.Ordinal))
+                        return found;
                 }
                 catch (Exception ex) { Debug.WriteLine("[HOLE FAMILY] Attribute lookup skipped: " + ex.Message); }
             }
             return null;
+        }
+
+        private static string SafeFeatureName(Feature feature)
+        {
+            try { return feature == null ? "" : feature.Name ?? ""; }
+            catch { return ""; }
         }
 
         private static long ComIdentity(object value)
@@ -121,7 +140,10 @@ namespace ADDIN.HoleManagement
         private static void Set(SwAttribute attribute, string name, string value)
         {
             Parameter parameter = attribute.GetParameter(name) as Parameter;
-            if (parameter == null || !parameter.SetStringValue(value ?? ""))
+            if (parameter == null)
+                throw new InvalidOperationException("Khong ghi duoc hole attribute " + name);
+            if (!parameter.SetStringValue2(value ?? "", (int)swInConfigurationOpts_e.swAllConfiguration, "") &&
+                !parameter.SetStringValue(value ?? ""))
                 throw new InvalidOperationException("Khong ghi duoc hole attribute " + name);
         }
     }

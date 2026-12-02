@@ -191,6 +191,8 @@ namespace ADDIN.UI
             }
             catch (Exception ex) { accepted = null; cancelled = null; error = ex.Message; }
         }
+        internal Action<Action> RunCompletion { get; set; }
+
         public void AfterClose()
         {
             if (released) return;
@@ -198,7 +200,11 @@ namespace ADDIN.UI
             released = true; Closing = true; shown = false; Page = null;
             var dispatcher = lifetimeDispatcher;
             lifetimeDispatcher = null;
-            Action finish = () => FinishAfterClose(nativePage, dispatcher);
+            Action finish = () =>
+            {
+                if (RunCompletion == null) FinishAfterClose(nativePage, dispatcher);
+                else RunCompletion(() => FinishAfterClose(nativePage, dispatcher));
+            };
             if (dispatcher != null && dispatcher.IsHandleCreated && !dispatcher.IsDisposed)
                 dispatcher.BeginInvoke(finish);
             else finish();

@@ -190,10 +190,9 @@ namespace ADDIN.UI
         {
             shown = false;
             page = null;
-            closed?.Invoke(this);
-            if (!executeAfterClose) return;
             try
             {
+                if (!executeAfterClose) return;
                 string sourcePath = model.GetPathName();
                 if (string.IsNullOrWhiteSpace(sourcePath)) throw new InvalidOperationException("Lưu Assembly gốc trước khi mirror.");
                 string output;
@@ -220,6 +219,7 @@ namespace ADDIN.UI
                 Notify("Không tạo được Assembly mirror:\n" + ex.Message +
                     "\nKhông có Assembly kết quả sai nào được giữ lại.", swMessageBoxIcon_e.swMbStop);
             }
+            finally { closed?.Invoke(this); }
         }
 
         public bool OnHelp()

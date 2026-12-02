@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 
 using System.Collections.Generic;
 
@@ -395,8 +395,7 @@ namespace ADDIN
         public void Init(ISldWorks app)
 
         {
-            assemblyHoleChecker?.CloseResults();
-            assemblyHoleChecker = null;
+            ResetCheckHoleModes();
 
             swApp = app;
 
@@ -481,16 +480,19 @@ namespace ADDIN
         public void ShutdownFromSolidWorks()
 
         {
-            assemblyHoleChecker?.CloseResults();
-            assemblyHoleChecker = null;
+            solidWorksClosing = true;
+            CloseKadaiForm();
+            ResetCheckHoleModes();
 
             CloseDxfCheckWindow();
             CloseBendMinimumWindow();
             CloseDrawingBomCheckReview();
-
-            solidWorksClosing = true;
+            CloseBalloonCheckReview();
+            CloseSamePartCheckReview();
+            actions?.CloseCheckResultReview();
 
             DismissNativeMakeHolePage();
+            makeHoleCommand?.ResetPendingCommand();
             DismissNativeModelCommand();
             autoSplinePage?.Dismiss();
 
@@ -1070,94 +1072,100 @@ namespace ADDIN
 
         {
 
-            btnLoadBom.Click += btnLoadBom_Click;
+            BindAddinCommand(btnLoadBom, btnLoadBom_Click);
 
-            btnClearBom.Click += btnClearBom_Click;
+            BindAddinCommand(btnClearBom, btnClearBom_Click);
 
-            btnCheckDfTk.Click += btnCheckDfTk_Click;
+            BindAddinCommand(btnCheckDfTk, btnCheckDfTk_Click);
 
-            btnCheckUraOmote.Click += btnCheckUraOmote_Click;
+            BindAddinCommand(btnCheckUraOmote, btnCheckUraOmote_Click);
 
-            btnCheckKegaki.Click += btnCheckKegaki_Click;
+            BindAddinCommand(btnCheckKegaki, btnCheckKegaki_Click);
 
-            btnCheckAll.Click += btnCheckAll_Click;
+            BindAddinCommand(btnCheckAll, btnCheckAll_Click);
 
-            btnCheckRound.Click += btnCheckRound_Click;
+            BindAddinCommand(btnCheckRound, btnCheckRound_Click);
 
-            btnCheckSamePart.Click += btnCheckSamePart_Click;
+            BindAddinCommand(btnCheckSamePart, btnCheckSamePart_Click);
 
             if (btnCheckDrawingBom != null)
 
-                btnCheckDrawingBom.Click += btnCheckDrawingBom_Click;
+                BindAddinCommand(btnCheckDrawingBom, btnCheckDrawingBom_Click);
 
             button1.Click += cancel_Click;
 
-            btnGetWL.Click += btnGetWL_Click;
+            BindAddinCommand(btnGetWL, btnGetWL_Click);
 
-            btnNote.Click += btnNote_Click;
+            BindAddinCommand(btnNote, btnNote_Click);
 
-            btnNote.MouseUp += btnNote_MouseUp;
+            btnNote.MouseUp += (sender, e) =>
+            {
+                if (e.Button == MouseButtons.Right)
+                    RunAddinCommand("Note", () => btnNote_MouseUp(sender, e));
+            };
+            BindAddinCommand(btnRepair3DSpline, btnRepair3DSpline_Click);
+            BindAddinCommand(btnEdgeToEqualSpline, btnEdgeToEqualSpline_Click);
 
-            btnText.Click += btnText_Click;
+            BindAddinCommand(btnText, btnText_Click);
 
-            btnInsertBalloon.Click += btnInsertBalloon_Click;
+            BindAddinCommand(btnInsertBalloon, btnInsertBalloon_Click);
 
-            btnDeleteNote.Click += btnDeleteNote_Click;
+            BindAddinCommand(btnDeleteNote, btnDeleteNote_Click);
 
-            btnDeleteText.Click += btnDeleteText_Click;
+            BindAddinCommand(btnDeleteText, btnDeleteText_Click);
 
-            btnHorizontalAlignment.Click += btnHorizontalAlignment_Click;
+            BindAddinCommand(btnHorizontalAlignment, btnHorizontalAlignment_Click);
 
-            btnRotateCw.Click += btnRotateCw_Click;
+            BindAddinCommand(btnRotateCw, btnRotateCw_Click);
 
-            btnRotateCcw.Click += btnRotateCcw_Click;
+            BindAddinCommand(btnRotateCcw, btnRotateCcw_Click);
 
-            dimvang.Click += dimvang_Click;
+            BindAddinCommand(dimvang, dimvang_Click);
 
-            btnFixScale.Click += btnFixScale_Click;
+            BindAddinCommand(btnFixScale, btnFixScale_Click);
 
-            btnDimKegaki.Click += btnDimKegaki_Click;
+            BindAddinCommand(btnDimKegaki, btnDimKegaki_Click);
 
             if (btnDimKichThuocLo != null)
 
-                btnDimKichThuocLo.Click += btnDimKichThuocLo_Click;
+                BindAddinCommand(btnDimKichThuocLo, btnDimKichThuocLo_Click);
 
             if (btnRepairDim != null)
 
-                btnRepairDim.Click += btnRepairDim_Click;
+                BindAddinCommand(btnRepairDim, btnRepairDim_Click);
 
-            btnDimMatCat.Click += btnDimMatCat_Click;
+            BindAddinCommand(btnDimMatCat, btnDimMatCat_Click);
 
-            btnVCutSection.Click += btnVCutSection_Click;
+            BindAddinCommand(btnVCutSection, btnVCutSection_Click);
 
-            btnVCutPropertySetup.Click += btnVCutPropertySetup_Click;
+            BindAddinCommand(btnVCutPropertySetup, btnVCutPropertySetup_Click);
 
-            vCutBendAssignmentControl.SaveRequested += vCutBendAssignmentControl_SaveRequested;
+            vCutBendAssignmentControl.SaveRequested += (sender, e) => RunAddinCommand("Set bend line", () => vCutBendAssignmentControl_SaveRequested(sender, e), AddinCommandGroup.BendLine);
 
-            vCutBendAssignmentControl.RefreshRequested += vCutBendAssignmentControl_RefreshRequested;
+            vCutBendAssignmentControl.RefreshRequested += (sender, e) => RunAddinCommand("Set bend line", () => vCutBendAssignmentControl_RefreshRequested(sender, e), AddinCommandGroup.BendLine);
 
-            vCutBendAssignmentControl.CloseRequested += vCutBendAssignmentControl_CloseRequested;
+            vCutBendAssignmentControl.CloseRequested += (sender, e) => RunAddinCommand("Set bend line", () => vCutBendAssignmentControl_CloseRequested(sender, e), AddinCommandGroup.BendLine);
 
-            vCutBendAssignmentControl.BendSelected += vCutBendAssignmentControl_BendSelected;
-            vCutBendAssignmentControl.MinimumSelected += row => vCutPropertySetupCommand?.SelectMinimum(row);
+            vCutBendAssignmentControl.BendSelected += row => RunAddinCommand("Set bend line", () => vCutBendAssignmentControl_BendSelected(row), AddinCommandGroup.BendLine, false);
+            vCutBendAssignmentControl.MinimumSelected += row => RunAddinCommand("Set bend line", () => vCutPropertySetupCommand?.SelectMinimum(row), AddinCommandGroup.BendLine, false);
 
-            btnSplineToArcs.Click += btnSplineToArcs_Click;
+            BindAddinCommand(btnSplineToArcs, btnSplineToArcs_Click);
 
-            btnMakeHole.Click += btnMakeHole_Click;
+            BindAddinCommand(btnMakeHole, btnMakeHole_Click, AddinCommandGroup.MakeHole);
 
-            btnRepairHole.Click += btnRepairHole_Click;
+            BindAddinCommand(btnRepairHole, btnRepairHole_Click);
 
-            btnPaintHoleSummary.Click += btnPaintHoleSummary_Click;
+            BindAddinCommand(btnPaintHoleSummary, btnPaintHoleSummary_Click);
 
             // Update button for tracked Make Hole patterns
 
-            btnMakeHoleUpdate.Click += btnMakeHoleUpdate_Click;
+            BindAddinCommand(btnMakeHoleUpdate, btnMakeHoleUpdate_Click, AddinCommandGroup.MakeHole);
 
-            btnMakeHoleAccept.Click += btnMakeHoleAccept_Click;
+            BindAddinCommand(btnMakeHoleAccept, btnMakeHoleAccept_Click);
 
-            btnMakeHolePattern.Click += btnMakeHolePattern_Click;
+            BindAddinCommand(btnMakeHolePattern, btnMakeHolePattern_Click, AddinCommandGroup.MakeHole);
 
-            btnMakeHoleReset.Click += btnMakeHoleReset_Click;
+            BindAddinCommand(btnMakeHoleReset, btnMakeHoleReset_Click, AddinCommandGroup.MakeHole);
 
             txtMakeHolePitch.TextChanged += MakeHoleTrackedInputChanged;
 
@@ -1167,37 +1175,27 @@ namespace ADDIN
 
             cboRepairHoleDiameter.Leave += MakeHoleSizeHistory_Leave;
 
-            btnModelApplyProps.Click += btnModelApplyProps_Click;
+            BindAddinCommand(btnModelApplyProps, btnModelApplyProps_Click);
 
-            btnModelUpdateProps.Click += btnModelUpdateProps_Click;
+            BindAddinCommand(btnModelUpdateProps, btnModelUpdateProps_Click);
 
-            btnModelResetProps.Click += btnModelResetProps_Click;
+            BindAddinCommand(btnModelResetProps, btnModelResetProps_Click);
 
             tabBom.SelectedIndexChanged += tabBom_SelectedIndexChanged;
 
-            if (button2 != null)
-
-            {
-
-                button2.Click -= btnXepUnit_Click;
-
-                button2.Click += btnXepUnit_Click;
-
-            }
-
             WireXepUnitButton(this);
 
-            btnOpenAssem.Click += btnOpenAssem_Click;
+            BindAddinCommand(btnOpenAssem, btnOpenAssem_Click);
 
-            btnCheckBalloon.Click += btnCheckBalloon_Click;
+            BindAddinCommand(btnCheckBalloon, btnCheckBalloon_Click);
 
             if (btnMirrorPart != null)
 
-                btnMirrorPart.Click += btnMirrorPart_Click;
+                BindAddinCommand(btnMirrorPart, btnMirrorPart_Click);
 
             if (btnCheckAssemblyHole != null)
 
-                btnCheckAssemblyHole.Click += btnCheckAssemblyHole_Click;
+                BindAddinCommand(btnCheckAssemblyHole, btnCheckAssemblyHole_Click);
 
             chkSelectAll.CheckedChanged += chkSelectAll_CheckedChanged;
 
@@ -1262,31 +1260,46 @@ namespace ADDIN
 
 
         private void btnCheckDrawingBom_Click(object sender, EventArgs e)
-
         {
+            int checkedCount = CountCheckedBomRows();
+            if (checkedCount == 0)
+            {
+                lblStatus.Text = "Hãy tick ít nhất một chi tiết trước khi CHECK DRAWING.";
+                MessageBox.Show(
+                    "Hãy tick ít nhất một chi tiết trong bảng BOM trước khi thực hiện CHECK DRAWING.",
+                    "CHECK DRAWING",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+                return;
+            }
 
             DrawingBatchCheckResult drawingResult = null;
-
             RunDrawingBomCommand(() =>
-
             {
-
                 drawingResult = drawingBomChecker?.RunBatch(
-
                     BeginProgress,
-
                     UpdateProgress,
-
                     FinishProgress,
-
                     IsDrawingBomCancelRequested, true);
                 if (drawingResult != null) { lblStatus.Text = drawingResult.Message; bomCommandToolTip?.SetToolTip(lblStatus, drawingResult.ReportPath ?? ""); }
-
             }, true, true);
-
             // Batch execution is silent; show its own completed review only after
             // the current-session display scope and input lock have been released.
             ShowDrawingBomCheckReview(drawingResult);
+        }
+
+        private int CountCheckedBomRows()
+        {
+            if (dgvModelBom == null || dgvModelBom.Rows.Count == 0)
+                return 0;
+
+            int count = 0;
+            foreach (DataGridViewRow row in dgvModelBom.Rows)
+            {
+                if (!row.IsNewRow && Convert.ToBoolean(row.Cells[0].Value ?? false))
+                    count++;
+            }
+            return count;
         }
 
         private void btnMirrorPart_Click(object sender, EventArgs e)
@@ -1316,14 +1329,18 @@ namespace ADDIN
 
 
 
-        private void btnCheckAssemblyHole_Click(object sender, EventArgs e)
+        private void RunCheckAssemblyHole()
         {
             if (!CanRunModelMacro(btnCheckAssemblyHole)) return;
             try
             {
+                CloseStudResults();
                 if (assemblyHoleChecker == null)
                 {
-                    assemblyHoleChecker = new CheckAssemblyHole(swApp);
+                    assemblyHoleChecker = new CheckAssemblyHole(swApp)
+                    {
+                        RunResultAction = action => RunAddinCommand("Check hole", action, reportBlocked: false)
+                    };
                     assemblyHoleChecker.ResultTextChanged += ShowCheckHoleInspectionReport;
                     assemblyHoleChecker.ResultsViewReady += ShowCheckHoleResultsView;
                 }
@@ -1405,21 +1422,20 @@ namespace ADDIN
 
                 }
 
-                vCutPropertySetupCommand = command;
-
                 vCutBendAssignmentControl.LoadRows(rows, properties,
 
                     command.LoadedPartTitle, command.LoadedConfiguration,
 
                     preferredFeatureName, refreshed);
 
+                vCutPropertySetupCommand = command;
                 vCutBendAssignmentControl.Visible = true;
 
                 SetModelMacroCommandsCollapsed(true);
 
                 vCutBendAssignmentControl.BringToFront();
 
-                vCutBendAssignmentControl.HighlightCurrentRow();
+                vCutBendAssignmentControl.HighlightCurrentRow(row => command.SelectFeature(row));
 
             }
 
@@ -1614,15 +1630,17 @@ namespace ADDIN
 
                             autoSplinePage = null;
 
-                    });
+                    }) { RunCompletion = CompleteAddinCommand };
 
                 autoSplinePage.Show();
+                if (autoSplinePage != null && !autoSplinePage.IsOpen) autoSplinePage = null;
 
             }
 
             catch (Exception ex)
 
             {
+                autoSplinePage = null;
 
                 MessageBox.Show(
 
@@ -1770,17 +1788,14 @@ namespace ADDIN
             panelModelCommands.Controls.Add(btnManageHoleTypes);
 
             panelModelCommands.Controls.Add(btnChangeHoleName);
+            InitializeStudNameButton();
             CreateMarkFeatureControls();
 
             RefreshHoleTypeItems(null);
 
-            btnChangeHoleName.Click += (sender, args) =>
+            BindAddinCommand(btnChangeHoleName, (sender, args) => RenameSelectedHoles());
 
-            {
-                RenameSelectedHoles();
-            };
-
-            btnManageHoleTypes.Click += (sender, args) => ShowHoleTypeManager();
+            BindAddinCommand(btnManageHoleTypes, (sender, args) => ShowHoleTypeManager());
 
             chkMakeHolePaint.Visible = false;
 
@@ -2635,8 +2650,8 @@ namespace ADDIN
                 btnVCutPropertySetup,
 
                 btnCheckDxfMacro,
+                btnCheckBendMinimum,
                 btnAutoFrameJoint
-
             };
 
 
@@ -2842,66 +2857,56 @@ namespace ADDIN
 
 
 
-        private void btnCheckBalloon_Click(object sender, EventArgs e)
-
-        {
-
-            RunDrawingBomCommand(() =>
-
-            {
-
-                List<string> drawingPaths = xepUnitDrawing == null
-
-                    ? new List<string>()
-
-                    : xepUnitDrawing.GetCheckedAssemblyDrawingPaths(dgvModelBom);
-
-                if (drawingPaths.Count == 0)
-
-                {
-
-                    MessageBox.Show("Hay tick it nhat mot UNIT co Drawing truoc.",
-
-                        "Balloon", MessageBoxButtons.OK, MessageBoxIcon.Information);
-
-                    return;
-
-                }
-
-
-
-                BalloonCheckResult result = balloonChecker == null ? null : balloonChecker.RunBatch(
-
-                    drawingPaths, BeginProgress, UpdateProgress, FinishProgress,
-
-                    IsDrawingBomCancelRequested);
-
-                if (result == null)
-
-                    return;
-
-                if (IsDrawingBomCancelRequested())
-
-                {
-
-                    lblStatus.Text = "Đã dừng CHECK BALLOON.";
-
-                    return;
-
-                }
-
-
-
-                lblStatus.Text = result.IsOk
-                    ? ("CHECK BALLOON: OK (" + result.BomRowCount + " chi tiết đủ balloon)")
-                    : ("CHECK BALLOON: NG (Thiếu balloon ở " + result.MissingItemCount + "/" + result.BomRowCount + " chi tiết)");
-
-                result.ShowSummary(this);
-
-            });
-
-        }
-
+        private void btnCheckBalloon_Click(object sender, EventArgs e)
+        {
+            List<string> drawingPaths = xepUnitDrawing == null
+                ? new List<string>()
+                : xepUnitDrawing.GetCheckedAssemblyDrawingPaths(dgvModelBom);
+
+            if (drawingPaths.Count == 0)
+            {
+                ModelDoc2 activeDoc = swApp?.ActiveDoc as ModelDoc2;
+                if (activeDoc != null && activeDoc.GetType() == (int)swDocumentTypes_e.swDocDRAWING)
+                {
+                    string path = activeDoc.GetPathName();
+                    if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+                        drawingPaths.Add(path);
+                }
+            }
+
+            if (drawingPaths.Count == 0)
+            {
+                MessageBox.Show("Hay tick it nhat mot UNIT co Drawing truoc.",
+                    "Balloon", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            BalloonCheckResult result = null;
+
+            RunDrawingBomCommand(() =>
+            {
+                result = balloonChecker == null ? null : balloonChecker.RunBatch(
+                    drawingPaths, BeginProgress, UpdateProgress, FinishProgress,
+                    IsDrawingBomCancelRequested);
+
+                if (result == null)
+                    return;
+
+                if (IsDrawingBomCancelRequested())
+                {
+                    lblStatus.Text = "Đã dừng CHECK BALLOON.";
+                    return;
+                }
+
+                lblStatus.Text = result.IsOk
+                    ? ("CHECK BALLOON: OK (" + result.BomRowCount + " chi tiết đủ balloon)")
+                    : ("CHECK BALLOON: NG (Thiếu balloon ở " + result.MissingItemCount + "/" + result.BomRowCount + " chi tiết)");
+            }, true, true);
+
+            // Show review form after input lock and command progress are released
+            ShowBalloonCheckReview(result);
+        }
+
         private void btnOpenAssem_Click(object sender, EventArgs e)
 
         {
@@ -3033,8 +3038,17 @@ namespace ADDIN
 
 
 
-            makeHoleCommand.PatternPendingHoleWizard();
-            if (!makeHoleCommand.HasPendingHybridPattern) ClearPendingMakeHoleContext();
+            if (makeHoleNativePatternActive || makeHoleNativeResetPending) return;
+            makeHoleNativePatternCanceled = false;
+            makeHoleStartingNativePattern = true;
+            try { makeHoleCommand.PatternPendingHoleWizard(); }
+            finally
+            {
+                makeHoleStartingNativePattern = false;
+                makeHoleNativePatternActive = makeHoleCommand.StartedNativeCurvePattern;
+            }
+            if (!makeHoleNativePatternActive && !makeHoleCommand.HasPendingHybridPattern)
+                ClearPendingMakeHoleContext();
 
             UpdateMakeHolePatternButton();
 
@@ -3046,6 +3060,7 @@ namespace ADDIN
 
         {
             if (nativeMakeHolePage != null) { nativeMakeHolePage.RequestReset(); return; }
+            if (makeHoleNativeResetPending) return;
 
 
             ResetMakeHolePendingWork();
@@ -3058,6 +3073,7 @@ namespace ADDIN
 
         {
             if (nativeMakeHolePage != null) { nativeMakeHolePage.RequestUpdate(); return; }
+            if (makeHoleNativePatternActive || makeHoleWaitingForWizardClose || makeHoleNativeResetPending) return;
 
 
             if (makeHoleCommand == null)
@@ -3074,21 +3090,16 @@ namespace ADDIN
 
             double pitch;
 
-            bool ok;
-
-
-
             if (TryParsePositiveMillimeter(txtMakeHolePitch.Text, out pitch))
-
-                ok = makeHoleCommand.UpdateTrackedMakeHolePattern(pitch);
-
+                makeHoleCommand.UpdateTrackedMakeHolePattern(pitch);
             else
-
-                ok = makeHoleCommand.UpdateTrackedMakeHolePattern();
-
+                makeHoleCommand.UpdateTrackedMakeHolePattern();
 
 
-            SetMakeHoleUpdateButtonState(!ok && makeHoleCommand.IsMakeHoleUpdateRequired());
+
+            SetMakeHoleUpdateButtonState(TryParsePositiveMillimeter(txtMakeHolePitch.Text, out pitch)
+                ? makeHoleCommand.IsMakeHoleUpdateRequired(pitch)
+                : makeHoleCommand.IsMakeHoleUpdateRequired());
 
         }
 
@@ -3192,11 +3203,10 @@ namespace ADDIN
 
         {
 
+            if (makeHoleCommand != null)
+                makeHoleCommand.RunDeferredWork = action => RunAddinCommand("Make hole", action, AddinCommandGroup.MakeHole, false);
             if (repairHoleViewModel == null)
-
                 return;
-
-
 
             repairHoleViewModel.Initialize(
 
@@ -5201,50 +5211,31 @@ namespace ADDIN
 
 
             // Never permit a leaked/queued click to start a second command while
-
             // the first command is pumping messages through Application.DoEvents().
-
             if (drawingBomCommandInProgress)
-
                 return;
 
-
+            actions?.EnsureRootDocumentActive();
 
             drawingBomCommandInProgress = true;
-
             drawingBomCancelRequested = false;
-
             try
-
             {
-
                 if (lockInput)
-
                     BeginSolidWorksInputLock();
-
                 KeepDrawingBomTabVisible();
-
                 command();
-
             }
-
             finally
-
             {
-
                 bool showCanceledMessage = drawingBomCancelRequested;
-
                 KeepDrawingBomTabVisible();
-
                 if (lockInput)
-
                     EndSolidWorksInputLock();
-
                 drawingBomCommandInProgress = false;
-
                 drawingBomCancelRequested = false;
-
                 UpdateBomCommandButtonState();
+                actions?.EnsureRootDocumentActive();
 
                 if (showCanceledMessage && !silent)
 
@@ -5721,9 +5712,7 @@ namespace ADDIN
 
                     {
 
-                        button.Click -= btnXepUnit_Click;
-
-                        button.Click += btnXepUnit_Click;
+                        BindAddinCommand(button, btnXepUnit_Click);
 
                     }
 
@@ -6044,7 +6033,11 @@ namespace ADDIN
 
 
         private void MakeHoleUpdateTimer_Tick(object sender, EventArgs e)
+        {
+            RunAddinCommand("Make hole", RefreshMakeHoleUpdateState, reportBlocked: false);
+        }
 
+        private void RefreshMakeHoleUpdateState()
         {
             if (nativeMakeHolePage != null || nativeModelCommandPage != null ||
                 (autoSplinePage != null && autoSplinePage.IsOpen) ||
@@ -7223,6 +7216,8 @@ namespace ADDIN
 
         private bool IsModelMacroSupported(Control button, int documentType)
         {
+            if (ReferenceEquals(button, btnKadai))
+                return documentType == (int)swDocumentTypes_e.swDocPART || documentType == (int)swDocumentTypes_e.swDocASSEMBLY;
             if (ReferenceEquals(button, btnCheckAssemblyHole) ||
                 ReferenceEquals(button, btnAutoFrameJoint))
                 return documentType == (int)swDocumentTypes_e.swDocASSEMBLY;
@@ -7254,6 +7249,7 @@ namespace ADDIN
         private void UpdateModelMacroCommandAvailability(int documentType)
         {
             if (IsDisposed || Disposing) return;
+            if (btnNameStud != null) btnNameStud.Enabled = documentType == (int)swDocumentTypes_e.swDocPART;
             UpdateModelMacroButton(btnCheckAssemblyHole, documentType, "Assembly");
             UpdateModelMacroButton(btnMirrorPart, documentType, "Part hoặc Assembly");
             UpdateModelMacroButton(btnEdgeToEqualSpline, documentType, "Part");
@@ -7261,6 +7257,7 @@ namespace ADDIN
             UpdateModelMacroButton(btnVCutPropertySetup, documentType, "Part");
             UpdateModelMacroButton(btnCheckBendMinimum, documentType, "Part hoặc Assembly");
             UpdateModelMacroButton(btnAutoFrameJoint, documentType, "Assembly");
+            UpdateModelMacroButton(btnKadai, documentType, "Part hoặc Assembly");
             // CHECK DXF works on files in a folder, independent of the active SW document.
             if (btnCheckDxfMacro != null) btnCheckDxfMacro.Enabled = true;
         }

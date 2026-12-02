@@ -149,12 +149,12 @@ namespace ADDIN.Commands
                 issues.Add(new PatternIssue
                 {
                     FirstComponent = source.ComponentOccurrence, SecondComponent = targetAnchor.ComponentOccurrence,
-                    Kind = "NG THIEU LO", IsMissingHole = true, ExpectedPitchM = pitch,
+                    Kind = "MISSING_HOLE_HINT", IsMissingHole = true, ExpectedPitchM = pitch,
                     ExpectedHole = source, ExpectedCenter = ClonePoint(surfacePoint),
                     AnchorDirection = ClonePoint(targetAnchor.Direction)
                 });
                 added++;
-                Debug.WriteLine("[CHECK HOLE ASSY] MISSING_HOLE reference=" + source.ComponentOccurrence
+                Debug.WriteLine("[CHECK HOLE ASSY] MISSING_HOLE_HINT reference=" + source.ComponentOccurrence
                     + ", missingOn=" + targetAnchor.ComponentOccurrence + ", center=" + FormatPointMm(surfacePoint)
                     + ", expectedPitch=" + FormatMm(pitch) + "mm, evidence=SHARED_ROW_AND_TARGET_MATERIAL");
             }

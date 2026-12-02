@@ -23,8 +23,14 @@ namespace ADDIN.HoleManagement
                 try
                 {
                     var data = feature.GetDefinition() as SimpleHoleFeatureData2;
-                    if (data != null && data.Diameter > 0)
-                        return new HoleGeometry { Count = 1, DiameterMm = data.Diameter * 1000.0 };
+                    double? liveFaceDia = TryGetSmallestFullCylinderDiameterMm(feature);
+                    double? dataDia = data != null ? ToPositiveMm(SafeReadPositiveMeters(() => data.Diameter)) : null;
+                    double? diameterMm = liveFaceDia ?? dataDia;
+                    if (diameterMm.HasValue)
+                    {
+                        int count = ResolveFeaturePhysicalCount(feature, 1, diameterMm, null);
+                        return new HoleGeometry { Count = count, DiameterMm = diameterMm };
+                    }
                 }
                 catch (Exception ex) { Debug.WriteLine("[HOLE FAMILY] Simple hole data failed: " + ex.Message); }
             }
@@ -35,17 +41,46 @@ namespace ADDIN.HoleManagement
                     var data = feature.GetDefinition() as WizardHoleFeatureData2;
                     if (data != null)
                     {
-                        double diameter = data.HoleDiameter > 0 ? data.HoleDiameter : data.Diameter;
-                        int points = data.GetSketchPointCount();
-                        double slotLength = 0;
-                        string wizardType = Enum.GetName(typeof(swWzdHoleTypes_e), data.Type) ?? "";
-                        if (wizardType.IndexOf("Slot", StringComparison.OrdinalIgnoreCase) >= 0)
-                            try { slotLength = data.Length; }
-                            catch (Exception ex) { Debug.WriteLine("[HOLE FAMILY] Wizard slot length unavailable: " + ex.Message); }
-                        return new HoleGeometry { Count = Math.Max(1, points),
-                            DiameterMm = diameter > 0 ? (double?)(diameter * 1000.0) : null,
-                            SlotLengthMm = diameter > 0 && slotLength > diameter
-                                ? (double?)(slotLength * 1000.0) : null };
+                        int points = 1;
+                        try { points = data.GetSketchPointCount(); }
+                        catch (Exception ex) { Debug.WriteLine("[HOLE FAMILY] Wizard sketch point count failed: " + ex.Message); }
+                        string wizardType = "";
+                        try { wizardType = Enum.GetName(typeof(swWzdHoleTypes_e), data.Type) ?? ""; }
+                        catch (Exception ex) { Debug.WriteLine("[HOLE FAMILY] Wizard type unavailable: " + ex.Message); }
+                        bool isSlotWizard = wizardType.IndexOf("Slot", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                        double? liveFaceDia = isSlotWizard ? null : TryGetSmallestFullCylinderDiameterMm(feature);
+                        double? dataDia = TryReadWizardDiameterMm(data, wizardType);
+                        double? diameterMm = liveFaceDia ?? dataDia;
+                        double? slotLengthMm = null;
+
+                        if (isSlotWizard)
+                        {
+                            double slotLength = SafeReadPositiveMeters(() => data.Length);
+                            if (diameterMm.HasValue && slotLength > 0 && slotLength * 1000.0 > diameterMm.Value)
+                                slotLengthMm = slotLength * 1000.0;
+                            if (!diameterMm.HasValue || !slotLengthMm.HasValue)
+                            {
+                                HoleGeometry faceGeometry = AnalyzeFacesAndSketchSlots(feature);
+                                if (faceGeometry != null)
+                                {
+                                    if (!diameterMm.HasValue) diameterMm = faceGeometry.DiameterMm;
+                                    if (!slotLengthMm.HasValue && faceGeometry.SlotLengthMm.HasValue)
+                                        slotLengthMm = faceGeometry.SlotLengthMm;
+                                }
+                            }
+                        }
+
+                        int count = ResolveFeaturePhysicalCount(feature, Math.Max(1, points), diameterMm, slotLengthMm);
+                        Debug.WriteLine("[HOLE FAMILY] Wizard=" + feature.Name + ", WzdType=" + wizardType +
+                            ", FaceDia=" + liveFaceDia + ", DataDia=" + dataDia +
+                            ", SlotLength=" + slotLengthMm + ", Points=" + points + ", Count=" + count);
+                        return new HoleGeometry
+                        {
+                            Count = count,
+                            DiameterMm = diameterMm,
+                            SlotLengthMm = slotLengthMm
+                        };
                     }
                 }
                 catch (Exception ex) { Debug.WriteLine("[HOLE FAMILY] Wizard geometry failed: " + ex.Message); }
@@ -53,6 +88,11 @@ namespace ADDIN.HoleManagement
 
             if (kind != HoleFeatureKind.CutCandidate && kind != HoleFeatureKind.Simple &&
                 kind != HoleFeatureKind.Wizard) return null;
+            return AnalyzeFacesAndSketchSlots(feature);
+        }
+
+        private static HoleGeometry AnalyzeFacesAndSketchSlots(Feature feature)
+        {
             var spans = new Dictionary<string, double>(StringComparer.Ordinal);
             var radii = new Dictionary<string, double>(StringComparer.Ordinal);
             var cylinders = new Dictionary<string, double[]>(StringComparer.Ordinal);
@@ -152,6 +192,121 @@ namespace ADDIN.HoleManagement
             double first = double.MaxValue;
             foreach (double value in axes.Values) first = Math.Min(first, value);
             return new HoleGeometry { Count = axes.Count, DiameterMm = first };
+        }
+
+        private static double? TryGetSmallestFullCylinderDiameterMm(Feature feature)
+        {
+            if (feature == null) return null;
+            try
+            {
+                Array rawFaces = feature.GetFaces() as Array;
+                if (rawFaces == null || rawFaces.Length == 0) return null;
+
+                var clusters = new List<AxisCluster>();
+                foreach (object item in rawFaces)
+                {
+                    Face2 face = item as Face2;
+                    if (face == null) continue;
+                    try
+                    {
+                        Surface surface = face.GetSurface() as Surface;
+                        if (surface == null || !surface.IsCylinder()) continue;
+                        double[] cylinder = surface.CylinderParams as double[];
+                        double[] uv = face.GetUVBounds() as double[];
+                        if (cylinder == null || cylinder.Length < 7 || uv == null || uv.Length < 4 ||
+                            cylinder[6] <= 0)
+                            continue;
+                        double angle = Math.Abs(uv[1] - uv[0]);
+                        if (angle < 0.01) continue;
+                        double dx, dy, dz;
+                        if (!TryNormalizeDirection(cylinder[3], cylinder[4], cylinder[5], out dx, out dy, out dz))
+                            continue;
+                        AxisCluster cluster = FindOrAddAxisCluster(clusters,
+                            cylinder[0], cylinder[1], cylinder[2], dx, dy, dz);
+                        cluster.AddCylinderSpan(cylinder[6], angle);
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.WriteLine("[HOLE FAMILY] Live face diameter skipped: " + ex.Message);
+                    }
+                }
+
+                double minDiameterMm = double.MaxValue;
+                foreach (AxisCluster cluster in clusters)
+                {
+                    double axisMin = double.MaxValue;
+                    foreach (SpanLayer layer in cluster.CylinderSpans)
+                    {
+                        if (layer.Span >= 5.9)
+                            axisMin = Math.Min(axisMin, 2000.0 * layer.KeyValue);
+                    }
+                    if (axisMin < minDiameterMm)
+                        minDiameterMm = axisMin;
+                }
+                return minDiameterMm < double.MaxValue ? (double?)minDiameterMm : null;
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("[HOLE FAMILY] Live face diameter failed: " + ex.Message);
+                return null;
+            }
+        }
+
+        private static double? TryReadWizardDiameterMm(WizardHoleFeatureData2 data, string wizardType)
+        {
+            if (data == null) return null;
+            bool isTap = wizardType.IndexOf("Tap", StringComparison.OrdinalIgnoreCase) >= 0;
+            bool isThru = wizardType.IndexOf("Thru", StringComparison.OrdinalIgnoreCase) >= 0;
+            double meters;
+            if (isTap)
+            {
+                meters = FirstPositiveMeters(
+                    isThru ? (Func<double>)(() => data.ThruTapDrillDiameter) : () => data.TapDrillDiameter,
+                    isThru ? (Func<double>)(() => data.TapDrillDiameter) : () => data.ThruTapDrillDiameter,
+                    () => data.MinorDiameter,
+                    () => data.HoleDiameter,
+                    () => data.ThruHoleDiameter,
+                    () => data.Diameter,
+                    () => data.ThreadDiameter);
+            }
+            else
+            {
+                meters = FirstPositiveMeters(
+                    () => data.HoleDiameter,
+                    () => data.ThruHoleDiameter,
+                    () => data.Diameter,
+                    () => data.TapDrillDiameter,
+                    () => data.ThruTapDrillDiameter);
+            }
+            return ToPositiveMm(meters);
+        }
+
+        private static double FirstPositiveMeters(params Func<double>[] getters)
+        {
+            foreach (Func<double> getter in getters)
+            {
+                double value = SafeReadPositiveMeters(getter);
+                if (value > 0) return value;
+            }
+            return 0;
+        }
+
+        private static double SafeReadPositiveMeters(Func<double> getter)
+        {
+            try
+            {
+                double value = getter();
+                return !double.IsNaN(value) && !double.IsInfinity(value) && value > 0 ? value : 0;
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+
+        private static double? ToPositiveMm(double meters)
+        {
+            return meters > 0 ? (double?)(meters * 1000.0) : null;
         }
 
         private static List<HoleGeometry> ReadSketchSlots(Feature feature)
@@ -260,9 +415,404 @@ namespace ADDIN.HoleManagement
             return Math.Min(root.Count, count);
         }
 
+        private static int ResolveFeaturePhysicalCount(Feature feature, int fallbackCount,
+            double? expectedDiameterMm, double? expectedSlotLengthMm)
+        {
+            if (feature == null) return fallbackCount;
+            try
+            {
+                Array rawFaces = feature.GetFaces() as Array;
+                if (rawFaces == null || rawFaces.Length == 0)
+                {
+                    try
+                    {
+                        if (feature.GetFaceCount() == 0) return 0;
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.WriteLine("[HOLE FAMILY] GetFaceCount failed: " + ex.Message);
+                    }
+                    return fallbackCount;
+                }
+
+                var faces = new List<Face2>(rawFaces.Length);
+                foreach (object item in rawFaces)
+                {
+                    Face2 face = item as Face2;
+                    if (face != null) faces.Add(face);
+                }
+                if (faces.Count == 0) return fallbackCount;
+
+                int physical = CountPhysicalHolesFromFaces(faces, expectedDiameterMm, expectedSlotLengthMm,
+                    true, false, false);
+                return physical > 0 ? physical : fallbackCount;
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("[HOLE FAMILY] Feature face count failed: " + ex.Message);
+                return fallbackCount;
+            }
+        }
+
+        public static int CountPhysicalHolesFromFaces(IEnumerable<Face2> faces,
+            double? expectedDiameterMm, double? expectedSlotLengthMm,
+            bool includeCones, bool requireConcaveCylinder, bool filterByExpectedDiameter)
+        {
+            if (faces == null) return 0;
+            bool isSlot = expectedSlotLengthMm.HasValue && expectedDiameterMm.HasValue &&
+                expectedSlotLengthMm.Value > expectedDiameterMm.Value;
+            var clusters = new List<AxisCluster>();
+
+            foreach (Face2 face in faces)
+            {
+                if (face == null) continue;
+                try
+                {
+                    Surface surface = face.GetSurface() as Surface;
+                    if (surface == null) continue;
+                    double[] uv = face.GetUVBounds() as double[];
+                    if (uv == null || uv.Length < 4) continue;
+                    double angle = Math.Abs(uv[1] - uv[0]);
+                    if (angle < 0.01) continue;
+
+                    if (surface.IsCylinder())
+                    {
+                        if (requireConcaveCylinder && !SafeFaceInSurfaceSense(face)) continue;
+                        double[] cylinder = surface.CylinderParams as double[];
+                        if (cylinder == null || cylinder.Length < 7 || cylinder[6] <= 0) continue;
+                        double diameterMm = 2000.0 * cylinder[6];
+                        if (filterByExpectedDiameter && expectedDiameterMm.HasValue &&
+                            Math.Abs(diameterMm - expectedDiameterMm.Value) > 0.15)
+                            continue;
+
+                        double dx, dy, dz;
+                        if (!TryNormalizeDirection(cylinder[3], cylinder[4], cylinder[5], out dx, out dy, out dz))
+                            continue;
+                        AxisCluster cluster = FindOrAddAxisCluster(clusters,
+                            cylinder[0], cylinder[1], cylinder[2], dx, dy, dz);
+                        cluster.AddCylinderSpan(cylinder[6], angle);
+                        if (isSlot && angle <= 3.6)
+                            AccumulateOutward(cluster, surface, uv, angle);
+                    }
+                    else if (includeCones && surface.IsCone())
+                    {
+                        double[] cone = SafeConeParams(surface);
+                        if (cone == null || cone.Length < 8) continue;
+                        double dx, dy, dz;
+                        if (!TryNormalizeDirection(cone[3], cone[4], cone[5], out dx, out dy, out dz))
+                            continue;
+                        AxisCluster cluster = FindOrAddAxisCluster(clusters,
+                            cone[0], cone[1], cone[2], dx, dy, dz);
+                        cluster.AddConeSpan(Math.Abs(cone[7]), angle);
+                        if (isSlot && angle <= 3.6)
+                            AccumulateOutward(cluster, surface, uv, angle);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Debug.WriteLine("[HOLE FAMILY] Physical hole face skipped: " + ex.Message);
+                }
+            }
+
+            if (!isSlot)
+            {
+                int fullCount = 0;
+                foreach (AxisCluster cluster in clusters)
+                {
+                    bool hasFullCylinder = cluster.HasCylinderSpan(5.9, null, 0);
+                    bool hasFullCone = includeCones && !filterByExpectedDiameter && cluster.HasConeSpan(5.9);
+                    if (hasFullCylinder || hasFullCone) fullCount++;
+                }
+                return fullCount;
+            }
+
+            var endCandidates = new List<AxisCluster>();
+            foreach (AxisCluster cluster in clusters)
+            {
+                bool matchesCylinder = cluster.HasCylinderSpan(2.7, expectedDiameterMm.Value, 0.2);
+                bool matchesCone = includeCones && !filterByExpectedDiameter && cluster.HasConeSpan(2.7);
+                if (matchesCylinder || matchesCone)
+                    endCandidates.Add(cluster);
+            }
+
+            double expectedCenterDistM = (expectedSlotLengthMm.Value - expectedDiameterMm.Value) / 1000.0;
+            int slotCount = CountSlotPairs(endCandidates, expectedCenterDistM, false);
+            if (slotCount == 0 && expectedSlotLengthMm.Value > expectedDiameterMm.Value)
+                slotCount = CountSlotPairs(endCandidates, expectedSlotLengthMm.Value / 1000.0, true);
+            return slotCount;
+        }
+
+        private sealed class SpanLayer
+        {
+            public double KeyValue;
+            public double Span;
+        }
+
+        private sealed class AxisCluster
+        {
+            public double AnchorX, AnchorY, AnchorZ;
+            public double DirX, DirY, DirZ;
+            public readonly List<SpanLayer> CylinderSpans = new List<SpanLayer>();
+            public readonly List<SpanLayer> ConeSpans = new List<SpanLayer>();
+            public double OutwardX, OutwardY, OutwardZ;
+
+            public void AddCylinderSpan(double radiusM, double angle)
+            {
+                foreach (SpanLayer layer in CylinderSpans)
+                {
+                    if (Math.Abs(layer.KeyValue - radiusM) <= 0.00005)
+                    {
+                        layer.Span += angle;
+                        return;
+                    }
+                }
+                CylinderSpans.Add(new SpanLayer { KeyValue = radiusM, Span = angle });
+            }
+
+            public void AddConeSpan(double halfAngleRad, double angle)
+            {
+                foreach (SpanLayer layer in ConeSpans)
+                {
+                    if (Math.Abs(layer.KeyValue - halfAngleRad) <= 0.02)
+                    {
+                        layer.Span += angle;
+                        return;
+                    }
+                }
+                ConeSpans.Add(new SpanLayer { KeyValue = halfAngleRad, Span = angle });
+            }
+
+            public bool HasCylinderSpan(double minSpan, double? expectedDiameterMm, double diameterToleranceMm)
+            {
+                foreach (SpanLayer layer in CylinderSpans)
+                {
+                    if (layer.Span < minSpan) continue;
+                    if (!expectedDiameterMm.HasValue ||
+                        Math.Abs(2000.0 * layer.KeyValue - expectedDiameterMm.Value) <= diameterToleranceMm)
+                        return true;
+                }
+                return false;
+            }
+
+            public bool HasConeSpan(double minSpan)
+            {
+                foreach (SpanLayer layer in ConeSpans)
+                    if (layer.Span >= minSpan) return true;
+                return false;
+            }
+
+            public bool TryGetOutwardUnit(out double ux, out double uy, out double uz)
+            {
+                double length = Math.Sqrt(OutwardX * OutwardX + OutwardY * OutwardY + OutwardZ * OutwardZ);
+                if (length < 0.1)
+                {
+                    ux = uy = uz = 0;
+                    return false;
+                }
+                ux = OutwardX / length;
+                uy = OutwardY / length;
+                uz = OutwardZ / length;
+                return true;
+            }
+        }
+
+        private sealed class SlotPairCandidate
+        {
+            public int First;
+            public int Second;
+            public double Error;
+        }
+
+        private static int CountSlotPairs(List<AxisCluster> candidates, double expectedDistM,
+            bool requireOpposingOutward)
+        {
+            if (candidates.Count < 2 || expectedDistM <= 0.00001) return 0;
+            var pairs = new List<SlotPairCandidate>();
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                AxisCluster first = candidates[i];
+                double fOx, fOy, fOz;
+                bool firstHasOut = first.TryGetOutwardUnit(out fOx, out fOy, out fOz);
+                for (int j = i + 1; j < candidates.Count; j++)
+                {
+                    AxisCluster second = candidates[j];
+                    double dotDir = Math.Abs(first.DirX * second.DirX +
+                        first.DirY * second.DirY + first.DirZ * second.DirZ);
+                    if (dotDir < 0.999) continue;
+
+                    double vx = second.AnchorX - first.AnchorX;
+                    double vy = second.AnchorY - first.AnchorY;
+                    double vz = second.AnchorZ - first.AnchorZ;
+                    double proj = vx * first.DirX + vy * first.DirY + vz * first.DirZ;
+                    double px = vx - proj * first.DirX;
+                    double py = vy - proj * first.DirY;
+                    double pz = vz - proj * first.DirZ;
+                    double dist = Math.Sqrt(px * px + py * py + pz * pz);
+                    double error = Math.Abs(dist - expectedDistM);
+                    if (dist < 0.00001 || error > 0.00015) continue;
+
+                    double sOx, sOy, sOz;
+                    bool secondHasOut = second.TryGetOutwardUnit(out sOx, out sOy, out sOz);
+                    if (firstHasOut && secondHasOut)
+                    {
+                        double toBx = px / dist, toBy = py / dist, toBz = pz / dist;
+                        double dotA = fOx * toBx + fOy * toBy + fOz * toBz;
+                        double dotB = sOx * (-toBx) + sOy * (-toBy) + sOz * (-toBz);
+                        if (dotA > -0.5 || dotB > -0.5) continue;
+                    }
+                    else if (requireOpposingOutward)
+                    {
+                        continue;
+                    }
+
+                    pairs.Add(new SlotPairCandidate { First = i, Second = j, Error = error });
+                }
+            }
+
+            pairs.Sort((a, b) => a.Error.CompareTo(b.Error));
+            var used = new HashSet<int>();
+            int count = 0;
+            foreach (SlotPairCandidate pair in pairs)
+            {
+                if (used.Contains(pair.First) || used.Contains(pair.Second)) continue;
+                used.Add(pair.First);
+                used.Add(pair.Second);
+                count++;
+            }
+            return count;
+        }
+
+        private static AxisCluster FindOrAddAxisCluster(List<AxisCluster> clusters,
+            double x, double y, double z, double dx, double dy, double dz)
+        {
+            foreach (AxisCluster existing in clusters)
+            {
+                double dot = Math.Abs(existing.DirX * dx + existing.DirY * dy + existing.DirZ * dz);
+                if (dot < 0.9999) continue;
+                double vx = x - existing.AnchorX;
+                double vy = y - existing.AnchorY;
+                double vz = z - existing.AnchorZ;
+                double proj = vx * existing.DirX + vy * existing.DirY + vz * existing.DirZ;
+                double px = vx - proj * existing.DirX;
+                double py = vy - proj * existing.DirY;
+                double pz = vz - proj * existing.DirZ;
+                if (px * px + py * py + pz * pz <= 0.00005 * 0.00005)
+                    return existing;
+            }
+            var created = new AxisCluster
+            {
+                AnchorX = x, AnchorY = y, AnchorZ = z,
+                DirX = dx, DirY = dy, DirZ = dz
+            };
+            clusters.Add(created);
+            return created;
+        }
+
+        private static void AccumulateOutward(AxisCluster cluster, Surface surface, double[] uv, double weight)
+        {
+            try
+            {
+                double[] eval = surface.Evaluate((uv[0] + uv[1]) * 0.5, (uv[2] + uv[3]) * 0.5, 0, 0) as double[];
+                if (eval == null || eval.Length < 3) return;
+                double vx = eval[0] - cluster.AnchorX;
+                double vy = eval[1] - cluster.AnchorY;
+                double vz = eval[2] - cluster.AnchorZ;
+                double proj = vx * cluster.DirX + vy * cluster.DirY + vz * cluster.DirZ;
+                double rx = vx - proj * cluster.DirX;
+                double ry = vy - proj * cluster.DirY;
+                double rz = vz - proj * cluster.DirZ;
+                double length = Math.Sqrt(rx * rx + ry * ry + rz * rz);
+                if (length < 1e-9) return;
+                cluster.OutwardX += (rx / length) * weight;
+                cluster.OutwardY += (ry / length) * weight;
+                cluster.OutwardZ += (rz / length) * weight;
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("[HOLE FAMILY] Slot outward evaluate skipped: " + ex.Message);
+            }
+        }
+
+        private static bool TryNormalizeDirection(double dx, double dy, double dz,
+            out double nx, out double ny, out double nz)
+        {
+            double length = Math.Sqrt(dx * dx + dy * dy + dz * dz);
+            if (length < 1e-9)
+            {
+                nx = ny = nz = 0;
+                return false;
+            }
+            nx = dx / length;
+            ny = dy / length;
+            nz = dz / length;
+            if (nx < -1e-9 || (Math.Abs(nx) < 1e-9 && ny < -1e-9) ||
+                (Math.Abs(nx) < 1e-9 && Math.Abs(ny) < 1e-9 && nz < 0))
+            {
+                nx = -nx;
+                ny = -ny;
+                nz = -nz;
+            }
+            return true;
+        }
+
+        private static bool SafeFaceInSurfaceSense(Face2 face)
+        {
+            try { return face.FaceInSurfaceSense(); }
+            catch { return true; }
+        }
+
+        private static double[] SafeConeParams(Surface surface)
+        {
+            try
+            {
+                double[] cone2 = surface.ConeParams2 as double[];
+                if (cone2 != null && cone2.Length >= 8) return cone2;
+            }
+            catch
+            {
+            }
+            try
+            {
+                double[] cone = surface.ConeParams as double[];
+                if (cone != null && cone.Length >= 8) return cone;
+            }
+            catch
+            {
+            }
+            return null;
+        }
+
+        public static List<Face2> FilterFacesByDiameter(IEnumerable<Face2> faces,
+            double? expectedDiameterMm, bool requireConcaveCylinder)
+        {
+            var result = new List<Face2>();
+            if (faces == null || !expectedDiameterMm.HasValue) return result;
+            foreach (Face2 face in faces)
+            {
+                if (face == null) continue;
+                try
+                {
+                    Surface surface = face.GetSurface() as Surface;
+                    if (surface == null || !surface.IsCylinder()) continue;
+                    if (requireConcaveCylinder && !SafeFaceInSurfaceSense(face)) continue;
+                    double[] cylinder = surface.CylinderParams as double[];
+                    if (cylinder == null || cylinder.Length < 7 || cylinder[6] <= 0) continue;
+                    if (Math.Abs(2000.0 * cylinder[6] - expectedDiameterMm.Value) <= 0.15)
+                        result.Add(face);
+                }
+                catch (Exception ex)
+                {
+                    Debug.WriteLine("[HOLE FAMILY] Face diameter filter skipped: " + ex.Message);
+                }
+            }
+            return result;
+        }
+
         private static string Round(double value)
         {
-            return Math.Round(value, 4).ToString("0.####", CultureInfo.InvariantCulture);
+            double rounded = Math.Round(value, 4);
+            if (Math.Abs(rounded) < 1e-9) rounded = 0;
+            return rounded.ToString("0.####", CultureInfo.InvariantCulture);
         }
     }
 }

@@ -1076,19 +1076,34 @@ namespace ADDIN.UI
     internal sealed class DxfPreview : Control
     {
         internal bool ShowIssueLegend { get; set; } = true;
+        internal string EmptyTitle { get; set; } = "Chọn một file DXF";
+        internal string EmptySubtitle { get; set; }
+        internal string CustomLegend { get; set; }
+        internal Color SingleGeometryColor { get; set; } = Color.FromArgb(51, 70, 93);
         private DxfFileResult file; private DxfIssue selected; private DxfShapeStatistic selectedShape;
         private DxfPartComparison comparison;
         private List<List<DxfPoint>> comparisonOverlay;
         private DxfBox comparisonBounds;
         private DxfPoint comparisonA, comparisonB;
         private List<KeyValuePair<DxfPoint, string>> checkLocations = new List<KeyValuePair<DxfPoint, string>>();
+        private List<KeyValuePair<DxfPoint, string>> diffLocations = new List<KeyValuePair<DxfPoint, string>>();
         internal string ComparisonMarkerLabel { get; set; } = "Khác";
         internal bool ComparisonMarkerIsCheck { get; set; }
         private double zoom = 1; private PointF pan; private Point dragStart; private bool dragging;
         public DxfPreview() { Dock = DockStyle.Fill; BackColor = Color.White; DoubleBuffered = true; SetStyle(ControlStyles.ResizeRedraw, true); }
-        public void Set(DxfFileResult value, DxfIssue issue) { file = value; selected = issue; selectedShape = null; comparison = null; comparisonOverlay = null; checkLocations.Clear(); ComparisonMarkerLabel = "Khác"; ComparisonMarkerIsCheck = false; zoom = 1; pan = PointF.Empty; Invalidate(); }
+        public void Set(DxfFileResult value, DxfIssue issue) { file = value; selected = issue; selectedShape = null; comparison = null; comparisonOverlay = null; checkLocations.Clear(); diffLocations.Clear(); ComparisonMarkerLabel = "Khác"; ComparisonMarkerIsCheck = false; zoom = 1; pan = PointF.Empty; Invalidate(); }
         internal void SetCheckLocations(IEnumerable<KeyValuePair<DxfPoint, string>> locations)
-        { checkLocations = locations.ToList(); Invalidate(); }
+        { checkLocations = locations == null ? new List<KeyValuePair<DxfPoint, string>>() : locations.ToList(); Invalidate(); }
+        internal void SetDiffLocations(IEnumerable<KeyValuePair<DxfPoint, string>> locations)
+        { diffLocations = locations == null ? new List<KeyValuePair<DxfPoint, string>>() : locations.ToList(); Invalidate(); }
+        internal void FocusPoint(DxfPoint center, double radiusMm)
+        {
+            if (comparison == null) return;
+            double r = Math.Max(8.0, radiusMm);
+            comparisonBounds = new DxfBox { MinX = center.X - r, MaxX = center.X + r, MinY = center.Y - r, MaxY = center.Y + r };
+            zoom = 1; pan = PointF.Empty;
+            Invalidate();
+        }
         public void SetYellow(DxfFileResult value, DxfShapeStatistic shape)
         { Set(value, null); if (value != null && shape != null && shape.Edges.Count > 0) selectedShape = shape; Invalidate(); }
         public void SetComparison(DxfFileResult value, DxfPartComparison match, bool focusDifference)
@@ -1123,9 +1138,11 @@ namespace ADDIN.UI
             using (Pen grid = new Pen(Color.FromArgb(243, 246, 250)))
             { for (int x = 0; x < Width; x += 24) e.Graphics.DrawLine(grid, x, 0, x, Height); for (int y = 0; y < Height; y += 24) e.Graphics.DrawLine(grid, 0, y, Width, y); }
             if (file == null || file.Edges.Count == 0) {
+                string emptyTitle = string.IsNullOrWhiteSpace(EmptyTitle) ? "Chọn một file DXF" : EmptyTitle;
+                string emptySub = EmptySubtitle ?? (ShowIssueLegend ? "Biên dạng và vị trí lỗi sẽ xuất hiện ở đây." : "Biên dạng xuất sẽ hiển thị tại đây.");
                 using (Font title = new Font("Segoe UI", 12F, FontStyle.Bold))
-                    TextRenderer.DrawText(e.Graphics, "Chọn một file DXF", title, new Rectangle(0, Height / 2 - 26, Width, 30), Color.FromArgb(82, 104, 130), TextFormatFlags.HorizontalCenter);
-                TextRenderer.DrawText(e.Graphics, ShowIssueLegend ? "Biên dạng và vị trí lỗi sẽ xuất hiện ở đây." : "Biên dạng xuất sẽ hiển thị tại đây.", Font, new Rectangle(0, Height / 2 + 10, Width, 30), Color.FromArgb(132, 147, 166), TextFormatFlags.HorizontalCenter); return;
+                    TextRenderer.DrawText(e.Graphics, emptyTitle, title, new Rectangle(0, Height / 2 - 26, Width, 30), Color.FromArgb(82, 104, 130), TextFormatFlags.HorizontalCenter);
+                TextRenderer.DrawText(e.Graphics, emptySub, Font, new Rectangle(0, Height / 2 + 10, Width, 30), Color.FromArgb(132, 147, 166), TextFormatFlags.HorizontalCenter); return;
             }
             DxfBox box = comparison != null ? comparisonBounds : selectedShape != null ? DxfBox.From(selectedShape.Edges.SelectMany(edge => edge.Preview)) : selected == null ? DxfBox.From(file.Edges.SelectMany(edge => edge.Preview)) : selected.Bounds;
             double padding = Math.Max(2, box.Size * .08), w = Math.Max(1, box.Width + 2 * padding), h = Math.Max(1, box.Height + 2 * padding);
@@ -1133,7 +1150,7 @@ namespace ADDIN.UI
             Func<DxfPoint, PointF> map = p => new PointF((float)(Width / 2.0 + pan.X + (p.X - box.Center.X) * scale), (float)(Height / 2.0 + pan.Y - (p.Y - box.Center.Y) * scale));
             HashSet<string> highlights = new HashSet<string>((selected?.Handle ?? "").Split(';').Select(s => s.Trim()), StringComparer.OrdinalIgnoreCase);
             HashSet<DxfEdge> yellowEdges = selectedShape == null ? new HashSet<DxfEdge>() : new HashSet<DxfEdge>(selectedShape.Edges);
-            using (Pen geometry = new Pen(comparison == null ? Color.FromArgb(51, 70, 93) : Color.FromArgb(37, 99, 211), comparison == null ? 1.2F : 2F)) using (Pen yellow = new Pen(Color.FromArgb(211, 143, 17), 3F)) using (Pen red = new Pen(Color.FromArgb(218, 65, 82), 1.8F)) using (SolidBrush tint = new SolidBrush(Color.FromArgb(16, 218, 65, 82))) {
+            using (Pen geometry = new Pen(comparison == null ? SingleGeometryColor : Color.FromArgb(37, 99, 211), comparison == null ? 1.5F : 2F)) using (Pen yellow = new Pen(Color.FromArgb(211, 143, 17), 3F)) using (Pen red = new Pen(Color.FromArgb(218, 65, 82), 1.8F)) using (SolidBrush tint = new SolidBrush(Color.FromArgb(24, 218, 65, 82))) {
                 foreach (DxfEdge edge in file.Edges) {
                     if (comparison != null && !string.Equals(edge.Space, "MODEL", StringComparison.OrdinalIgnoreCase)) continue;
                     if (selectedShape != null && !string.Equals(edge.Space, selectedShape.Space, StringComparison.OrdinalIgnoreCase)) continue;
@@ -1148,9 +1165,21 @@ namespace ADDIN.UI
                     if (!comparison.Exact) {
                         PointF a = map(comparisonA), b = map(comparisonB);
                         Pen marker = ComparisonMarkerIsCheck ? yellow : red;
-                        e.Graphics.DrawLine(marker, a, b); e.Graphics.DrawEllipse(marker, a.X - 7, a.Y - 7, 14, 14);
-                        TextRenderer.DrawText(e.Graphics, ComparisonMarkerLabel, Font, new Point((int)a.X + 9, (int)a.Y - 18), marker.Color);
+                        e.Graphics.DrawLine(marker, a, b);
+                        e.Graphics.FillEllipse(tint, a.X - 8, a.Y - 8, 16, 16);
+                        e.Graphics.DrawEllipse(marker, a.X - 7, a.Y - 7, 14, 14);
+                        if (Math.Abs(a.X - b.X) > 2f || Math.Abs(a.Y - b.Y) > 2f)
+                            e.Graphics.DrawEllipse(marker, b.X - 5, b.Y - 5, 10, 10);
+                        if (!string.IsNullOrWhiteSpace(ComparisonMarkerLabel) && diffLocations.Count == 0)
+                            TextRenderer.DrawText(e.Graphics, ComparisonMarkerLabel, Font, new Point((int)a.X + 9, (int)a.Y - 18), marker.Color);
                     }
+                }
+                foreach (var location in diffLocations) {
+                    PointF p = map(location.Key);
+                    e.Graphics.FillEllipse(tint, p.X - 8, p.Y - 8, 16, 16);
+                    e.Graphics.DrawEllipse(red, p.X - 7, p.Y - 7, 14, 14);
+                    if (!string.IsNullOrWhiteSpace(location.Value))
+                        TextRenderer.DrawText(e.Graphics, location.Value, Font, new Point((int)p.X + 10, (int)p.Y - 18), Color.FromArgb(185, 28, 28));
                 }
                 foreach (var location in checkLocations) {
                     PointF p = map(location.Key);
@@ -1167,6 +1196,11 @@ namespace ADDIN.UI
                     e.Graphics.FillRectangle(tint, mark); e.Graphics.DrawRectangle(red, mark.X, mark.Y, mark.Width, mark.Height);
                     TextRenderer.DrawText(e.Graphics, "NG" + issue.Id, Font, new Point((int)mark.X, (int)mark.Y - 19), Color.FromArgb(207, 65, 78));
                 }
+            }
+            if (CustomLegend != null) {
+                if (!string.IsNullOrWhiteSpace(CustomLegend))
+                    TextRenderer.DrawText(e.Graphics, CustomLegend, Font, new Rectangle(8, Height - 22, Math.Max(1, Width - 16), 20), Color.FromArgb(120, 135, 154), TextFormatFlags.Right | TextFormatFlags.EndEllipsis);
+                return;
             }
             string legend = comparison != null ? "Xanh: " + file.RelativeName + " · Cam: " + comparison.Other(file).RelativeName + " · Đỏ: một vị trí khác"
                 : selectedShape == null ? "Biên dạng gốc   ·   Dấu đỏ: vị trí NG" : "Vàng: " + selectedShape.Layer + " · " + selectedShape.ShapeName + " × " + selectedShape.Count + "   ·   Đỏ: vị trí NG";

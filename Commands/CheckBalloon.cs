@@ -24,6 +24,7 @@ namespace ADDIN.Commands
         public string ChiTiet { get; set; }
         public string Sheet { get; set; }
         public int InstanceCoBalloon { get; set; }
+        public string ItemNumber { get; set; } = "";
     }
 
     public sealed class BalloonDanglingRow
@@ -33,6 +34,35 @@ namespace ADDIN.Commands
         public string DrawingView { get; set; }
         public string BalloonText { get; set; }
         public string ChiTiet { get; set; }
+    }
+
+    public sealed class UnitBalloonCheckResult
+    {
+        public string UnitName { get; set; } = "";
+        public string DrawingPath { get; set; } = "";
+        public DrawingBomCheckStatus Status { get; set; } = DrawingBomCheckStatus.OK;
+        public int SheetCount { get; set; }
+        public int ViewCount { get; set; }
+        public int BomRowCount { get; set; }
+        public int ExpectedCount { get; set; }
+        public int ValidCount { get; set; }
+        public int MissingCount { get; set; }
+        public int MissingItemCount { get; set; }
+        public int ExcessCount { get; set; }
+        public int DuplicateCount { get; set; }
+        public int DanglingCount { get; set; }
+        public int UnknownCount { get; set; }
+        public int WrongTextCount { get; set; }
+        public int BomDataErrorCount { get; set; }
+        public int TotalBalloonFoundCount { get; set; }
+        public List<BalloonCheckErrorRow> Rows { get; } = new List<BalloonCheckErrorRow>();
+        public List<BalloonDanglingRow> DanglingRows { get; } = new List<BalloonDanglingRow>();
+        public string Note { get; set; } = "";
+
+        public int OkItemCount
+        {
+            get { return Math.Max(0, BomRowCount - MissingItemCount); }
+        }
     }
 
     public sealed class BalloonCheckResult
@@ -52,31 +82,92 @@ namespace ADDIN.Commands
         public int BomDataErrorCount { get; internal set; }
         public int TotalBalloonFoundCount { get; internal set; }
         public string UnitName { get; internal set; }
+        public string DrawingPath { get; internal set; } = "";
+        public string Message { get; internal set; } = "";
+        public string ReportPath { get; internal set; } = "";
+        public bool Canceled { get; internal set; }
 
         private readonly List<string> details = new List<string>();
         private readonly List<BalloonCheckErrorRow> rows = new List<BalloonCheckErrorRow>();
         private readonly List<BalloonDanglingRow> danglingRows = new List<BalloonDanglingRow>();
+        private readonly List<UnitBalloonCheckResult> unitResults = new List<UnitBalloonCheckResult>();
 
         public List<string> Details { get { return details; } }
         public List<BalloonCheckErrorRow> ErrorRows { get { return rows; } }
         public List<BalloonDanglingRow> DanglingRows { get { return danglingRows; } }
+        public List<UnitBalloonCheckResult> UnitResults { get { return unitResults; } }
+
+        public int TotalUnits
+        {
+            get
+            {
+                return unitResults.Count > 0 ? unitResults.Count : (BomRowCount > 0 ? 1 : 0);
+            }
+        }
+
+        public int OkCount
+        {
+            get
+            {
+                if (unitResults.Count > 0)
+                {
+                    int c = 0;
+                    foreach (var u in unitResults)
+                        if (u.Status == DrawingBomCheckStatus.OK) c++;
+                    return c;
+                }
+                return IsOk ? 1 : 0;
+            }
+        }
+
+        public int NgCount
+        {
+            get
+            {
+                if (unitResults.Count > 0)
+                {
+                    int c = 0;
+                    foreach (var u in unitResults)
+                        if (u.Status == DrawingBomCheckStatus.NG) c++;
+                    return c;
+                }
+                return (!IsOk && BomDataErrorCount == 0 && DanglingCount == 0) ? 1 : 0;
+            }
+        }
+
+        public int WarningCount
+        {
+            get
+            {
+                if (unitResults.Count > 0)
+                {
+                    int c = 0;
+                    foreach (var u in unitResults)
+                        if (u.Status == DrawingBomCheckStatus.Warning) c++;
+                    return c;
+                }
+                return (DanglingCount > 0 || BomDataErrorCount > 0) ? 1 : 0;
+            }
+        }
 
         public bool IsOk
         {
             get
             {
+                if (unitResults.Count > 0)
+                    return NgCount == 0 && WarningCount == 0;
                 return MissingCount == 0 && BomDataErrorCount == 0;
             }
         }
 
         public void AddRow(string status, string sheet, string view, string partNumber,
-            int bomQuantity, int totalBalloon, string detail)
+            int bomQuantity, int totalBalloon, string detail, string itemNumber = "")
         {
-            AddRow(status, sheet, view, partNumber, bomQuantity, totalBalloon, totalBalloon, detail);
+            AddRow(status, sheet, view, partNumber, bomQuantity, totalBalloon, totalBalloon, detail, itemNumber);
         }
 
         public void AddRow(string status, string sheet, string view, string partNumber,
-            int bomQuantity, int uniqueBalloon, int totalBalloon, string detail)
+            int bomQuantity, int uniqueBalloon, int totalBalloon, string detail, string itemNumber = "")
         {
             rows.Add(new BalloonCheckErrorRow
             {
@@ -88,7 +179,8 @@ namespace ADDIN.Commands
                 SoLuongBom = bomQuantity,
                 InstanceCoBalloon = uniqueBalloon,
                 TongBalloon = totalBalloon,
-                ChiTiet = detail ?? ""
+                ChiTiet = detail ?? "",
+                ItemNumber = itemNumber ?? ""
             });
             if (!string.Equals(status, "OK", StringComparison.OrdinalIgnoreCase))
                 details.Add((status ?? "LỖI") + ": " + (detail ?? ""));
@@ -104,6 +196,28 @@ namespace ADDIN.Commands
                 BalloonText = balloonText ?? "",
                 ChiTiet = detail ?? ""
             });
+        }
+
+        public void AddUnitResult(UnitBalloonCheckResult unit)
+        {
+            if (unit == null) return;
+            unitResults.Add(unit);
+            SheetCount += unit.SheetCount;
+            ViewCount += unit.ViewCount;
+            BomRowCount += unit.BomRowCount;
+            ExpectedCount += unit.ExpectedCount;
+            ValidCount += unit.ValidCount;
+            MissingCount += unit.MissingCount;
+            MissingItemCount += unit.MissingItemCount;
+            ExcessCount += unit.ExcessCount;
+            DuplicateCount += unit.DuplicateCount;
+            DanglingCount += unit.DanglingCount;
+            UnknownCount += unit.UnknownCount;
+            WrongTextCount += unit.WrongTextCount;
+            BomDataErrorCount += unit.BomDataErrorCount;
+            TotalBalloonFoundCount += unit.TotalBalloonFoundCount;
+            rows.AddRange(unit.Rows);
+            danglingRows.AddRange(unit.DanglingRows);
         }
 
         public void Merge(BalloonCheckResult child)
@@ -127,6 +241,7 @@ namespace ADDIN.Commands
             rows.AddRange(child.ErrorRows);
             details.AddRange(child.Details);
             danglingRows.AddRange(child.DanglingRows);
+            unitResults.AddRange(child.UnitResults);
         }
 
         public string BuildMessage()
@@ -152,280 +267,15 @@ namespace ADDIN.Commands
 
         public void ShowSummary(IWin32Window owner)
         {
-            using (Form form = new Form())
-            using (Label summary = new Label())
-            using (DataGridView grid = new DataGridView())
-            using (Panel bottom = new Panel())
-            using (Button export = new Button())
-            using (Button close = new Button())
+            using (var form = new UI.BalloonCheckReviewForm(this, null))
             {
-                form.Text = IsOk ? "CHECK BALLOON - OK" : "CHECK BALLOON - KẾT QUẢ NG";
-                form.StartPosition = FormStartPosition.CenterParent;
-                form.Size = new Size(1160, 650);
-                form.MinimumSize = new Size(900, 460);
-                form.Font = new Font("Segoe UI", 9F);
-
-                summary.Dock = DockStyle.Top;
-                summary.Height = 75;
-                summary.Padding = new Padding(12, 8, 12, 5);
-                summary.Text = BuildMessage();
-                summary.BackColor = IsOk ? Color.Honeydew : Color.MistyRose;
-                summary.Font = new Font("Segoe UI", 10F, FontStyle.Bold);
-
-                grid.Dock = DockStyle.Fill;
-                grid.ReadOnly = true;
-                grid.AllowUserToAddRows = false;
-                grid.AllowUserToDeleteRows = false;
-                grid.AllowUserToResizeRows = false;
-                grid.RowHeadersVisible = false;
-                grid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
-                grid.AutoGenerateColumns = true;
-                grid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.DisplayedCells;
-                grid.DataSource = ErrorRows;
-                grid.DataBindingComplete += delegate
-                {
-                    if (grid.Columns["ChiTiet"] != null)
-                        grid.Columns["ChiTiet"].AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
-                    foreach (DataGridViewRow row in grid.Rows)
-                    {
-                        string status = Convert.ToString(row.Cells["KetQua"].Value);
-                        if (string.Equals(status, "OK", StringComparison.OrdinalIgnoreCase))
-                        {
-                            row.DefaultCellStyle.BackColor = Color.Honeydew;
-                        }
-                        else
-                        {
-                            row.DefaultCellStyle.BackColor = Color.MistyRose;
-                            row.DefaultCellStyle.ForeColor = Color.DarkRed;
-                        }
-                    }
-                };
-
-                bottom.Dock = DockStyle.Bottom;
-                bottom.Height = 48;
-                export.Text = "XUẤT EXCEL";
-                export.Size = new Size(125, 30);
-                export.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-                export.Location = new Point(form.ClientSize.Width - 275, 9);
-                export.Click += delegate { ExportToExcel(); };
-                close.Text = "ĐÓNG";
-                close.Size = new Size(110, 30);
-                close.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-                close.Location = new Point(form.ClientSize.Width - 135, 9);
-                close.DialogResult = DialogResult.OK;
-                bottom.Controls.Add(export);
-                bottom.Controls.Add(close);
-
-                form.Controls.Add(grid);
-                form.Controls.Add(bottom);
-                form.Controls.Add(summary);
-                form.AcceptButton = close;
-                form.CancelButton = close;
                 form.ShowDialog(owner);
             }
         }
 
         public void ExportToExcel()
         {
-            if (ErrorRows.Count == 0 && DanglingRows.Count == 0)
-            {
-                MessageBox.Show("Không có dữ liệu để xuất.", "CHECK BALLOON",
-                    MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
-            }
-
-            dynamic excel = null;
-            try
-            {
-                Type excelType = Type.GetTypeFromProgID("Excel.Application");
-                if (excelType == null)
-                {
-                    MessageBox.Show("Không tìm thấy Microsoft Excel.", "CHECK BALLOON",
-                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    return;
-                }
-
-                excel = Activator.CreateInstance(excelType);
-                dynamic workbook = excel.Workbooks.Add();
-                dynamic summarySheet = workbook.Sheets[1];
-                summarySheet.Name = "CHECK BALLOON";
-
-                string lastCol = "I";
-
-                // Title Row 1
-                summarySheet.Range["A1:" + lastCol + "1"].Merge();
-                summarySheet.Cells[1, 1].Value = "BÁO CÁO KIỂM TRA BALLOON (CHECK BALLOON)";
-                summarySheet.Range["A1:" + lastCol + "1"].Font.Bold = true;
-                summarySheet.Range["A1:" + lastCol + "1"].Font.Size = 14;
-                summarySheet.Range["A1:" + lastCol + "1"].HorizontalAlignment = -4108;
-                summarySheet.Range["A1:" + lastCol + "1"].VerticalAlignment = -4108;
-                summarySheet.Range["A1:" + lastCol + "1"].Interior.Color = ExcelRgb(31, 78, 121);
-                summarySheet.Range["A1:" + lastCol + "1"].Font.Color = ExcelRgb(255, 255, 255);
-                summarySheet.Rows[1].RowHeight = 28;
-
-                // Subtitle Row 2
-                summarySheet.Range["A2:" + lastCol + "2"].Merge();
-                string subtitle = "Bản vẽ: " + (UnitName ?? "TẤT CẢ UNIT")
-                    + "   |   Tổng loại chi tiết: " + BomRowCount
-                    + "   |   Chi tiết ĐỦ Balloon (OK): " + (BomRowCount - MissingItemCount)
-                    + "   |   Chi tiết THIẾU Balloon (NG): " + MissingItemCount
-                    + "   |   Đánh giá: " + (IsOk ? "OK (ĐẠT)" : "NG (CẦN BỔ SUNG BALLOON)");
-                summarySheet.Cells[2, 1].Value = subtitle;
-                summarySheet.Range["A2:" + lastCol + "2"].Font.Size = 10;
-                summarySheet.Range["A2:" + lastCol + "2"].Font.Bold = true;
-                summarySheet.Range["A2:" + lastCol + "2"].HorizontalAlignment = -4108;
-                summarySheet.Range["A2:" + lastCol + "2"].VerticalAlignment = -4108;
-                if (IsOk)
-                {
-                    summarySheet.Range["A2:" + lastCol + "2"].Interior.Color = ExcelRgb(226, 239, 218);
-                    summarySheet.Range["A2:" + lastCol + "2"].Font.Color = ExcelRgb(55, 86, 35);
-                }
-                else
-                {
-                    summarySheet.Range["A2:" + lastCol + "2"].Interior.Color = ExcelRgb(255, 230, 230);
-                    summarySheet.Range["A2:" + lastCol + "2"].Font.Color = ExcelRgb(156, 0, 6);
-                }
-                summarySheet.Rows[2].RowHeight = 24;
-
-                // Header Row 4
-                string[] headers =
-                {
-                    "STT", "UNIT Drawing", "部品番号 (Mã chi tiết)", "SL Yêu Cầu",
-                    "SL Balloon", "Chênh Lệch", "Đánh Giá", "Drawing View Có Balloon", "Ghi Chú"
-                };
-                for (int col = 0; col < headers.Length; col++)
-                    summarySheet.Cells[4, col + 1].Value = headers[col];
-
-                summarySheet.Range["A4:" + lastCol + "4"].Font.Bold = true;
-                summarySheet.Range["A4:" + lastCol + "4"].Interior.Color = ExcelRgb(91, 155, 213);
-                summarySheet.Range["A4:" + lastCol + "4"].Font.Color = ExcelRgb(255, 255, 255);
-                summarySheet.Range["A4:" + lastCol + "4"].HorizontalAlignment = -4108;
-                summarySheet.Range["A4:" + lastCol + "4"].VerticalAlignment = -4108;
-                summarySheet.Rows[4].RowHeight = 26;
-
-                // Data Rows
-                int excelRow = 5;
-                int stt = 1;
-                foreach (BalloonCheckErrorRow row in ErrorRows)
-                {
-                    summarySheet.Cells[excelRow, 1].Value = stt++;
-                    summarySheet.Cells[excelRow, 2].Value = row.UnitDrawing;
-                    summarySheet.Cells[excelRow, 3].Value = row.BoPhanSo;
-                    summarySheet.Cells[excelRow, 4].Value = row.SoLuongBom;
-                    summarySheet.Cells[excelRow, 5].Value = row.TongBalloon;
-
-                    int diff = row.TongBalloon - row.SoLuongBom;
-                    summarySheet.Cells[excelRow, 6].Value = (diff > 0 ? "+" : "") + diff;
-                    summarySheet.Cells[excelRow, 7].Value = row.KetQua;
-                    summarySheet.Cells[excelRow, 8].Value = string.IsNullOrWhiteSpace(row.DrawingView) ? "(Chưa có)" : row.DrawingView;
-                    summarySheet.Cells[excelRow, 9].Value = row.ChiTiet;
-
-                    summarySheet.Range["A" + excelRow].HorizontalAlignment = -4108;
-                    summarySheet.Range["B" + excelRow].HorizontalAlignment = -4108;
-                    summarySheet.Range["D" + excelRow + ":G" + excelRow].HorizontalAlignment = -4108;
-
-                    bool isNg = string.Equals(row.KetQua, "NG", StringComparison.OrdinalIgnoreCase);
-                    if (isNg)
-                    {
-                        summarySheet.Range["A" + excelRow + ":" + lastCol + excelRow].Interior.Color = ExcelRgb(255, 245, 245);
-                        summarySheet.Cells[excelRow, 7].Interior.Color = ExcelRgb(255, 199, 206);
-                        summarySheet.Cells[excelRow, 7].Font.Color = ExcelRgb(156, 0, 6);
-                        summarySheet.Cells[excelRow, 7].Font.Bold = true;
-
-                        summarySheet.Cells[excelRow, 6].Font.Color = ExcelRgb(192, 0, 0);
-                        summarySheet.Cells[excelRow, 6].Font.Bold = true;
-                    }
-                    else
-                    {
-                        summarySheet.Cells[excelRow, 7].Interior.Color = ExcelRgb(226, 239, 218);
-                        summarySheet.Cells[excelRow, 7].Font.Color = ExcelRgb(55, 86, 35);
-                        summarySheet.Cells[excelRow, 7].Font.Bold = true;
-
-                        if (diff > 0)
-                        {
-                            summarySheet.Cells[excelRow, 6].Font.Color = ExcelRgb(0, 112, 192);
-                        }
-                    }
-
-                    excelRow++;
-                }
-
-                int lastDataRow = Math.Max(5, excelRow - 1);
-                dynamic dataRange = summarySheet.Range["A4:" + lastCol + lastDataRow];
-                dataRange.Borders.LineStyle = 1;
-                dataRange.AutoFilter();
-
-                summarySheet.Columns.AutoFit();
-                summarySheet.Columns[1].ColumnWidth = 7;
-                summarySheet.Columns[4].ColumnWidth = 14;
-                summarySheet.Columns[5].ColumnWidth = 14;
-                summarySheet.Columns[6].ColumnWidth = 13;
-                summarySheet.Columns[7].ColumnWidth = 13;
-                summarySheet.Columns[8].ColumnWidth = 32;
-                summarySheet.Columns[9].ColumnWidth = 42;
-
-                if (DanglingRows.Count > 0)
-                {
-                    dynamic danglingSheet = workbook.Sheets.Add(After: summarySheet);
-                    danglingSheet.Name = "BALLOON DANGLING";
-                    danglingSheet.Range["A1:F1"].Merge();
-                    danglingSheet.Cells[1, 1].Value = "DANH SÁCH BALLOON MẤT GỐC (DANGLING) CẦN XỬ LÝ";
-                    danglingSheet.Range["A1:F1"].Font.Bold = true;
-                    danglingSheet.Range["A1:F1"].Font.Size = 13;
-                    danglingSheet.Range["A1:F1"].HorizontalAlignment = -4108;
-                    danglingSheet.Range["A1:F1"].Interior.Color = ExcelRgb(192, 0, 0);
-                    danglingSheet.Range["A1:F1"].Font.Color = ExcelRgb(255, 255, 255);
-                    danglingSheet.Rows[1].RowHeight = 26;
-
-                    danglingSheet.Range["A2:F2"].Merge();
-                    danglingSheet.Cells[2, 1].Value = "Các Balloon này có mũi tên không trỏ vào linh kiện nào. Hãy dùng nút 'Xóa Balloon màu vàng' trên TaskPane hoặc gắn lại.";
-                    danglingSheet.Range["A2:F2"].Interior.Color = ExcelRgb(255, 235, 156);
-                    danglingSheet.Range["A2:F2"].Font.Size = 10;
-                    danglingSheet.Rows[2].RowHeight = 22;
-
-                    string[] dHeaders = { "STT", "UNIT Drawing", "Sheet", "Drawing View", "Balloon Text", "Ghi Chú" };
-                    for (int col = 0; col < dHeaders.Length; col++)
-                        danglingSheet.Cells[4, col + 1].Value = dHeaders[col];
-                    danglingSheet.Range["A4:F4"].Font.Bold = true;
-                    danglingSheet.Range["A4:F4"].Interior.Color = ExcelRgb(237, 125, 49);
-                    danglingSheet.Range["A4:F4"].Font.Color = ExcelRgb(255, 255, 255);
-                    danglingSheet.Range["A4:F4"].HorizontalAlignment = -4108;
-
-                    int dRow = 5;
-                    int dIndex = 1;
-                    foreach (BalloonDanglingRow row in DanglingRows)
-                    {
-                        danglingSheet.Cells[dRow, 1].Value = dIndex++;
-                        danglingSheet.Cells[dRow, 2].Value = row.UnitDrawing;
-                        danglingSheet.Cells[dRow, 3].Value = row.Sheet;
-                        danglingSheet.Cells[dRow, 4].Value = row.DrawingView;
-                        danglingSheet.Cells[dRow, 5].Value = row.BalloonText;
-                        danglingSheet.Cells[dRow, 6].Value = row.ChiTiet;
-                        dRow++;
-                    }
-                    int lastDRow = Math.Max(5, dRow - 1);
-                    dynamic dRange = danglingSheet.Range["A4:F" + lastDRow];
-                    dRange.Borders.LineStyle = 1;
-                    danglingSheet.Columns.AutoFit();
-                }
-
-                summarySheet.Activate();
-                summarySheet.Range["A5"].Select();
-                excel.ActiveWindow.FreezePanes = true;
-                excel.Visible = true;
-            }
-            catch (Exception ex)
-            {
-                try { if (excel != null) excel.Visible = true; }
-                catch { }
-                MessageBox.Show("Lỗi xuất Excel: " + ex.Message, "CHECK BALLOON",
-                    MessageBoxButtons.OK, MessageBoxIcon.Error);
-            }
-        }
-
-        private static int ExcelRgb(int red, int green, int blue)
-        {
-            return red + (green << 8) + (blue << 16);
+            ExcelBalloonCheckExporter.Export(this);
         }
     }
 
@@ -465,10 +315,22 @@ namespace ADDIN.Commands
             {
                 result.BomDataErrorCount++;
                 result.AddRow("LỖI", "", "", "", 0, 0, 0, "Hãy mở Drawing trước.");
+                var failedUnit = new UnitBalloonCheckResult
+                {
+                    UnitName = "DRAWING",
+                    DrawingPath = model != null ? model.GetPathName() : "",
+                    Status = DrawingBomCheckStatus.NG,
+                    BomDataErrorCount = 1,
+                    Note = "Hãy mở Drawing trước."
+                };
+                failedUnit.Rows.AddRange(result.ErrorRows);
+                result.UnitResults.Add(failedUnit);
+                result.Message = "Hãy mở Drawing trước.";
                 return result;
             }
 
             result.UnitName = GetDocumentDisplayName(model);
+            result.DrawingPath = model.GetPathName();
 
             string originalSheet = GetCurrentSheetName(drawing);
             Dictionary<string, BomItem> bomItems = new Dictionary<string, BomItem>(StringComparer.OrdinalIgnoreCase);
@@ -479,15 +341,16 @@ namespace ADDIN.Commands
 
             try
             {
-                // The expected list comes directly from the top-level components
-                // of the assembly/configuration referenced by the root drawing view.
+                // 1. Try reading official BOM tables on the drawing sheets first
+                bool hasBomTable = ReadAllBomTablesOnDrawing(drawing, result, bomItems, componentToPart);
+
+                // 2. Supplement or build expected from referenced assembly
                 BuildExpectedFromReferencedAssembly(
-                    viewGroups, result, bomItems, componentToPart);
+                    viewGroups, result, bomItems, componentToPart, hasBomTable);
                 if (IsCancellationRequested())
                     return result;
 
-                // GetViews returns one group per sheet. The sheet view itself is
-                // removed by GetDrawingViewGroups, leaving only model views.
+                // 3. Scan all model views on all sheets for balloons
                 foreach (DrawingViewGroup group in viewGroups)
                 {
                     Application.DoEvents();
@@ -512,8 +375,44 @@ namespace ADDIN.Commands
 
             BuildBomSummary(bomItems, result);
             model.GraphicsRedraw2();
-            Debug.WriteLine("[CHECK BALLOON] done sheets=" + result.SheetCount
-                + ", views=" + result.ViewCount + ", bomRows=" + result.BomRowCount
+
+            // Construct UnitBalloonCheckResult for this unit
+            UnitBalloonCheckResult unitResult = new UnitBalloonCheckResult
+            {
+                UnitName = result.UnitName,
+                DrawingPath = result.DrawingPath,
+                SheetCount = result.SheetCount,
+                ViewCount = result.ViewCount,
+                BomRowCount = result.BomRowCount,
+                ExpectedCount = result.ExpectedCount,
+                ValidCount = result.ValidCount,
+                MissingCount = result.MissingCount,
+                MissingItemCount = result.MissingItemCount,
+                ExcessCount = result.ExcessCount,
+                DuplicateCount = result.DuplicateCount,
+                DanglingCount = result.DanglingCount,
+                UnknownCount = result.UnknownCount,
+                WrongTextCount = result.WrongTextCount,
+                BomDataErrorCount = result.BomDataErrorCount,
+                TotalBalloonFoundCount = result.TotalBalloonFoundCount
+            };
+
+            if (unitResult.MissingItemCount > 0 || unitResult.BomDataErrorCount > 0)
+                unitResult.Status = DrawingBomCheckStatus.NG;
+            else if (unitResult.DanglingCount > 0 || unitResult.UnknownCount > 0)
+                unitResult.Status = DrawingBomCheckStatus.Warning;
+            else
+                unitResult.Status = DrawingBomCheckStatus.OK;
+
+            unitResult.Rows.AddRange(result.ErrorRows);
+            unitResult.DanglingRows.AddRange(result.DanglingRows);
+            unitResult.Note = result.BuildMessage();
+            result.UnitResults.Add(unitResult);
+
+            result.Message = result.BuildMessage();
+
+            Debug.WriteLine("[CHECK BALLOON] done unit=" + result.UnitName
+                + ", status=" + unitResult.Status + ", bomRows=" + result.BomRowCount
                 + ", quantity=" + result.ExpectedCount + ", covered=" + result.ValidCount
                 + ", missing=" + result.MissingCount + ", excess=" + result.ExcessCount
                 + ", duplicate=" + result.DuplicateCount + ", dangling=" + result.DanglingCount
@@ -564,11 +463,23 @@ namespace ADDIN.Commands
 
                     if (!File.Exists(path))
                     {
+                        var failedUnit = new UnitBalloonCheckResult
+                        {
+                            UnitName = Path.GetFileNameWithoutExtension(path),
+                            DrawingPath = path,
+                            Status = DrawingBomCheckStatus.NG,
+                            BomDataErrorCount = 1,
+                            Note = "Không tìm thấy Drawing: " + path
+                        };
+                        failedUnit.Rows.Add(new BalloonCheckErrorRow
+                        {
+                            UnitDrawing = failedUnit.UnitName,
+                            KetQua = "NG",
+                            BoPhanSo = "",
+                            ChiTiet = "Không tìm thấy Drawing: " + path
+                        });
+                        combined.UnitResults.Add(failedUnit);
                         combined.BomDataErrorCount++;
-                        combined.UnitName = Path.GetFileNameWithoutExtension(path);
-                        combined.AddRow("KHÔNG TÌM THẤY", "", "", "", 0, 0, 0,
-                            "Không tìm thấy Drawing: " + path);
-                        combined.UnitName = "TẤT CẢ UNIT";
                         continue;
                     }
 
@@ -594,11 +505,23 @@ namespace ADDIN.Commands
                     }
                     if (drawing == null)
                     {
+                        var failedUnit = new UnitBalloonCheckResult
+                        {
+                            UnitName = Path.GetFileNameWithoutExtension(path),
+                            DrawingPath = path,
+                            Status = DrawingBomCheckStatus.NG,
+                            BomDataErrorCount = 1,
+                            Note = "Không mở được Drawing để kiểm tra."
+                        };
+                        failedUnit.Rows.Add(new BalloonCheckErrorRow
+                        {
+                            UnitDrawing = failedUnit.UnitName,
+                            KetQua = "NG",
+                            BoPhanSo = "",
+                            ChiTiet = "Không mở được Drawing: " + path
+                        });
+                        combined.UnitResults.Add(failedUnit);
                         combined.BomDataErrorCount++;
-                        combined.UnitName = Path.GetFileNameWithoutExtension(path);
-                        combined.AddRow("KHÔNG MỞ ĐƯỢC", "", "", "", 0, 0, 0,
-                            "Không mở được Drawing để kiểm tra.");
-                        combined.UnitName = "TẤT CẢ UNIT";
                         continue;
                     }
 
@@ -617,14 +540,25 @@ namespace ADDIN.Commands
                         bool drawingReady = activatedTarget && WaitForDrawingReady(drawing);
                         if (!drawingReady)
                         {
+                            var failedUnit = new UnitBalloonCheckResult
+                            {
+                                UnitName = Path.GetFileNameWithoutExtension(path),
+                                DrawingPath = path,
+                                Status = DrawingBomCheckStatus.NG,
+                                BomDataErrorCount = 1,
+                                Note = activatedTarget
+                                    ? "SolidWorks chưa nạp đủ Sheet/View của Drawing để kiểm tra."
+                                    : "Không kích hoạt đúng Drawing từ grid."
+                            };
+                            failedUnit.Rows.Add(new BalloonCheckErrorRow
+                            {
+                                UnitDrawing = failedUnit.UnitName,
+                                KetQua = "NG",
+                                BoPhanSo = "",
+                                ChiTiet = failedUnit.Note
+                            });
+                            combined.UnitResults.Add(failedUnit);
                             combined.BomDataErrorCount++;
-                            combined.UnitName = Path.GetFileNameWithoutExtension(path);
-                            combined.AddRow("DRAWING CHƯA NẠP", "", "", "", 0, 0, 0,
-                                activatedTarget
-                                    ? "SolidWorks chưa nạp đủ Sheet/View của Drawing để kiểm tra. Drawing được giữ mở."
-                                    : "Không kích hoạt đúng Drawing từ grid. Target=" + targetPath
-                                        + "; Active=" + activePath + ". Drawing được giữ mở.");
-                            combined.UnitName = "TẤT CẢ UNIT";
                             continue;
                         }
                         BalloonCheckResult oneDrawing = Run(drawing);
@@ -651,6 +585,12 @@ namespace ADDIN.Commands
                     cancellationRequested = previousCancellation;
                 }
             }
+            combined.Message = "CHECK BALLOON: "
+                + combined.TotalUnits + " Unit | "
+                + combined.OkCount + " Đạt (OK) | "
+                + combined.NgCount + " Không đạt (NG)"
+                + (combined.WarningCount > 0 ? (" | " + combined.WarningCount + " Cảnh báo (Warning)") : "");
+
             return combined;
         }
 
@@ -1045,7 +985,7 @@ namespace ADDIN.Commands
 
         private void BuildExpectedFromReferencedAssembly(IEnumerable<DrawingViewGroup> viewGroups,
             BalloonCheckResult result, Dictionary<string, BomItem> bomItems,
-            Dictionary<string, string> componentToPart)
+            Dictionary<string, string> componentToPart, bool supplementOnly = false)
         {
             ModelDoc2 referencedAssembly = null;
             string referencedConfiguration = "";
@@ -1121,22 +1061,40 @@ namespace ADDIN.Commands
                         + ", model=" + GetComponentModelKey(component));
 
                     string normalizedPart = Normalize(partNumber);
-                    BomItem item;
-                    if (!bomItems.TryGetValue(normalizedPart, out item))
-                    {
-                        item = new BomItem { PartNumber = partNumber, SheetName = sourceSheet };
-                        bomItems.Add(normalizedPart, item);
-                    }
-                    item.Quantity++;
                     string componentKey = GetComponentKey(component);
-                    if (!string.IsNullOrWhiteSpace(componentKey))
-                    {
-                        item.BomComponentKeys.Add(componentKey);
-                        componentToPart[componentKey] = normalizedPart;
-                    }
                     string modelKey = GetComponentModelKey(component);
-                    if (!string.IsNullOrWhiteSpace(modelKey))
-                        componentToPart[modelKey] = normalizedPart;
+
+                    if (supplementOnly)
+                    {
+                        BomItem item;
+                        if (bomItems.TryGetValue(normalizedPart, out item))
+                        {
+                            if (!string.IsNullOrWhiteSpace(componentKey))
+                            {
+                                item.BomComponentKeys.Add(componentKey);
+                                componentToPart[componentKey] = normalizedPart;
+                            }
+                            if (!string.IsNullOrWhiteSpace(modelKey))
+                                componentToPart[modelKey] = normalizedPart;
+                        }
+                    }
+                    else
+                    {
+                        BomItem item;
+                        if (!bomItems.TryGetValue(normalizedPart, out item))
+                        {
+                            item = new BomItem { PartNumber = partNumber, SheetName = sourceSheet };
+                            bomItems.Add(normalizedPart, item);
+                        }
+                        item.Quantity++;
+                        if (!string.IsNullOrWhiteSpace(componentKey))
+                        {
+                            item.BomComponentKeys.Add(componentKey);
+                            componentToPart[componentKey] = normalizedPart;
+                        }
+                        if (!string.IsNullOrWhiteSpace(modelKey))
+                            componentToPart[modelKey] = normalizedPart;
+                    }
                 }
             }
             finally
@@ -1149,7 +1107,8 @@ namespace ADDIN.Commands
                 }
             }
 
-            result.BomRowCount = bomItems.Count;
+            if (!supplementOnly)
+                result.BomRowCount = bomItems.Count;
             Debug.WriteLine("[CHECK BALLOON] expected from assembly=" + referencedAssembly.GetPathName()
                 + ", configuration=" + referencedConfiguration + ", items=" + bomItems.Count);
         }
@@ -1258,27 +1217,151 @@ namespace ADDIN.Commands
             return false;
         }
 
+        private List<IBomTableAnnotation> GetAllBomTables(DrawingDoc drawing)
+        {
+            List<IBomTableAnnotation> tables = new List<IBomTableAnnotation>();
+            if (drawing == null) return tables;
+            HashSet<ITableAnnotation> seen = new HashSet<ITableAnnotation>();
+            try
+            {
+                SolidWorks.Interop.sldworks.View view = drawing.GetFirstView() as SolidWorks.Interop.sldworks.View;
+                while (view != null)
+                {
+                    ITableAnnotation table = null;
+                    try { table = view.GetFirstTableAnnotation() as ITableAnnotation; }
+                    catch { }
+                    while (table != null)
+                    {
+                        if (seen.Add(table))
+                        {
+                            IBomTableAnnotation bom = table as IBomTableAnnotation;
+                            if (bom != null)
+                                tables.Add(bom);
+                        }
+                        try { table = table.GetNext() as ITableAnnotation; }
+                        catch { table = null; }
+                    }
+                    try { view = view.GetNextView() as SolidWorks.Interop.sldworks.View; }
+                    catch { view = null; }
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("[CHECK BALLOON] GetAllBomTables error=" + ex.Message);
+            }
+            return tables;
+        }
+
+        private bool ReadAllBomTablesOnDrawing(DrawingDoc drawing, BalloonCheckResult result,
+            Dictionary<string, BomItem> bomItems, Dictionary<string, string> componentToPart)
+        {
+            if (drawing == null) return false;
+            List<IBomTableAnnotation> tables = GetAllBomTables(drawing);
+            if (tables == null || tables.Count == 0) return false;
+
+            int loadedRows = 0;
+            foreach (IBomTableAnnotation bom in tables)
+            {
+                ITableAnnotation table = bom as ITableAnnotation;
+                if (table == null) continue;
+
+                string sheetName = "";
+                try
+                {
+                    Annotation ann = table != null ? table.GetAnnotation() as Annotation : null;
+                    SolidWorks.Interop.sldworks.View view = ann == null ? null : ((dynamic)ann).GetSheet() as SolidWorks.Interop.sldworks.View;
+                    sheetName = view == null ? "" : view.Name ?? "";
+                }
+                catch { }
+
+                int partCol = FindColumnIndex(table, "部品番号", "図面番号", "図番", "PART NO", "PART NUMBER", "PARTNO", "品名", "ITEM");
+                int qtyCol = FindColumnIndex(table, "個数", "数量", "QTY", "QTY.", "QUANTITY", "数");
+                int itemNoCol = FindColumnIndex(table, "INO", "ITEM NO", "ITEM NO.", "ITEMNO", "項番", "番号", "NO", "NO.");
+
+                if (partCol < 0 || qtyCol < 0)
+                    continue;
+
+                for (int r = 1; r < table.RowCount; r++)
+                {
+                    string partNumber = SafeCellText(table, r, partCol).Trim();
+                    if (string.IsNullOrWhiteSpace(partNumber))
+                        continue;
+
+                    string qtyText = SafeCellText(table, r, qtyCol);
+                    int qty;
+                    if (!TryParseQuantity(qtyText, out qty) || qty <= 0)
+                        qty = 1;
+
+                    string itemNo = itemNoCol >= 0 ? SafeCellText(table, r, itemNoCol).Trim() : "";
+                    string normalizedPart = Normalize(partNumber);
+                    BomItem item;
+                    if (!bomItems.TryGetValue(normalizedPart, out item))
+                    {
+                        item = new BomItem
+                        {
+                            PartNumber = partNumber,
+                            ItemNumber = itemNo,
+                            SheetName = string.IsNullOrWhiteSpace(sheetName) ? "Sheet 1" : sheetName,
+                            Quantity = 0
+                        };
+                        bomItems.Add(normalizedPart, item);
+                    }
+                    if (!string.IsNullOrWhiteSpace(itemNo) && string.IsNullOrWhiteSpace(item.ItemNumber))
+                        item.ItemNumber = itemNo;
+                    item.Quantity += qty;
+                    loadedRows++;
+
+                    object[] components = null;
+                    try { components = bom.GetComponents2(r, "") as object[]; }
+                    catch { }
+                    if (components != null)
+                    {
+                        foreach (object value in components)
+                        {
+                            Component2 comp = value as Component2;
+                            if (comp == null) continue;
+                            string key = GetComponentKey(comp);
+                            if (!string.IsNullOrWhiteSpace(key))
+                            {
+                                item.BomComponentKeys.Add(key);
+                                componentToPart[key] = normalizedPart;
+                            }
+                            string modelKey = GetComponentModelKey(comp);
+                            if (!string.IsNullOrWhiteSpace(modelKey))
+                                componentToPart[modelKey] = normalizedPart;
+                        }
+                    }
+                }
+            }
+
+            if (loadedRows > 0)
+            {
+                result.BomRowCount = bomItems.Count;
+                Debug.WriteLine("[CHECK BALLOON] loaded from sheet BOM tables: items=" + bomItems.Count);
+                return true;
+            }
+            return false;
+        }
+
+        private int FindColumnIndex(ITableAnnotation table, params string[] candidateNames)
+        {
+            if (table == null || candidateNames == null) return -1;
+            for (int col = 0; col < table.ColumnCount; col++)
+            {
+                string header = Normalize(SafeCellText(table, 0, col)).ToUpperInvariant();
+                foreach (string candidate in candidateNames)
+                {
+                    if (header == Normalize(candidate).ToUpperInvariant())
+                        return col;
+                }
+            }
+            return -1;
+        }
+
         private void ReadBomTablesOnCurrentSheet(DrawingDoc drawing, BalloonCheckResult result,
             Dictionary<string, BomItem> bomItems, Dictionary<string, string> componentToPart, string sheet)
         {
-            HashSet<ITableAnnotation> seen = new HashSet<ITableAnnotation>();
-            SolidWorks.Interop.sldworks.View view = drawing.GetFirstView() as SolidWorks.Interop.sldworks.View;
-            while (view != null)
-            {
-                ITableAnnotation table = null;
-                try { table = view.GetFirstTableAnnotation() as ITableAnnotation; }
-                catch { }
-                while (table != null)
-                {
-                    ITableAnnotation next = null;
-                    try { next = table.GetNext() as ITableAnnotation; }
-                    catch { }
-                    if (seen.Add(table))
-                        ReadBomTable(table, result, bomItems, componentToPart, sheet);
-                    table = next;
-                }
-                view = view.GetNextView() as SolidWorks.Interop.sldworks.View;
-            }
+            ReadAllBomTablesOnDrawing(drawing, result, bomItems, componentToPart);
         }
 
         private void ReadBomTable(ITableAnnotation table, BalloonCheckResult result,
@@ -1366,8 +1449,42 @@ namespace ADDIN.Commands
                     try { annotation = note.GetAnnotation() as Annotation; }
                     catch { }
                     Component2 component = GetAttachedComponent(annotation, view);
+
                     if (component == null)
                     {
+                        // Check if balloon text directly matches any bomItem or itemNo before declaring it dangling
+                        BomItem directItem = null;
+                        if (!string.IsNullOrWhiteSpace(balloonText))
+                        {
+                            bomItems.TryGetValue(Normalize(balloonText), out directItem);
+                            if (directItem == null)
+                            {
+                                foreach (var b in bomItems.Values)
+                                {
+                                    if (!string.IsNullOrWhiteSpace(b.ItemNumber) &&
+                                        string.Equals(Normalize(b.ItemNumber), Normalize(balloonText), StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        directItem = b;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        int attachedCount = 0;
+                        try { object[] att = GetAttachedEntities(annotation); attachedCount = att != null ? att.Length : 0; }
+                        catch { }
+
+                        if (directItem != null && attachedCount > 0)
+                        {
+                            balloonCount++;
+                            result.TotalBalloonFoundCount++;
+                            directItem.TotalBalloonCount++;
+                            directItem.FoundViews.Add(viewName);
+                            note = next;
+                            continue;
+                        }
+
                         result.DanglingCount++;
                         result.AddDanglingRow(result.UnitName, sheet, viewName, balloonText,
                             "Leader không còn trỏ vào component (Dangling).");
@@ -1390,7 +1507,21 @@ namespace ADDIN.Commands
                     BomItem item = ResolveExpectedItem(
                         component, bomItems, componentToPart, out matchedComponent);
                     if (item == null && !string.IsNullOrWhiteSpace(balloonText))
+                    {
                         bomItems.TryGetValue(Normalize(balloonText), out item);
+                        if (item == null)
+                        {
+                            foreach (var b in bomItems.Values)
+                            {
+                                if (!string.IsNullOrWhiteSpace(b.ItemNumber) &&
+                                    string.Equals(Normalize(b.ItemNumber), Normalize(balloonText), StringComparison.OrdinalIgnoreCase))
+                                {
+                                    item = b;
+                                    break;
+                                }
+                            }
+                        }
+                    }
 
                     if (item == null)
                     {
@@ -1463,14 +1594,14 @@ namespace ADDIN.Commands
                 }
 
                 result.AddRow(status, item.SheetName, viewsString, item.PartNumber,
-                    required, actual, detail);
+                    required, actual, detail, item.ItemNumber);
             }
 
             if (bomItems.Count == 0)
             {
                 result.BomDataErrorCount++;
                 result.AddRow("LỖI DỮ LIỆU", "", "", "", 0, 0,
-                    "Không lấy được danh mục chi tiết từ assembly của Drawing View.");
+                    "Không lấy được danh mục chi tiết từ assembly/BOM của Drawing.");
             }
         }
 
@@ -1564,7 +1695,7 @@ namespace ADDIN.Commands
             if (annotation == null)
                 return null;
             object[] entities = GetAttachedEntities(annotation);
-            if (entities == null)
+            if (entities == null || entities.Length == 0)
                 return null;
             foreach (object value in entities)
             {
@@ -1572,12 +1703,28 @@ namespace ADDIN.Commands
                 if (entity != null)
                 {
                     Component2 component = null;
-                    try
+                    if (view != null)
                     {
-                        DrawingComponent dc = entity.GetDrawingComponent(view) as DrawingComponent;
-                        component = dc == null ? null : dc.Component as Component2;
+                        try
+                        {
+                            DrawingComponent dc = entity.GetDrawingComponent(view) as DrawingComponent;
+                            component = dc == null ? null : dc.Component as Component2;
+                        }
+                        catch { }
+                        if (component == null)
+                        {
+                            try
+                            {
+                                SolidWorks.Interop.sldworks.View baseView = view.GetBaseView() as SolidWorks.Interop.sldworks.View;
+                                if (baseView != null)
+                                {
+                                    DrawingComponent dc = entity.GetDrawingComponent(baseView) as DrawingComponent;
+                                    component = dc == null ? null : dc.Component as Component2;
+                                }
+                            }
+                            catch { }
+                        }
                     }
-                    catch { }
                     if (component == null)
                     {
                         try { component = entity.GetComponent() as Component2; }
@@ -1603,12 +1750,34 @@ namespace ADDIN.Commands
 
         private object[] GetAttachedEntities(Annotation annotation)
         {
-            try { return ((dynamic)annotation).GetAttachedEntities3() as object[]; }
+            if (annotation == null)
+                return null;
+            object raw = null;
+            try { raw = ((dynamic)annotation).GetAttachedEntities3(); }
             catch { }
-            try { return ((dynamic)annotation).GetAttachedEntities2() as object[]; }
-            catch { }
-            try { return ((dynamic)annotation).GetAttachedEntities() as object[]; }
-            catch { return null; }
+            if (raw == null)
+            {
+                try { raw = ((dynamic)annotation).GetAttachedEntities2(); }
+                catch { }
+            }
+            if (raw == null)
+            {
+                try { raw = ((dynamic)annotation).GetAttachedEntities(); }
+                catch { }
+            }
+            if (raw == null)
+                return null;
+
+            Array arr = raw as Array;
+            if (arr != null)
+            {
+                object[] list = new object[arr.Length];
+                int idx = 0;
+                foreach (object o in arr)
+                    list[idx++] = o;
+                return list;
+            }
+            return raw as object[];
         }
 
         private string GetComponentPartNumber(Component2 component)
@@ -1875,6 +2044,7 @@ namespace ADDIN.Commands
 
         private sealed class BomItem
         {
+            public string ItemNumber { get; set; } = "";
             public string PartNumber { get; set; }
             public string SheetName { get; set; }
             public int Quantity { get; set; }

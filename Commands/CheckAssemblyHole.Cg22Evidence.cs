@@ -29,9 +29,11 @@ namespace ADDIN.Commands
         private sealed class Cg22Span
         {
             public double LengthM;
+            public int BodyIndex;
             public double[] EntryLocal;
             public double[] ExitLocal;
             public double[] EntryNormalLocal;
+            public double[] ExitNormalLocal;
         }
 
         // Diagnostic fields are populated ONLY from validated ray data.
@@ -68,15 +70,25 @@ namespace ADDIN.Commands
                 return;
             }
 
-            Cg22Span span;
+            List<Cg22Span> spans;
+            bool complete;
             string parseFailure;
-            if (!Cg22TryExtractLongestSpan(nativePoints, primaryHitCount,
+            if (!Cg22TryReadClosedSpans(nativePoints, primaryHitCount,
                 target.Bodies.Length, primaryStartLocal, primaryDirectionLocal,
-                primaryLimitM, out span, out parseFailure))
+                primaryLimitM, out spans, out complete, out parseFailure))
             {
                 row.Cg22GeometryStatus = "UNVERIFIED_PRIMARY_" + parseFailure;
                 return;
             }
+            double[] mouthLocal = TransformPoint(sourceHole.Center, target.FromWorldToPart);
+            double[] axisLocal = Cg22Unit(primaryDirectionLocal);
+            var adjacent = Cg2ValidVector(mouthLocal) && axisLocal != null && sourceHole.AxialLength > 0
+                ? spans.Where(s => Cg22SlabGap(s, mouthLocal, axisLocal, sourceHole.AxialLength * 0.5)
+                    <= AdjacentFaceGapM + PositionToleranceM)
+                    .OrderBy(s => Cg22SlabGap(s, mouthLocal, axisLocal, sourceHole.AxialLength * 0.5))
+                    .ThenByDescending(s => s.LengthM).ToArray()
+                : Array.Empty<Cg22Span>();
+            Cg22Span span = adjacent.FirstOrDefault() ?? spans.OrderByDescending(s => s.LengthM).First();
 
             // Cg2LoadTargetBodyContext already checked the coordinate system.
             MathTransform placement = target.Component.Transform2;
@@ -98,7 +110,11 @@ namespace ADDIN.Commands
             // Do not reparse rounded GUI strings into geometry.
             row.Cg23EntryWorldM = (double[])entryWorld.Clone();
             row.Cg23ExitWorldM = (double[])exitWorld.Clone();
+            if (Cg2ValidVector(span.ExitNormalLocal))
+                row.OverlayExitNormalWorld = Cg22Unit(TransformVector(span.ExitNormalLocal, placement));
+            row.IntentHitBody = ResolveBodyIdentity(target.Bodies[span.BodyIndex], span.BodyIndex);
             row.Cg22GeometryStatus = "VALID_ENTRY_EXIT_DIAGNOSTIC_ONLY";
+            row.IntentUniqueAdjacentSlab = complete && adjacent.Length == 1;
 
             if (Cg2ValidVector(span.EntryNormalLocal))
             {
@@ -107,6 +123,7 @@ namespace ADDIN.Commands
                 double[] axis = Cg22Unit(sourceHole.Direction);
                 if (n != null && axis != null)
                 {
+                    row.OverlayEntryNormalWorld = n;
                     double absDot = Math.Min(1.0, Math.Abs(Cg22Dot(n, axis)));
                     row.Cg22EntryNormalWorld = Cg22FormatDirection(n);
                     row.Cg22AbsoluteNormalDotAxis = absDot;
@@ -115,7 +132,7 @@ namespace ADDIN.Commands
             }
             // NO conclusion of actual mate, fastening intent, missing hole,
             // or even complete local clearance from a finite number of rays.
-            Cg22ProbeFourOffsets(row, target, sourceHole, overallBrepWatch);
+            Cg22ProbeFourOffsets(row, target, sourceHole, overallBrepWatch, span, axisLocal);
         }
 
         private static string Cg22FormatPointMm(double[] p)
@@ -165,6 +182,19 @@ namespace ADDIN.Commands
             out Cg22Span bestSpan, out string failure)
         {
             bestSpan = null;
+            List<Cg22Span> spans;
+            bool complete;
+            if (!Cg22TryReadClosedSpans(raw, hitCount, bodyCount, rayStart, rayDirection, maxDistanceM,
+                out spans, out complete, out failure)) return false;
+            bestSpan = spans.OrderByDescending(s => s.LengthM).First();
+            return true;
+        }
+
+        private static bool Cg22TryReadClosedSpans(double[] raw, int hitCount, int bodyCount, double[] rayStart,
+            double[] rayDirection, double maxDistanceM, out List<Cg22Span> spans, out bool complete, out string failure)
+        {
+            spans = new List<Cg22Span>();
+            complete = true;
             failure = "INVALID_INPUT";
             if (hitCount <= 0 || hitCount > 200 || bodyCount <= 0 || raw == null ||
                 !Cg2ValidVector(rayStart) || !Cg2ValidVector(rayDirection) ||
@@ -194,8 +224,8 @@ namespace ADDIN.Commands
                 double[] delta = { point[0] - rayStart[0],
                     point[1] - rayStart[1], point[2] - rayStart[2] };
                 double t = Cg22Dot(delta, u);
-                if (t < -Cg2BrepNumericalToleranceM ||
-                    t > maxDistanceM + Cg2BrepNumericalToleranceM) continue;
+                if (t < -Cg2BrepNumericalToleranceM || t > maxDistanceM + Cg2BrepNumericalToleranceM)
+                { complete = false; continue; }
                 hits.Add(new Cg22Hit
                 {
                     BodyIndex = (int)bodyValue,
@@ -215,27 +245,34 @@ namespace ADDIN.Commands
                 {
                     bool isEntry = (hit.Flags & (int)swRayPtsResults_e.swRayPtsResultsENTER) != 0;
                     bool isExit = (hit.Flags & (int)swRayPtsResults_e.swRayPtsResultsEXIT) != 0;
-                    if (isEntry && !isExit) entry = hit;
+                    if (isEntry && !isExit)
+                    {
+                        if (entry != null) complete = false;
+                        entry = hit;
+                    }
                     else if (isExit && !isEntry && entry != null)
                     {
                         double length = hit.T - entry.T;
-                        if (length >= Cg2MinMaterialSpanM &&
-                            (bestSpan == null || length > bestSpan.LengthM))
+                        if (length >= Cg2MinMaterialSpanM)
                         {
-                            bestSpan = new Cg22Span
+                            spans.Add(new Cg22Span
                             {
                                 LengthM = length,
+                                BodyIndex = hit.BodyIndex,
                                 EntryLocal = entry.PointLocal,
                                 ExitLocal = hit.PointLocal,
-                                EntryNormalLocal = entry.NormalLocal
-                            };
+                                EntryNormalLocal = entry.NormalLocal,
+                                ExitNormalLocal = hit.NormalLocal
+                            });
                         }
+                        else complete = false;
                         entry = null;
                     }
-                    else entry = null; // grazing or contradictory hit
+                    else { entry = null; complete = false; } // grazing or contradictory hit
                 }
+                if (entry != null) complete = false;
             }
-            if (bestSpan == null)
+            if (spans.Count == 0)
             {
                 failure = "NO_DEFINITE_ENTRY_EXIT";
                 return false;
@@ -244,12 +281,19 @@ namespace ADDIN.Commands
             return true;
         }
 
+        private static double Cg22SlabGap(Cg22Span span, double[] center, double[] axis, double half)
+        {
+            double first = Dot(Subtract(span.EntryLocal, center), axis);
+            double second = Dot(Subtract(span.ExitLocal, center), axis);
+            return Math.Max(0, Math.Max(Math.Min(first, second) - half, -half - Math.Max(first, second)));
+        }
+
         // Four points on a circle perpendicular to the SOURCE HOLE AXIS.
         // Classification is deliberately DIAGNOSTIC ONLY and NEVER returns a
         // missing-hole verdict. All 4 solid rays do NOT rule out an offset hole.
         private void Cg22ProbeFourOffsets(
             CheckHoleCg2ExpectedHoleRow row, Cg2TargetBodyContext target,
-            HoleAxis sourceHole, Stopwatch overallWatch)
+            HoleAxis sourceHole, Stopwatch overallWatch, Cg22Span primary, double[] axisLocal)
         {
             row.Cg22ProbeRadiusMm = Cg22ProbeRadiusM * 1000.0;
             row.Cg22ProbeSolidCount = 0;
@@ -314,10 +358,22 @@ namespace ADDIN.Commands
                 {
                     double materialSpan;
                     int count;
+                    double[] snapshot;
                     string result = Cg2ReadRayEvidence(target.PartModel, target.Bodies,
-                        startLocal, dirLocal, maxDistance, out materialSpan, out count);
+                        startLocal, dirLocal, maxDistance, out materialSpan, out count, out snapshot);
                     if (string.Equals(result, "BREP_SOLID_ON_AXIS", StringComparison.Ordinal))
+                    {
                         row.Cg22ProbeSolidCount++;
+                        List<Cg22Span> spans;
+                        bool complete;
+                        string failure;
+                        if (row.IntentUniqueAdjacentSlab && Cg22TryReadClosedSpans(snapshot, count, target.Bodies.Length,
+                            startLocal, dirLocal, maxDistance, out spans, out complete, out failure) && complete
+                            && spans.Count(s => s.BodyIndex == primary.BodyIndex
+                                && Math.Abs(Dot(Subtract(s.EntryLocal, primary.EntryLocal), axisLocal)) <= PositionToleranceM
+                                && Math.Abs(Dot(Subtract(s.ExitLocal, primary.ExitLocal), axisLocal)) <= PositionToleranceM) == 1)
+                            row.IntentSameSlabProbes++;
+                    }
                     else if (string.Equals(result, "BREP_NO_AXIS_HIT", StringComparison.Ordinal))
                         row.Cg22ProbeVoidCount++;
                     else row.Cg22ProbeUnknownCount++;

@@ -1,11 +1,10 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
-using System.Collections.ObjectModel;
-using System.ComponentModel;
-using System.Windows.Forms.Integration;
+using System.Drawing;
 using System.Globalization;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Windows.Forms;
 using ADDIN.Commands;
 using SolidWorks.Interop.sldworks;
 using SolidWorks.Interop.swconst;
@@ -47,19 +46,13 @@ namespace ADDIN.UI
                     RepairAsLoose = slot, RepairDiameterMm = diameter, RepairSlotWidthMm = width,
                     RepairSlotLengthMm = length, RepairInputText = normalized });
             }
-            message = items.Count == 0 ? "Nhập kích thước mới vào cột Repair (ít nhất một dòng)." :
+            message = items.Count == 0 ? "Nhập kích thước mới trực tiếp vào cột Repair trong bảng." :
                 "Sẵn sàng: Repair " + items.Count + " nhóm" +
                 (Groups.Count > items.Count ? ", bỏ qua " + (Groups.Count - items.Count) + " nhóm để trống." : ".") + " Bấm ✓.";
             return items.Count > 0;
         }
     }
 
-
-    internal sealed class NativeRepairTableModel
-    {
-        public ObservableCollection<RepairHoleRowViewModel> Rows { get; } = new ObservableCollection<RepairHoleRowViewModel>();
-        public System.Windows.Visibility TableVisibility { get { return System.Windows.Visibility.Visible; } }
-    }
 
     // Display overlays identify the scanned loops without changing the selected
     // source face, feature colors, geometry or the document's saved state.
@@ -106,48 +99,223 @@ namespace ADDIN.UI
         public void Dispose() { Clear(); }
     }
 
-    // Keep the embedded table inside its native container. SW2024 sometimes
-    // starts WindowFromHandle at 100 dialog units, regardless of page width.
-    // Correct only this control's bounds; no COM calls from window messages.
-    internal sealed class NativeRepairElementHost : ElementHost
+    internal sealed class NativeRepairHoleTable : NativeResultTableHost
     {
-        [StructLayout(LayoutKind.Sequential)]
-        private struct WindowPosition
-        {
-            internal IntPtr Window, InsertAfter;
-            internal int X, Y, Width, Height;
-            internal uint Flags;
-        }
-        [StructLayout(LayoutKind.Sequential)]
-        private struct ClientRect { internal int Left, Top, Right, Bottom; }
-        [DllImport("user32.dll")]
-        private static extern IntPtr GetParent(IntPtr window);
-        [DllImport("user32.dll")]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool GetClientRect(IntPtr window, out ClientRect rect);
+        private const int RepairColumn = 4;
+        internal readonly DataGridView Grid = CreateGrid("RepairHoleGrid", false);
+        internal event Action<RepairHoleRowViewModel> RowActivated;
+        internal event Action<RepairHoleRowViewModel, string> InputChanged;
 
-        protected override void WndProc(ref System.Windows.Forms.Message message)
+        private bool loading;
+        private TextBoxBase editor;
+        private RepairHoleRowViewModel editingRow;
+        private NativeRepairEditorKeys editorKeys;
+
+        internal NativeRepairHoleTable()
         {
-            if (message.Msg == 0x0087 && ContainsFocus)
-            { message.Result = new IntPtr(0x0085); return; }
-            const int WindowPositionChanging = 0x0046;
-            const uint NoSize = 0x0001;
-            const uint NoMove = 0x0002;
-            if (message.Msg == WindowPositionChanging && message.LParam != IntPtr.Zero)
+            Column(Grid, "Type", "Loại", 42);
+            Column(Grid, "Current", "Hiện tại", 61);
+            Column(Grid, "Count", "SL", 30);
+            Column(Grid, "Recommendation", "RCM", 64);
+            Grid.Columns.Add(new DataGridViewTextBoxColumn {
+                Name = "Repair", HeaderText = "Repair", SortMode = DataGridViewColumnSortMode.NotSortable,
+                AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill, MinimumWidth = 70, MaxInputLength = 80,
+                DefaultCellStyle = new DataGridViewCellStyle {
+                    BackColor = Color.FromArgb(255, 252, 225), ForeColor = Color.FromArgb(15, 23, 42),
+                    SelectionBackColor = Color.FromArgb(255, 244, 190), SelectionForeColor = Color.FromArgb(15, 23, 42),
+                    Alignment = DataGridViewContentAlignment.MiddleCenter }
+            });
+            Grid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+            Grid.EditMode = DataGridViewEditMode.EditOnKeystrokeOrF2;
+            Grid.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
+            Grid.ColumnHeadersDefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
+
+            var examples = new Label { Dock = DockStyle.Top, Height = 41, TextAlign = ContentAlignment.MiddleLeft,
+                Padding = new Padding(6, 0, 0, 0), ForeColor = Color.FromArgb(13, 53, 96),
+                Text = "Lỗ tròn   4.2 → Ø4.2 mm\r\nLỗ slot   5x25 → Slot 5×25 mm" };
+            var guide = new Label { Dock = DockStyle.Bottom, Height = 40, TextAlign = ContentAlignment.MiddleLeft,
+                Padding = new Padding(3, 0, 0, 0),
+                Text = "Bấm dòng để tô sáng lỗ trên 3D.\r\nNhập cột Repair (mm). Để trống để bỏ qua." };
+            Controls.Add(Grid);
+            Controls.Add(guide);
+            Controls.Add(examples);
+
+            Grid.CurrentCellChanged += (sender, args) => ActivateCurrentRow();
+            Grid.CellClick += OnCellClick;
+            Grid.CellBeginEdit += (sender, args) => args.Cancel = loading || Released || args.ColumnIndex != RepairColumn;
+            Grid.EditingControlShowing += OnEditorShowing;
+            Grid.CellEndEdit += OnCellEndEdit;
+        }
+
+        internal void LoadRows(IEnumerable<RepairHoleRowViewModel> rows)
+        {
+            loading = true;
+            try
             {
-                var position = Marshal.PtrToStructure<WindowPosition>(message.LParam);
-                var parent = GetParent(message.HWnd);
-                int left = (position.Flags & NoMove) == 0 ? position.X : Left;
-                ClientRect rect;
-                if ((position.Flags & NoSize) == 0 && parent != IntPtr.Zero &&
-                    GetClientRect(parent, out rect) && rect.Right > rect.Left && left >= 0)
+                Grid.CancelEdit();
+                DetachEditor();
+                Grid.Rows.Clear();
+                foreach (var row in rows)
                 {
-                    position.Width = Math.Max(1, rect.Right - rect.Left - 2 * left);
-                    Marshal.StructureToPtr(position, message.LParam, false);
+                    int index = Grid.Rows.Add(row.HoleTypeText, row.CurrentSizeText, row.Count,
+                        row.RecommendationText, row.RepairInput);
+                    Grid.Rows[index].Tag = row;
+                    Grid.Rows[index].Cells[3].ToolTipText = row.RecommendationText;
+                }
+                if (Grid.Rows.Count > 0)
+                    Grid.CurrentCell = Grid.Rows[0].Cells[0];
+            }
+            finally { loading = false; }
+            ActivateCurrentRow();
+        }
+
+        private void ActivateCurrentRow()
+        {
+            if (!loading && !Released && Grid.CurrentRow?.Tag is RepairHoleRowViewModel row)
+                RowActivated?.Invoke(row);
+        }
+
+        private void OnCellClick(object sender, DataGridViewCellEventArgs args)
+        {
+            if (loading || Released || args.RowIndex < 0 || args.ColumnIndex != RepairColumn ||
+                Grid.CurrentCellAddress.Y != args.RowIndex || Grid.IsCurrentCellInEditMode) return;
+            Grid.Focus();
+            Grid.BeginEdit(true);
+        }
+
+        private void OnEditorShowing(object sender, DataGridViewEditingControlShowingEventArgs args)
+        {
+            DetachEditor();
+            if (loading || Released || Grid.CurrentCellAddress.X != RepairColumn ||
+                !(args.Control is TextBoxBase text) ||
+                !(Grid.CurrentRow?.Tag is RepairHoleRowViewModel row)) return;
+
+            editingRow = row;
+            editor = text;
+            editor.TextChanged += OnEditorTextChanged;
+            editorKeys = new NativeRepairEditorKeys(editor);
+        }
+
+        private void OnEditorTextChanged(object sender, EventArgs args)
+        {
+            if (!loading && !Released && editingRow != null)
+                InputChanged?.Invoke(editingRow, editor.Text);
+        }
+
+        private void OnCellEndEdit(object sender, DataGridViewCellEventArgs args)
+        {
+            DetachEditor();
+            if (loading || Released || args.ColumnIndex != RepairColumn || args.RowIndex < 0 ||
+                args.RowIndex >= Grid.Rows.Count) return;
+
+            // After Esc the cell still holds the previous committed value.
+            // Keep the draft aligned whether the edit was committed or undone.
+            var displayed = Grid.Rows[args.RowIndex];
+            if (displayed.Tag is RepairHoleRowViewModel row)
+                InputChanged?.Invoke(row, Convert.ToString(displayed.Cells[RepairColumn].Value, CultureInfo.InvariantCulture));
+        }
+
+        private void DetachEditor()
+        {
+            editorKeys?.Dispose();
+            editorKeys = null;
+            if (editor != null) editor.TextChanged -= OnEditorTextChanged;
+            editor = null;
+            editingRow = null;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) DetachEditor();
+            base.Dispose(disposing);
+        }
+    }
+
+    // The native SolidWorks loop can process accelerators before a hosted
+    // editor receives its keyboard messages. Route only messages addressed to
+    // the active in-cell edit HWND, and only for the lifetime of that edit.
+    internal sealed class NativeRepairEditorKeys : IDisposable
+    {
+        private const int GetMessageHook = 3;
+        private const uint KeyDown = 0x0100, DeadChar = 0x0103;
+        private static readonly MessageHook Callback = Route;
+        [ThreadStatic] private static NativeRepairEditorKeys current;
+        [ThreadStatic] private static IntPtr hook;
+        private readonly TextBoxBase editor;
+
+        internal NativeRepairEditorKeys(TextBoxBase editor)
+        {
+            this.editor = editor;
+            current = this;
+            if (hook == IntPtr.Zero)
+                hook = SetWindowsHookEx(GetMessageHook, Callback, IntPtr.Zero, GetCurrentThreadId());
+            if (hook == IntPtr.Zero)
+                System.Diagnostics.Debug.WriteLine("[REPAIR HOLE INPUT] Keyboard route unavailable, error " + Marshal.GetLastWin32Error());
+        }
+
+        private static IntPtr Route(int code, IntPtr wParam, IntPtr lParam)
+        {
+            var editor = current?.editor;
+            if (code == 0 && wParam == new IntPtr(1) && lParam != IntPtr.Zero &&
+                editor != null && editor.IsHandleCreated && !editor.IsDisposed)
+            {
+                var message = Marshal.PtrToStructure<NativeMessage>(lParam);
+                if (message.Id >= KeyDown && message.Id <= DeadChar &&
+                    message.Window == editor.Handle && GetFocus() == message.Window)
+                {
+                    // Replace the queued message after capturing it. WinForms
+                    // handles navigation/shortcuts, and the native EDIT HWND
+                    // receives normal key and character messages exactly once.
+                    var consumed = message;
+                    consumed.Id = 0; // WM_NULL
+                    consumed.WParam = consumed.LParam = IntPtr.Zero;
+                    Marshal.StructureToPtr(consumed, lParam, false);
+                    try
+                    {
+                        var formsMessage = Message.Create(message.Window, (int)message.Id, message.WParam, message.LParam);
+                        if (!editor.PreProcessMessage(ref formsMessage))
+                        {
+                            if (message.Id == KeyDown) TranslateMessage(ref message);
+                            DispatchMessage(ref message);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        // A managed exception must never escape a native hook.
+                        System.Diagnostics.Debug.WriteLine("[REPAIR HOLE INPUT] " + ex.Message);
+                    }
                 }
             }
-            base.WndProc(ref message);
+            return CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
         }
+
+        public void Dispose()
+        {
+            if (current != this) return;
+            current = null;
+            if (hook != IntPtr.Zero && UnhookWindowsHookEx(hook)) hook = IntPtr.Zero;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeMessage
+        {
+            internal IntPtr Window;
+            internal uint Id;
+            internal IntPtr WParam, LParam;
+            internal uint Time;
+            internal int X, Y;
+            internal uint Reserved;
+        }
+
+        private delegate IntPtr MessageHook(int code, IntPtr wParam, IntPtr lParam);
+        [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+        [DllImport("user32.dll", EntryPoint = "SetWindowsHookExW", SetLastError = true)]
+        private static extern IntPtr SetWindowsHookEx(int type, MessageHook callback, IntPtr module, uint threadId);
+        [DllImport("user32.dll")] private static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll")] private static extern bool UnhookWindowsHookEx(IntPtr hook);
+        [DllImport("user32.dll")] private static extern IntPtr GetFocus();
+        [DllImport("user32.dll")] private static extern bool TranslateMessage(ref NativeMessage message);
+        [DllImport("user32.dll", EntryPoint = "DispatchMessageW")] private static extern IntPtr DispatchMessage(ref NativeMessage message);
     }
 
     [ComVisible(true)]
@@ -158,14 +326,11 @@ namespace ADDIN.UI
         private readonly Func<NativeRepairScan> scan;
         private readonly Action<Face2, List<LenhMakeHole.RepairHoleGroup>, List<LenhMakeHole.RepairHoleBatchItem>> repair;
         private readonly Action resetCache;
-        private readonly NativeRepairTableModel tableModel = new NativeRepairTableModel();
         private PropertyManagerPageSelectionbox faceBox;
-        private PropertyManagerPageWindowFromHandle tableWindow;
-        private ElementHost tableHost;
-        private RepairHoleTaskPaneView tableView;
+        private NativeRepairHoleTable tableHost;
         private NativeRepairDraft draft = new NativeRepairDraft(null);
         private Face2 scannedFace, selectedFace;
-        private bool syncing, selectionPending;
+        private bool selectionPending, readyUpdatePending;
         private Face2 attemptedFace;
         private string scanError;
         private int selectionRequest;
@@ -175,7 +340,7 @@ namespace ADDIN.UI
         private RepairHoleRowViewModel previewRow;
         private int previewRequest;
 
-        internal ObservableCollection<RepairHoleRowViewModel> Rows { get { return tableModel.Rows; } }
+        internal List<RepairHoleRowViewModel> Rows { get; } = new List<RepairHoleRowViewModel>();
 
         internal RepairHolePropertyManagerPage(ISldWorks app, Func<NativeRepairScan> scan,
             Action<Face2, List<LenhMakeHole.RepairHoleGroup>, List<LenhMakeHole.RepairHoleBatchItem>> repair,
@@ -184,18 +349,13 @@ namespace ADDIN.UI
         { this.scan = scan; this.repair = repair; this.resetCache = resetCache; }
         protected override bool Supports(int type) { return type == (int)swDocumentTypes_e.swDocPART; }
         protected override bool UsesSelectionBoxes { get { return true; } }
-        protected override bool HandlesHostedKeyboard { get { return true; } }
-        public override bool OnKeystroke(int wparam, int message, int lparam, int id)
-        {
-            // Return true to stop SOLIDWORKS accelerators; Windows still sends
-            // the original message to the focused embedded WPF text editor.
-            return Interactive && tableView != null && tableView.IsKeyboardFocusWithin;
-        }
         protected override int SelectionMark(object item, int type)
         { return type == (int)swSelectType_e.swSelFACES && item is Face2 ? 1 : 0; }
         protected override void OnPreparingPage()
         {
-            tableHost = new NativeRepairElementHost { Width = 280, Height = 400 };
+            tableHost = new NativeRepairHoleTable { Width = 280, Height = 260 };
+            tableHost.RowActivated += OnPreviewRow;
+            tableHost.InputChanged += OnRowInputChanged;
             holePreview = new NativeRepairHolePreview(() => {
                 if (Same(App.ActiveDoc, Model)) Model.GraphicsRedraw2();
             });
@@ -212,18 +372,14 @@ namespace ADDIN.UI
             Button(source, ScanId, "Quét lại");
 
             var targets = Group(10, "2. Kích thước Repair (mm)");
-            tableView = new RepairHoleTaskPaneView();
-            tableView.ConfigureForNativeCommand();
-            tableView.RowActivated += OnPreviewRow;
-            tableView.DataContext = tableModel;
-            tableHost.Child = tableView;
-            tableWindow = (PropertyManagerPageWindowFromHandle)Control(targets, TableId,
+            var tableWindow = (PropertyManagerPageWindowFromHandle)Control(targets, TableId,
                 swPropertyManagerPageControlType_e.swControlType_WindowFromHandle, "Bảng Repair",
-                "Nhập kích thước ngay tại dòng lỗ tương ứng; để trống để bỏ qua.");
-            tableWindow.Height = 250;
+                "Bấm dòng để tô sáng lỗ trên 3D. Nhập kích thước trực tiếp vào cột Repair.");
+            tableWindow.Height = 205;
             // The supported native HWND host needs no additional COM registration.
             if (!tableWindow.SetWindowHandlex64(tableHost.Handle.ToInt64()))
                 throw new InvalidOperationException("Không mở được bảng nhập Repair.");
+
             Button(targets, ResetId, "Xóa bảng");
         }
         protected override void OnShown()
@@ -246,58 +402,65 @@ namespace ADDIN.UI
         }
         private void PopulateRows()
         {
-            ++previewRequest; previewRow = null; holePreview?.Clear();
-            syncing = true;
-            try
+            ++previewRequest;
+            previewRow = null;
+            holePreview?.Clear();
+            Rows.Clear();
+            for (int i = 0; i < draft.Groups.Count; i++)
             {
-                foreach (var row in Rows) row.PropertyChanged -= OnRowChanged;
-                Rows.Clear();
-                for (int i = 0; i < draft.Groups.Count; i++)
-                {
-                    var group = draft.Groups[i];
-                    string recommendation = (group.RecommendedDisplayText ?? "").Replace("Ø", "").Trim();
-                    var row = new RepairHoleRowViewModel {
-                        Group = group, HoleTypeText = group.IsSlotFamily ? "Slot" : "Méo",
-                        CurrentSizeText = group.IsSlotFamily
-                            ? group.SeedSlotWidthMm.ToString("0.##", CultureInfo.InvariantCulture) + "x" + group.SeedSlotLengthMm.ToString("0.##", CultureInfo.InvariantCulture)
-                            : "Ø" + group.EquivalentDiameterMm.ToString("0.00", CultureInfo.InvariantCulture),
-                        Count = group.Count, RecommendationText = recommendation.Length == 0 ? "-" : recommendation,
-                        RepairInput = draft.Targets[i] ?? "" };
-                    row.PropertyChanged += OnRowChanged;
-                    Rows.Add(row);
-                }
+                var group = draft.Groups[i];
+                string recommendation = (group.RecommendedDisplayText ?? "").Replace("Ø", "").Trim();
+                Rows.Add(new RepairHoleRowViewModel {
+                    Group = group, HoleTypeText = group.IsSlotFamily ? "Slot" : "Méo",
+                    CurrentSizeText = group.IsSlotFamily
+                        ? group.SeedSlotWidthMm.ToString("0.##", CultureInfo.InvariantCulture) + "x" + group.SeedSlotLengthMm.ToString("0.##", CultureInfo.InvariantCulture)
+                        : "Ø" + group.EquivalentDiameterMm.ToString("0.00", CultureInfo.InvariantCulture),
+                    Count = group.Count, RecommendationText = recommendation.Length == 0 ? "-" : recommendation,
+                    RepairInput = draft.Targets[i] ?? "" });
             }
-            finally { syncing = false; }
+            tableHost.LoadRows(Rows);
         }
-        private void OnRowChanged(object sender, PropertyChangedEventArgs args)
+
+        private void OnRowInputChanged(RepairHoleRowViewModel row, string input)
         {
-            if (!Interactive || syncing || args.PropertyName != nameof(RepairHoleRowViewModel.RepairInput)) return;
-            var row = sender as RepairHoleRowViewModel;
-            int index = row == null ? -1 : Rows.IndexOf(row);
+            if (!Interactive || selectionPending) return;
+            int index = Rows.IndexOf(row);
             if (index < 0 || index >= draft.Targets.Length) return;
-            // WPF's PropertyChanged binding stores every edit directly in its row.
-            // Never read native controls or a destroyed HWND while closing.
-            draft.Targets[index] = row.RepairInput;
-            UpdateReady();
+
+            string value = input ?? "";
+            if (row.RepairInput == value) return;
+            row.RepairInput = draft.Targets[index] = value;
+
+            // Cache edits synchronously but update the native PMP after the
+            // keyboard callback returns. Accept/close reads only this draft.
+            if (readyUpdatePending) return;
+            readyUpdatePending = true;
+            tableHost.BeginInvoke((Action)(() => {
+                readyUpdatePending = false;
+                UpdateReady();
+            }));
         }
+
         private void ClearScan()
         {
             scannedFace = null; scanError = null; draft = new NativeRepairDraft(null);
             PopulateRows(); resetCache?.Invoke();
         }
+
         private void OnPreviewRow(RepairHoleRowViewModel row)
         {
-            if (!Interactive || syncing || row == previewRow || scannedFace == null) return;
+            if (!Interactive || selectionPending || scannedFace == null || row == previewRow || !Rows.Contains(row)) return;
             previewRow = row;
             int request = ++previewRequest;
             tableHost.BeginInvoke((Action)(() => {
-                if (!Interactive || request != previewRequest || !ContextMatches()) return;
-                if (row != null && !Rows.Contains(row)) return;
-                try { holePreview.Show(row == null ? null : row.Group); }
+                if (!Interactive || selectionPending || request != previewRequest || !ContextMatches()) return;
+                if (!Rows.Contains(row)) return;
+                try { holePreview.Show(row.Group); }
                 catch (COMException ex) { System.Diagnostics.Debug.WriteLine("[REPAIR HOLE PREVIEW] " + ex.Message); }
                 catch (InvalidComObjectException) { }
             }));
         }
+
         // Reads the hole groups of the selected face into the table. An expected
         // failure goes to the page message, not to a dialog: the user may have
         // clicked a face without holes on the way to the right one.
@@ -399,15 +562,19 @@ namespace ADDIN.UI
         protected override void OnReleased(bool accepted)
         {
             ++previewRequest; previewRow = null;
-            if (tableView != null) tableView.RowActivated -= OnPreviewRow;
             holePreview?.Dispose(); holePreview = null;
             ++selectionRequest; selectionPending = false;
-            foreach (var row in Rows) row.PropertyChanged -= OnRowChanged;
             Rows.Clear();
-            if (tableHost != null) { tableHost.Child = null; tableHost.Dispose(); }
+            if (tableHost != null)
+            {
+                tableHost.RowActivated -= OnPreviewRow;
+                tableHost.InputChanged -= OnRowInputChanged;
+                tableHost.Release();
+                tableHost.Dispose();
+            }
             if (previousPanelWidth > 0 && expandedPanelWidth > 0 && Same(App.ActiveDoc, Model) && Model.GetFeatureManagerWidth() == expandedPanelWidth)
                 Model.SetFeatureManagerWidth(previousPanelWidth);
-            tableHost = null; tableView = null; tableWindow = null; faceBox = null;
+            tableHost = null; faceBox = null;
             selectedFace = scannedFace = attemptedFace = null; scanError = null; draft = new NativeRepairDraft(null);
             if (!accepted) resetCache?.Invoke();
         }

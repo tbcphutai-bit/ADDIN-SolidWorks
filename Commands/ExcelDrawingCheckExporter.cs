@@ -34,6 +34,77 @@ namespace ADDIN.Commands
             ExportReport(result, null, false);
         }
 
+        public static string ResolveDefaultReportPath(DrawingBatchCheckResult result)
+        {
+            if (result != null && !string.IsNullOrWhiteSpace(result.ReportPath))
+                return Path.GetFullPath(result.ReportPath);
+
+            string root = (result != null && !string.IsNullOrWhiteSpace(result.ReportDirectory))
+                ? result.ReportDirectory
+                : Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "TAI_TOOL",
+                    "CHECK_DRAWING");
+
+            string output = Path.Combine(
+                root,
+                DateTime.Now.ToString("yyyyMMdd_HHmmss_fff") + "_" + Guid.NewGuid().ToString("N").Substring(0, 6));
+
+            return Path.Combine(output, "CHECK_DRAWING.xlsx");
+        }
+
+        public static string FormatReadableSource(string source)
+        {
+            if (string.IsNullOrWhiteSpace(source))
+                return "Chưa xác định";
+
+            string key = source.Trim();
+            switch (key.ToUpperInvariant())
+            {
+                case "PROPERTY_RESOLVED_REFERENCE_ONLY":
+                    return "Property của Part tham chiếu (chưa xác minh chữ hiển thị)";
+                case "DRAWING_DISPLAY_VERIFIED":
+                    return "Chữ hiển thị trực tiếp trên Drawing";
+                case "DRAWING_RAW_LINK":
+                case "DRAWING_GOBAN_LINK_INVALID":
+                    return "Ô bảng trên Drawing (mất liên kết Property)";
+                case "DRAWING_DISPLAY_UNAVAILABLE":
+                case "DISPLAY_UNAVAILABLE":
+                case "DRAWING_TABLE_DISPLAY_UNAVAILABLE":
+                    return "Chưa đọc được chữ hiển thị (chế độ Silent)";
+                case "DRAWING_GOBAN_LINK_UNVERIFIED":
+                    return "Chưa xác minh được liên kết trên Drawing";
+                case "PROPERTY_BOM_MISMATCH":
+                    return "Đối chiếu Property của Part và BOM";
+                case "MODEL_PROPERTY_MANUAL":
+                    return "Custom Property của Part (nhập tay)";
+                case "MODEL_PROPERTY_LINK_REQUIRED":
+                    return "Custom Property của Part (mất liên kết bắt buộc)";
+                case "DRAWING_FLAT_SIDE":
+                case "DRAWING_FLAT_SIDE_API_ERROR":
+                    return "Kiểm tra mặt trải phẳng (表/ウラ)";
+                case "BOM_QUANTITY":
+                    return "Số lượng từ dòng BOM";
+                case "DRAWING_PART_DIMENSION_MATCH":
+                case "DRAWING_PART_BOM_DIMENSION_MATCH":
+                case "DRAWING_PART_DIMENSION_MISMATCH":
+                    return "Đối chiếu kích thước Drawing 2D và Part 3D";
+                case "DRAWING_PART_BOM_DIMENSION_MISMATCH":
+                    return "Đối chiếu kích thước Drawing 2D, Part 3D và BOM";
+                case "DRAWING_DIMENSION_UNVERIFIED":
+                    return "Chưa đọc được kích thước trên Drawing 2D";
+                case "PART_DIMENSION_UNVERIFIED":
+                case "DRAWING_AND_PART_DIMENSION_UNVERIFIED":
+                    return "Chưa xác minh được Custom Property của Part 3D";
+                case "MANUAL_OR_STATIC":
+                    return "Giá trị đọc trên Drawing";
+                default:
+                    if (key.StartsWith("SHEET_VIEW:", StringComparison.OrdinalIgnoreCase))
+                        return "View tham chiếu trên Sheet Drawing";
+                    return key;
+            }
+        }
+
         public static void ExportToFile(DrawingBatchCheckResult result, string outputPath)
         {
             if (string.IsNullOrWhiteSpace(outputPath))
@@ -529,15 +600,19 @@ namespace ADDIN.Commands
                        StringComparison.OrdinalIgnoreCase);
         }
 
-        private static string GetEffectiveSummaryStatus(DrawingCheckItemResult item)
+        internal static string GetEffectiveSummaryStatus(DrawingCheckItemResult item)
         {
-            return (item?.Status ?? DrawingBomCheckStatus.Warning).ToString();
+            if (item == null) return "Warning";
+            if (item.Status == DrawingBomCheckStatus.NotApplicable) return "N/A";
+            return item.Status.ToString();
         }
 
-        private static string GetEffectiveFieldStatus(
+        internal static string GetEffectiveFieldStatus(
             string fieldName, DrawingBomFieldResult field)
         {
-            return field == null ? "-" : field.Status.ToString();
+            if (field == null) return "-";
+            if (field.Status == DrawingBomCheckStatus.NotApplicable) return "N/A";
+            return field.Status.ToString();
         }
 
         private static bool ContainsField(
@@ -923,61 +998,98 @@ namespace ADDIN.Commands
             // Grouped blocks intentionally have no AutoFilter.
         }
 
+        internal static string GobanFriendlyStatus(DrawingBomCheckStatus status)
+        {
+            switch (status)
+            {
+                case DrawingBomCheckStatus.OK: return "OK";
+                case DrawingBomCheckStatus.NG: return "NG";
+                case DrawingBomCheckStatus.NotApplicable: return "N/A";
+                default: return "Chưa xác minh";
+            }
+        }
+
         private static void WritePropertyLinkSheet(
             dynamic sheet, List<DrawingCheckItemResult> items)
         {
-            const int columns = 9;
+            const int columns = 11;
             var rows = new List<object[]>();
             var statusRanges = new Dictionary<string, List<string>>();
-            rows.Add(new object[] { "KIỂM TRA LIÊN KẾT PROPERTY", null, null, null,
-                null, null, null, null, null });
-            rows.Add(new object[] { "No.", "Hạng mục", "Raw Drawing",
-                "Property (Part/Asm)", "BOM", "Link", "Property", "Display", "Ghi chú" });
+
+            rows.Add(new object[] {
+                "KIỂM TRA LIÊN KẾT PROPERTY — GIÁ TRỊ VÀ NGUỒN DỮ LIỆU",
+                null, null, null, null, null, null, null, null, null, null
+            });
+            rows.Add(new object[] {
+                "No.", "Hạng mục", "Giá trị chữ", "Nguồn chữ",
+                "Công thức gốc Drawing", "Property (Model)", "BOM",
+                "Liên kết", "Property ↔ BOM", "Chữ Drawing", "Giải thích kết quả"
+            });
 
             int group = 0;
             if (items != null)
+            {
                 foreach (DrawingCheckItemResult item in items)
                 {
                     if (item == null || item.PropertyLinkRows == null ||
-                        item.PropertyLinkRows.Count == 0) continue;
+                        item.PropertyLinkRows.Count == 0)
+                        continue;
+
                     group++;
                     string file = string.IsNullOrWhiteSpace(item.DrawingPath)
-                        ? "(Không có Drawing)" : Path.GetFileName(item.DrawingPath);
-                    rows.Add(new object[] { "COMPONENT INo " + item.BomItemNumber +
+                        ? "(Chưa có Drawing)" : Path.GetFileName(item.DrawingPath);
+
+                    rows.Add(new object[] {
+                        "COMPONENT INo " + item.BomItemNumber +
                         " | " + (item.Component ?? "") + " | " + file +
-                        " | Kết quả tổng: " + item.Status,
-                        null, null, null, null, null, null, null, null });
+                        " | Kết quả tổng: " + GetEffectiveSummaryStatus(item),
+                        null, null, null, null, null, null, null, null, null, null
+                    });
+
                     int index = 0;
                     foreach (DrawingPropertyLinkReportRow field in item.PropertyLinkRows)
                     {
                         index++;
-                        int rowNumber = rows.Count + 1;
-                        rows.Add(new object[] { index, field.FieldName, field.DrawingRaw,
+                        int excelRow = rows.Count + 1;
+
+                        rows.Add(new object[] {
+                            index, field.FieldName, field.DisplayOrReferenceValue,
+                            FormatReadableSource(field.DisplayOrReferenceSource), field.DrawingRaw,
                             field.PropertyValue, field.BomValue,
-                            field.LinkStatus.ToString(), field.PropertyStatus.ToString(),
-                            field.DisplayStatus.ToString(), field.Note });
-                        AddStatusRange(statusRanges, field.LinkStatus.ToString(), "F" + rowNumber);
-                        AddStatusRange(statusRanges, field.PropertyStatus.ToString(), "G" + rowNumber);
-                        AddStatusRange(statusRanges, field.DisplayStatus.ToString(), "H" + rowNumber);
+                            GobanFriendlyStatus(field.LinkStatus),
+                            GobanFriendlyStatus(field.PropertyStatus),
+                            GobanFriendlyStatus(field.DisplayStatus), field.Note
+                        });
+
+                        // Maintain status colors using original enum values.
+                        AddStatusRange(statusRanges,
+                            field.LinkStatus.ToString(), "H" + excelRow);
+                        AddStatusRange(statusRanges,
+                            field.PropertyStatus.ToString(), "I" + excelRow);
+                        AddStatusRange(statusRanges,
+                            field.DisplayStatus.ToString(), "J" + excelRow);
                     }
                     rows.Add(new object[columns]);
                 }
+            }
+
             if (group == 0)
-                rows.Add(new object[] { "Không có bảng 合番 1×2 được kiểm tra link", null,
-                    null, null, null, null, null, null, null });
+                rows.Add(new object[] {
+                    "Không có ô 合番 dạng 1×2 trong phạm vi kiểm tra liên kết.",
+                    null, null, null, null, null, null, null, null, null, null
+                });
 
             object[,] data = new object[rows.Count, columns];
             for (int r = 0; r < rows.Count; r++)
                 for (int c = 0; c < columns; c++)
                     data[r, c] = rows[r][c];
 
-            // Treat property values and raw expressions as text; avoid Excel formula
-            // interpretation of user-edited Drawing cells that begin with '='.
-            sheet.Range["C:E"].NumberFormat = "@";
+            // All Japanese text and Raw expressions are literal strings.
+            sheet.Range["C:G"].NumberFormat = "@";
             sheet.Range[sheet.Cells[1, 1],
                 sheet.Cells[rows.Count, columns]].Value2 = data;
 
-            dynamic title = sheet.Range["A1:I1"];
+            dynamic title = sheet.Range["A1:K1"];
             title.Merge();
             title.Font.Bold = true;
             title.Font.Size = 14;
@@ -985,37 +1097,32 @@ namespace ADDIN.Commands
             title.Interior.Color = Rgb(31, 78, 120);
             sheet.Rows[1].RowHeight = 28.0;
 
-            dynamic header = sheet.Range["A2:I2"];
+            dynamic header = sheet.Range["A2:K2"];
             header.Font.Bold = true;
             header.Font.Color = Rgb(255, 255, 255);
             header.Interior.Color = Rgb(54, 95, 145);
-            sheet.Rows[2].RowHeight = 26.0;
+            sheet.Rows[2].RowHeight = 27.0;
 
-            sheet.Columns[1].ColumnWidth = 7;
-            sheet.Columns[2].ColumnWidth = 16;
-            sheet.Columns[3].ColumnWidth = 36;
-            sheet.Columns[4].ColumnWidth = 25;
-            sheet.Columns[5].ColumnWidth = 25;
-            sheet.Columns[6].ColumnWidth = 12;
-            sheet.Columns[7].ColumnWidth = 12;
-            sheet.Columns[8].ColumnWidth = 12;
-            sheet.Columns[9].ColumnWidth = 72;
-            sheet.Range["A1:I" + rows.Count].VerticalAlignment = XlTop;
-            sheet.Range["I1:I" + rows.Count].WrapText = true;
-            sheet.Range["F1:H" + rows.Count].HorizontalAlignment = XlCenter;
+            double[] widths = { 7, 13, 25, 29, 37, 27, 35, 13, 18, 17, 85 };
+            for (int c = 1; c <= columns; c++)
+                sheet.Columns[c].ColumnWidth = widths[c - 1];
+
+            sheet.Range["A1:K" + rows.Count].VerticalAlignment = XlTop;
+            sheet.Range["K1:K" + rows.Count].WrapText = true;
+            sheet.Range["H1:J" + rows.Count].HorizontalAlignment = XlCenter;
 
             for (int r = 3; r <= rows.Count; r++)
             {
-                string titleText = Convert.ToString(rows[r - 1][0] ?? "");
-                if (titleText.StartsWith("COMPONENT INo ", StringComparison.Ordinal))
-                {
-                    dynamic groupTitle = sheet.Range["A" + r + ":I" + r];
-                    groupTitle.Merge();
-                    groupTitle.Font.Bold = true;
-                    groupTitle.Interior.Color = Rgb(221, 235, 247);
-                    sheet.Rows[r].RowHeight = 24.0;
-                }
+                string label = Convert.ToString(rows[r - 1][0] ?? "");
+                if (!label.StartsWith("COMPONENT INo ", StringComparison.Ordinal))
+                    continue;
+                dynamic groupTitle = sheet.Range["A" + r + ":K" + r];
+                groupTitle.Merge();
+                groupTitle.Font.Bold = true;
+                groupTitle.Interior.Color = Rgb(221, 235, 247);
+                sheet.Rows[r].RowHeight = 24.0;
             }
+
             ApplyBatchedStatusColors((object)sheet, statusRanges);
         }
 
@@ -1042,7 +1149,8 @@ namespace ADDIN.Commands
             string status, string address)
         {
             string key = (status ?? "").Trim().ToUpperInvariant();
-            if (key != "OK" && key != "NG" && key != "WARNING")
+            if (key == "N/A" || key == "-") key = "NOTAPPLICABLE";
+            if (key != "OK" && key != "NG" && key != "WARNING" && key != "NOTAPPLICABLE")
                 return;
             List<string> addresses;
             if (!ranges.TryGetValue(key, out addresses))
@@ -1747,6 +1855,23 @@ namespace ADDIN.Commands
 
                 range.Font.Bold =
                     true;
+            }
+            else if (normalized == "NOTAPPLICABLE" || normalized == "N/A" || normalized == "-")
+            {
+                range.Interior.Color =
+                    Rgb(
+                        245,
+                        245,
+                        245);
+
+                range.Font.Color =
+                    Rgb(
+                        128,
+                        128,
+                        128);
+
+                range.Font.Bold =
+                    false;
             }
         }
 

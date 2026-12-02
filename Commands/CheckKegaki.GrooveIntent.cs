@@ -11,35 +11,57 @@ namespace ADDIN.Commands
         private static bool IsGrooveRadius(double radiusMm)
         { return BendValueMath.IsFinite(radiusMm) && Math.Abs(radiusMm - 0.2) <= 0.03; }
 
-        private void CaptureIntendedGrooveLevel(ModelDoc2 model, Feature bend, KegakiBendResult row)
+        private static bool IsGrooveBend(KegakiBendResult row)
+        {
+            // A known groove table is a clue for old models without a tag.
+            // The table name does not provide the intended or measured value.
+            return !string.IsNullOrWhiteSpace(row.IntendedGroovePropertyName)
+                || IsGrooveRadius(row.RadiusMm)
+                || (row.EffectiveAllowance != null && row.EffectiveAllowance.HasBendTableFile()
+                    && ReadCanonicalGrooveRemainingThickness(row.EffectiveAllowance.GetBendTableFileName()).HasValue);
+        }
+
+        private sealed class GrooveAssignments
+        {
+            internal readonly Dictionary<int, string> Tags = new Dictionary<int, string>();
+            internal readonly HashSet<int> Malformed = new HashSet<int>();
+        }
+
+        private static GrooveAssignments ReadGrooveAssignments(List<Feature> features)
+        {
+            var result = new GrooveAssignments();
+            foreach (Feature feature in features)
+            {
+                const string prefix = "ADDIN_VCut_Bend_";
+                string name = SafeFeatureName(feature);
+                if (!name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+                    || !int.TryParse(name.Substring(prefix.Length), out int id) || id <= 0) continue;
+                try
+                {
+                    var attribute = feature.GetSpecificFeature2() as SolidWorks.Interop.sldworks.Attribute;
+                    Parameter parameter = attribute == null ? null : attribute.GetParameter("PropertyName") as Parameter;
+                    string kind = parameter?.GetStringValue()?.Trim().Normalize(System.Text.NormalizationForm.FormKC) ?? "";
+                    if (parameter == null || (kind != "" && kind != "V溝1" && kind != "V溝2" && kind != "C溝")
+                        || result.Tags.ContainsKey(id)) result.Malformed.Add(id);
+                    else result.Tags.Add(id, kind);
+                }
+                catch { result.Malformed.Add(id); }
+            }
+            return result;
+        }
+
+        private void CaptureIntendedGrooveLevel(ModelDoc2 model, Feature bend, KegakiBendResult row,
+            GrooveAssignments assignments)
         {
             row.IntendedGroovePropertyName = "";
             row.IntendedGrooveCoefficientMm = null;
-            row.IntendedGrooveError = "Chua co muc bao da chi dinh cho bend nay (V溝1/V溝2/C溝).";
+            row.IntendedGrooveError = "Cạnh chưa có mức bào được gán riêng (V溝1, V溝2 hoặc C溝).";
+            if (assignments.Tags.Count == 0 && assignments.Malformed.Count == 0) return;
             try
             {
-                // Only the document-owned saved tag is read. Do not create or
-                // migrate attributes while checking a saved snapshot.
-                var tags = new Dictionary<int, string>();
-                var malformed = new HashSet<int>();
-                for (Feature feature = model.FirstFeature() as Feature;
-                    feature != null; feature = feature.GetNextFeature() as Feature)
-                {
-                    const string prefix = "ADDIN_VCut_Bend_";
-                    if (!(feature.Name ?? "").StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
-                    int id;
-                    if (!int.TryParse(feature.Name.Substring(prefix.Length), out id) || id <= 0) continue;
-                    var attribute = feature.GetSpecificFeature2() as SolidWorks.Interop.sldworks.Attribute;
-                    Parameter parameter = attribute == null ? null : attribute.GetParameter("PropertyName") as Parameter;
-                    string kind = parameter == null ? null : parameter.GetStringValue();
-                    kind = kind == null ? "" : kind.Trim().Normalize(System.Text.NormalizationForm.FormKC);
-                    if (parameter == null || (kind != "" && kind != "V溝1" && kind != "V溝2" && kind != "C溝")
-                        || tags.ContainsKey(id)) malformed.Add(id);
-                    else tags.Add(id, kind);
-                }
                 string property;
                 string error;
-                if (!TryReadAssignedKind(bend, tags, malformed, out property, out error))
+                if (!TryReadAssignedKind(bend, assignments.Tags, assignments.Malformed, out property, out error))
                 { row.IntendedGrooveError = error; return; }
                 row.IntendedGroovePropertyName = property;
                 string configuration = model.ConfigurationManager.ActiveConfiguration.Name;
@@ -64,7 +86,9 @@ namespace ADDIN.Commands
             int id = bend.GetID();
             if (malformed.Contains(id))
             { detail = "Tag muc bao cua bend bi trung/khong hop le."; return false; }
-            if (tags.TryGetValue(id, out kind)) return !string.IsNullOrWhiteSpace(kind);
+            if (tags.TryGetValue(id, out kind))
+                return !string.IsNullOrWhiteSpace(kind)
+                    || TryReadEdgeFlangeChildKind(bend, tags, malformed, out kind, ref detail);
             // A child bend can inherit its explicit feature parent's assignment.
             // Stop at the nearest tagged ancestor; unrelated Sheet-Metal defaults
             // and enumeration order do not assign a manufacturing level.
@@ -103,9 +127,42 @@ namespace ADDIN.Commands
                         || string.Equals(type, "Hem", StringComparison.OrdinalIgnoreCase)) pending.Enqueue(parent);
                 }
             }
-            if (found.Count != 1)
-            { if (found.Count > 1) detail = "Co nhieu muc bao tren cac feature cha; chua xac dinh duoc muc cho bend nay."; return false; }
+            if (found.Count > 1)
+            { detail = "Co nhieu muc bao tren cac feature cha; chua xac dinh duoc muc cho bend nay."; return false; }
+            if (found.Count == 0)
+                return TryReadEdgeFlangeChildKind(bend, tags, malformed, out kind, ref detail);
             foreach (string item in found) kind = item;
+            return true;
+        }
+
+        private static bool TryReadEdgeFlangeChildKind(Feature flange, Dictionary<int, string> tags,
+            HashSet<int> malformed, out string kind, ref string detail)
+        {
+            kind = "";
+            if (!string.Equals(flange.GetTypeName2(), "EdgeFlange", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            // The measured Edge Flange represents its own direct OneBend
+            // subfeatures. Every child must explicitly select the same property.
+            string sharedKind = null;
+            for (Feature child = flange.GetFirstSubFeature() as Feature;
+                child != null; child = child.GetNextSubFeature() as Feature)
+            {
+                string type = child.GetTypeName2();
+                if (string.Equals(type, "3DToroidalBend", StringComparison.OrdinalIgnoreCase))
+                { detail = "Edge Flange có bend con cong 3D. Chưa xác nhận được mức bào chung."; return false; }
+                if (!string.Equals(type, "OneBend", StringComparison.OrdinalIgnoreCase)) continue;
+
+                int childId = child.GetID();
+                if (childId <= 0 || malformed.Contains(childId) || !tags.TryGetValue(childId, out string childKind)
+                    || string.IsNullOrWhiteSpace(childKind))
+                { detail = "Edge Flange có bend con chưa xác nhận được mức bào đã gán."; return false; }
+                if (sharedKind != null && !string.Equals(sharedKind, childKind, StringComparison.Ordinal))
+                { detail = "Các bend con của Edge Flange có mức bào khác nhau. Hãy xem kết quả từng bend con."; return false; }
+                sharedKind = childKind;
+            }
+            if (sharedKind == null) return false;
+            kind = sharedKind;
             return true;
         }
 

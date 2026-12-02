@@ -47,7 +47,21 @@ namespace ADDIN
 
         public string RunMirrorPackageSelfTest(string manifestPathOrJson)
         {
+            return RunTestCommand("Mirror Part", () => RunMirrorPackageSelfTestCore(manifestPathOrJson));
+        }
+
+        private string RunMirrorPackageSelfTestCore(string manifestPathOrJson)
+        {
             return Commands.CreateMirrorPartPackage.RunSelfTest(swApp, manifestPathOrJson);
+        }
+
+        private string RunTestCommand(string name, Func<string> command)
+        {
+            if (uiControl == null) throw new InvalidOperationException("TAI TOOL task pane chưa nạp.");
+            string result = null;
+            if (!uiControl.RunAddinCommand(name, () => { result = command(); }))
+                throw new InvalidOperationException("Hãy hoàn tất lệnh add-in đang chạy trước.");
+            return result;
         }
 
         public bool ConnectToSW(object ThisSW, int cookie)
@@ -207,6 +221,11 @@ namespace ADDIN
 
         public string RunRepair3DSplineSelfTest(string expectedDocumentPath)
         {
+            return RunTestCommand("Repair 3D", () => RunRepair3DSplineSelfTestCore(expectedDocumentPath));
+        }
+
+        private string RunRepair3DSplineSelfTestCore(string expectedDocumentPath)
+        {
             var model = swApp == null ? null : swApp.ActiveDoc as ModelDoc2;
             if (model == null || string.IsNullOrWhiteSpace(expectedDocumentPath) ||
                 !string.Equals(Path.GetFullPath(model.GetPathName()),
@@ -232,6 +251,11 @@ namespace ADDIN
         }
 
         public string RunAutoSplineSelfTest(string expectedDocumentPath, int mode)
+        {
+            return RunTestCommand("Auto Spline", () => RunAutoSplineSelfTestCore(expectedDocumentPath, mode));
+        }
+
+        private string RunAutoSplineSelfTestCore(string expectedDocumentPath, int mode)
         {
             var model = swApp == null ? null : swApp.ActiveDoc as ModelDoc2;
             if (model == null || string.IsNullOrWhiteSpace(expectedDocumentPath) ||

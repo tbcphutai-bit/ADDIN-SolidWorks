@@ -14,6 +14,7 @@ namespace ADDIN
     public partial class BomTaskPaneControl
     {
         private ModernButton btnAutoFrameJoint;
+        private bool autoFrameJointOpenQueued;
 
         private void EnsureAutoFrameJointButton()
         {
@@ -24,7 +25,7 @@ namespace ADDIN
             {
                 Name = "btnAutoFrameJoint",
                 Text = "Giao góc Frame",
-                Subtitle = "Phân tích · Xem A/B",
+                Subtitle = "Chọn 2 Frame · Xem trước · Cắt",
                 Kind = ModernButtonKind.Tile,
                 Icon = TaiIcon.Assembly,
                 Tone = ModernButtonTone.Accent,
@@ -34,22 +35,52 @@ namespace ADDIN
                 TabIndex = 33
             };
 
+            // Defer Open() out of WinForms ModernButton.Click (WM_LBUTTONUP / first-time
+            // Accessibility load) so the TaskPane button finishes releasing capture and
+            // focus cleanly before SOLIDWORKS creates and shows the native PropertyManagerPage.
             btnAutoFrameJoint.Click += (sender, args) =>
             {
-                if (!CanRunModelMacro(btnAutoFrameJoint))
+                if (IsDisposed || Disposing || solidWorksClosing || autoFrameJointOpenQueued)
                     return;
-                try
+
+                Action launch = () =>
                 {
-                    AutoFrameJointCommandEntry.Open(swApp);
+                    autoFrameJointOpenQueued = false;
+                    if (IsDisposed || Disposing || solidWorksClosing)
+                        return;
+                    RunAddinCommand(btnAutoFrameJoint.Text, () =>
+                    {
+                        if (!CanRunModelMacro(btnAutoFrameJoint))
+                            return;
+                        try
+                        {
+                            AutoFrameJointCommandEntry.Open(swApp);
+                        }
+                        catch (Exception ex)
+                        {
+                            System.Diagnostics.Trace.WriteLine(
+                                "[AFJ-LAUNCH] " + ex.ToString());
+                            MessageBox.Show(this,
+                                "Không thể mở Auto Frame Joint: " + ex.Message,
+                                "Auto Frame Joint",
+                                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        }
+                    });
+                };
+
+                if (IsHandleCreated)
+                {
+                    autoFrameJointOpenQueued = true;
+                    try { BeginInvoke(launch); }
+                    catch
+                    {
+                        autoFrameJointOpenQueued = false;
+                        throw;
+                    }
                 }
-                catch (Exception ex)
+                else
                 {
-                    System.Diagnostics.Trace.WriteLine(
-                        "[AFJ-LAUNCH] " + ex.ToString());
-                    MessageBox.Show(this,
-                        "Không thể mở Auto Frame Joint: " + ex.Message,
-                        "Auto Frame Joint",
-                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    launch();
                 }
             };
 

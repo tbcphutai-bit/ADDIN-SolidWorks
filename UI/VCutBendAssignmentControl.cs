@@ -1156,7 +1156,7 @@ namespace ADDIN.UI
 
         }
 
-        internal void HighlightCurrentRow()
+        internal void HighlightCurrentRow(Action<VCutPropertySetupCommand.BendRow> select = null)
 
         {
 
@@ -1164,7 +1164,9 @@ namespace ADDIN.UI
 
             var row = gridBends.CurrentRow == null ? null : gridBends.CurrentRow.Tag as VCutPropertySetupCommand.BendRow;
 
-            if (row != null) BendSelected?.Invoke(row);
+            if (row == null) return;
+            if (select != null) select(row);
+            else BendSelected?.Invoke(row);
 
         }
 

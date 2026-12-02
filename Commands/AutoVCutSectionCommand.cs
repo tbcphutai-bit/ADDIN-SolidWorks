@@ -590,15 +590,28 @@ namespace ADDIN.Commands
             }
         }
 
-        private void CreateSectionFromSelectedLine(ModelDoc2 drawing,
-            SolidWorks.Interop.sldworks.View parent, SketchSegment selectedLine,
-            List<VCutBendInfo> bends)
+        internal SolidWorks.Interop.sldworks.View CreateNormalPartSection(ModelDoc2 drawing,
+            SolidWorks.Interop.sldworks.View foldedView, SketchSegment cutLine)
         {
+            if (!(foldedView?.ReferencedDocument is PartDoc) || foldedView.IsFlatPatternView())
+                throw new InvalidOperationException("Mặt cắt Kadai cần một hình chiếu Part ở trạng thái gập.");
+            return CreateSectionFromSelectedLine(drawing, foldedView, cutLine, new List<VCutBendInfo>(), automatic: true);
+        }
+
+        private SolidWorks.Interop.sldworks.View CreateSectionFromSelectedLine(ModelDoc2 drawing,
+            SolidWorks.Interop.sldworks.View parent, SketchSegment selectedLine,
+            List<VCutBendInfo> bends, bool automatic = false)
+        {
+            void ReportFailure(string message)
+            {
+                if (automatic) throw new InvalidOperationException(message);
+                Notify(message);
+            }
             DrawingDoc drawingDoc = drawing as DrawingDoc;
-            if (drawingDoc == null) return;
+            if (drawingDoc == null) return null;
             DrawingBendInfo cut = TransformDrawingViewSketchLineToSheet(selectedLine);
             if (cut == null)
-            { Notify("Không đọc được hình học đường Line đã chọn trong Drawing View."); return; }
+            { ReportFailure("Không đọc được hình học đường Line đã chọn trong Drawing View."); return null; }
             Log("MANUAL SECTION LINE from=(" + Mm(cut.StartX) + "," + Mm(cut.StartY) +
                 ")mm to=(" + Mm(cut.EndX) + "," + Mm(cut.EndY) +
                 ")mm angle=" + F(cut.AngleDeg) + "deg");
@@ -685,42 +698,42 @@ namespace ADDIN.Commands
             if (ngBends.Count > 0)
             {
                 Log("MANUAL SECTION SETUP REQUIRED " + string.Join("; ", ngBends));
-                Notify("Chưa tạo mặt cắt vì cạnh bào chưa sẵn sàng:\n" +
+                ReportFailure("Chưa tạo mặt cắt vì cạnh bào chưa sẵn sàng:\n" +
                     string.Join("\n", ngBends) +
                     "\n\nKiểm tra thông tin cạnh nêu trên trong Set Bend line rồi thử lại.");
-                return;
+                return null;
             }
             if (relevant.Count == 0)
             {
                 string distanceText = nearestBendDistance == double.MaxValue ?
                     "không đo được" : Mm(nearestBendDistance) + " mm";
                 Log("MANUAL SECTION NORMAL no crossed groove; nearest=" + distanceText +
-                    "; using shared scale, direction and layout without groove marks");
+                    "; fitting only the new section without groove marks");
             }
             foreach (VCutBendInfo bend in relevant)
             {
                 if (VCutBlockResolver.GetBlockPath(bend.MatchedDefinition) != null) continue;
                 Log("MANUAL SECTION TEMPLATE MISSING feature=" + bend.FeatureName +
                     " mark=" + bend.MatchedDefinition.Mark);
-                Notify("Chưa tạo mặt cắt: không đọc được mẫu dấu " +
+                ReportFailure("Chưa tạo mặt cắt: không đọc được mẫu dấu " +
                     bend.MatchedDefinition.Mark + " từ ADDIN.dll. " +
                     "Xem Output > Debug để biết lỗi tải mẫu.");
-                return;
+                return null;
             }
             Log("MANUAL SECTION V-CUT candidate count=" + relevant.Count +
                 " features=" + string.Join(",", relevant.Select(b => b.FeatureName +
                     ":" + b.MatchedDefinition.PropertyName + b.MatchedDefinition.Mark)));
             double[] outline = parent.GetOutline() as double[];
             if (outline == null || outline.Length < 4)
-            { Notify("Không đọc được giới hạn Drawing View để đặt mặt cắt."); return; }
+            { ReportFailure("Không đọc được giới hạn Drawing View để đặt mặt cắt."); return null; }
             string label = NextAvailableSectionLabel(drawingDoc);
             if (label == null)
-            { Notify("Không tìm được nhãn mặt cắt còn trống."); return; }
+            { ReportFailure("Không tìm được nhãn mặt cắt còn trống."); return null; }
             if (!drawingDoc.ActivateView(parent.GetName2()))
-            { Notify("Không kích hoạt được Drawing View chứa đường cắt."); return; }
+            { ReportFailure("Không kích hoạt được Drawing View chứa đường cắt."); return null; }
             drawing.ClearSelection2(true);
             if (!selectedLine.Select4(false, null))
-            { Notify("Không chọn lại được đường Line để tạo mặt cắt."); return; }
+            { ReportFailure("Không chọn lại được đường Line để tạo mặt cắt."); return null; }
             double centerX = (outline[0] + outline[2]) / 2;
             double centerY = (outline[1] + outline[3]) / 2;
             bool verticalCut = UndirectedAngleDifference(cut.AngleDeg, 90) <
@@ -737,7 +750,7 @@ namespace ADDIN.Commands
                 SolidWorks.Interop.sldworks.View section = drawingDoc.CreateSectionViewAt5(
                     placeX, placeY, 0, label, sectionOptions, null, 0);
                 if (section == null)
-                { Log("SECTION ERROR CreateSectionViewAt5 returned null"); Notify("SOLIDWORKS không tạo được Section View từ Line đã chọn."); return; }
+                { Log("SECTION ERROR CreateSectionViewAt5 returned null"); ReportFailure("SOLIDWORKS không tạo được Section View từ Line đã chọn."); return null; }
                 Log("SECTION CREATED view=" + section.GetName2() + " label=" + label +
                     " parent=" + parent.GetName2() + " VCutCandidates=" + relevant.Count);
                 drawing.EditRebuild3();
@@ -796,7 +809,7 @@ namespace ADDIN.Commands
                 int blocks;
                 List<string> failedMarks;
                 string breakNotice;
-                section = SynchronizePartSectionLayout(drawing, drawingDoc, section, parent,
+                section = FinalizePartSectionLayout(drawing, drawingDoc, section, parent,
                     verticalCut, relevant, hasUra, omoteVisible, out omoteVerified,
                     out blocks, out failedMarks, out breakNotice);
                 double[] finalOutline = section.GetOutline() as double[];
@@ -809,6 +822,12 @@ namespace ADDIN.Commands
                         finalOutline[2] > paperWidth || finalOutline[3] > paperHeight)
                         breakNotice += "\nMặt cắt còn vượt tờ: cần kiểm tra bố trí hoặc chọn khổ giấy lớn hơn.";
                 }
+                if (automatic)
+                {
+                    if (!omoteVerified || failedMarks.Count != 0 || finalOutline == null || finalSheet == null)
+                        throw new InvalidOperationException("Không xác nhận được hướng mặt 表 hoặc hình học mặt cắt.");
+                    return section;
+                }
                 Notify("Đã tạo Section View " + label + "." +
                     (relevant.Count == 0 ? "\nMặt cắt thường — không có cạnh bào đi qua đường cắt." :
                         "\nCạnh bào đi qua đường cắt: " + relevant.Count + "\nĐã chèn dấu: " + blocks) +
@@ -820,9 +839,15 @@ namespace ADDIN.Commands
                     (string.IsNullOrEmpty(breakNotice) ? "" : "\n" + breakNotice) +
                     (failedMarks.Count == 0 ? "" : "\nNG — chưa chèn được dấu cho: " +
                         string.Join(", ", failedMarks) + "\nXem Output > Debug để biết nguyên nhân."));
+                return section;
             }
             catch (Exception ex)
-            { Log("SECTION ERROR " + ex); Notify("Không tạo được Section View: " + ex.Message); }
+            {
+                Log("SECTION ERROR " + ex);
+                if (automatic) throw;
+                Notify("Không tạo được Section View: " + ex.Message);
+                return null;
+            }
             finally { drawing.ClearSelection2(true); }
         }
 
@@ -1084,7 +1109,7 @@ namespace ADDIN.Commands
         private static SolidWorks.Interop.sldworks.View AutoBreakSectionView(
             ModelDoc2 drawing, DrawingDoc drawingDoc,
             SolidWorks.Interop.sldworks.View section, bool verticalCut,
-            List<VCutBendInfo> markedBends, double target, out string notice, bool keepCommonScale = false)
+            List<VCutBendInfo> markedBends, double target, out string notice, bool preserveScale = false)
         {
             notice = "";
             double[] outline = section.GetOutline() as double[];
@@ -1101,7 +1126,7 @@ namespace ADDIN.Commands
                 if (position.HasValue) protectedPoints.Add(position.Value);
             }
             bool readableNormalProfile = true;
-            if (keepCommonScale || markedBends.Count == 0)
+            if (preserveScale || markedBends.Count == 0)
             {
                 // With no groove marks, the profile itself must protect ordinary
                 // flanges/jogs. An empty mark list does not mean a straight middle.
@@ -1127,9 +1152,9 @@ namespace ADDIN.Commands
             if (!readableNormalProfile || !TryPlanSectionBreak(outline[axis], outline[axis + 2], target,
                 protectedPoints, out first, out second))
             {
-                if (keepCommonScale)
+                if (preserveScale)
                 {
-                    notice = "Không có đoạn ngắt an toàn; cần giảm tỉ lệ chung của nhóm mặt cắt.";
+                    notice = "Không có đoạn ngắt an toàn; cần giảm tỉ lệ mặt cắt này.";
                     return section;
                 }
                 // If a safe break is impossible, fit the entire geometry to its

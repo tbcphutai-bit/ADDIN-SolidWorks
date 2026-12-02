@@ -18,7 +18,7 @@ namespace ADDIN
         private string lastBomDxfExportFolder, bomDxfFolderSource;
         private BomDxfBatchResult lastBomDxfPreviewResult, reviewedBomDxfBatch;
         private UI.DxfCheckForm bomDxfReviewForm;
-        private bool bomDxfReviewUpdating;
+        private bool bomDxfReviewUpdating, bomDxfExportOpen;
         private bool IsBomDxfExportPaneOpen { get { return bomDxfExportPane != null && bomDxfExportPane.Visible; } }
 
         private void EnsureDrawingBomDxfExportButton()
@@ -33,7 +33,7 @@ namespace ADDIN
                 ForeColor = Color.FromArgb(6, 95, 70), SubtitleColor = Color.FromArgb(71, 85, 105),
                 Font = new Font("Segoe UI", 8.25F, FontStyle.Bold), TabIndex = 32
             };
-            btnExportBomDxf.Click += (sender, args) => OpenDrawingBomDxfMonitor();
+            BindAddinCommand(btnExportBomDxf, (sender, args) => OpenDrawingBomDxfMonitor());
             tabDrawingBom.Controls.Add(btnExportBomDxf);
             bomCommandToolTip?.SetToolTip(btnExportBomDxf,
                 "Cập nhật → tick dòng BOM → XUẤT DXF. Xuất Flat Pattern, tắt màu rồi tự Check biên CUT. Kết quả xuất / Check DXF theo dõi ngay trong Task Pane.");
@@ -58,7 +58,7 @@ namespace ADDIN
             bool otherBom = !string.Equals(bomDxfFolderSource, loadedDxfBomPath, StringComparison.OrdinalIgnoreCase);
             if (otherBom) { bomDxfFolderSource = loadedDxfBomPath; lastBomDxfExportFolder = null; }
             string folder = lastBomDxfExportFolder ?? Path.Combine(Path.GetDirectoryName(loadedDxfBomPath), FirstTickedOrderNumber());
-            bomDxfExportPane.Prepare(folder, selected, otherBom); bomDxfExportPane.Visible = true;
+            bomDxfExportPane.Prepare(folder, selected, otherBom); bomDxfExportOpen = true; bomDxfExportPane.Visible = true;
             LayoutDrawingBomCommands(); bomDxfExportPane.BringToFront();
         }
         // 手配番号 of the first ticked row whose Part is in memory. "" when none can be read: the export then
@@ -84,10 +84,17 @@ namespace ADDIN
         {
             if (bomDxfExportPane != null) return;
             bomDxfExportPane = new UI.BomDxfExportPane { Visible = false };
-            bomDxfExportPane.StartRequested += RunDrawingBomDxfExport;
+            bomDxfExportPane.StartRequested += () =>
+                RunAddinCommand("Xuất DXF", RunDrawingBomDxfExport, AddinCommandGroup.DxfExport);
             bomDxfExportPane.StopRequested += () => button1.PerformClick();
-            bomDxfExportPane.BackRequested += () => { if (drawingBomCommandInProgress) return; bomDxfExportPane.Visible = false; LayoutDrawingBomCommands(); };
-            bomDxfExportPane.ReviewRequested += ShowDrawingBomDxfReview;
+            bomDxfExportPane.BackRequested += () => RunAddinCommand("Xuất DXF", () =>
+            {
+                bomDxfExportPane.Visible = false;
+                bomDxfExportOpen = false;
+                LayoutDrawingBomCommands();
+            }, AddinCommandGroup.DxfExport);
+            bomDxfExportPane.ReviewRequested += path =>
+                RunAddinCommand("Xuất DXF", () => ShowDrawingBomDxfReview(path), AddinCommandGroup.DxfExport);
             tabDrawingBom.Controls.Add(bomDxfExportPane);
         }
         private void RunDrawingBomDxfExport()

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -32,6 +32,7 @@ namespace ADDIN.Commands.AutoFrameJoint
         private readonly ModelDoc2 sourceAssembly;
         private readonly List<ShownBody> shown = new List<ShownBody>();
         private bool busy, closeRequested;
+        private int equalLengthCoverChoice, previewPolicyRevision;
         private AfjJointSolution cachedSolution;
         private PreviewSourceState cachedSource;
         private int displayedCandidate;
@@ -78,6 +79,37 @@ namespace ADDIN.Commands.AutoFrameJoint
             sourceAssembly = originalAssembly;
             Trace.WriteLine("[AFJ-R57] SOURCE=SECTION_GRAPH_ADJUSTED_BISECTOR_LINKED_FACE_SKETCH diagnostic=BOUNDARY_TRACE_ONLY plane_fallback=DISABLED MVID=" +
                 typeof(AutoFrameJointGhostPreview).Assembly.ManifestModule.ModuleVersionId);
+        }
+
+        // Posted owner-STA operation. Selection callbacks update managed intent
+        // only; changing cover policy invalidates every previously reviewed ticket.
+        public bool TrySetEqualLengthCover(int choice, out string message)
+        {
+            message = null;
+            if(choice<0||choice>2){message="Lựa chọn Frame che không hợp lệ.";return false;}
+            if(busy||closeRequested){message="Lệnh đang xử lý hoặc đã đóng; chưa đổi được bên che.";return false;}
+            if(choice==equalLengthCoverChoice)return true;
+            previewPolicyRevision++;
+            InvalidateCachedSolution("equal-length cover policy changed");
+            ClearRejectedPreview("equal-length cover policy changed");
+            busy=true;
+            try
+            {
+                if(shown.Count!=0)
+                {
+                    string cleanup;
+                    if(!ClearInternal(out cleanup)){message="Chưa dọn được Preview cũ. Hãy đóng và mở lại lệnh.";return false;}
+                }
+                equalLengthCoverChoice=choice;
+                Trace.WriteLine("[AFJ-R77] EQUAL_LENGTH_COVER_CHOICE value="+choice+" policy_revision="+previewPolicyRevision+" solve_called=False");
+                return true;
+            }
+            catch(Exception error)
+            {
+                Trace.WriteLine("[AFJ-R77] EQUAL_LENGTH_COVER_CHANGE_FAILED "+error);
+                message="Chưa đổi được bên che. Hãy đóng và mở lại lệnh.";return false;
+            }
+            finally{busy=false;}
         }
 
         // Includes bodies with a pending cleanup after a COM display error.
@@ -186,7 +218,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                                         int candidate, out string message)
         {
             Trace.WriteLine("[AFJ-R52] stage=GHOST_ENTER candidate=" + candidate + " busy=" + busy);
-            Trace.WriteLine("[AFJ-R75] SOURCE=FINITE_OBLIQUE_CONNECTED_SHEET_CONTACT normal_blind_t_plus_overrun=True MVID="+typeof(AutoFrameJointGhostPreview).Assembly.ManifestModule.ModuleVersionId);
+            Trace.WriteLine("[AFJ-R77] SOURCE=CONSOLIDATED_PROFILE_CONTACT_AND_NATIVE_LINEAGE normal_blind_t_plus_overrun=True MVID="+typeof(AutoFrameJointGhostPreview).Assembly.ManifestModule.ModuleVersionId);
             message = "Chưa tạo preview vết cắt.";
             if (busy || closeRequested) { message = "Preview đang xử lý hoặc đang đóng."; return false; }
             if (candidate != 1 && candidate != 2)
@@ -247,7 +279,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                     bool solveCompleted = false;
                     try
                     {
-                        result = AfjJointSolver.Solve(app, sourceAssembly, frameA, frameB);
+                        result = AfjJointSolver.Solve(app, sourceAssembly, frameA, frameB, equalLengthCoverChoice);
                         solveCompleted = true;
                     }
                     finally
@@ -326,7 +358,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                 Trace.WriteLine("[AFJ-R52-PERF] phase=display ms=" + phase.ElapsedMilliseconds + " reuse_keep=" + !redisplayKeep);
                 message = String.Format(CultureInfo.InvariantCulture,
                     "{0}: Đã kiểm tra B-rep tạm. A bỏ {1:0.###} mm³; B bỏ {2:0.###} mm³. " +
-                    "Frame ngắn {3} che; khe hở {4:0.###} mm. Preview A tím / B vàng nâng khỏi mặt phẳng khung, cùng vị trí dọc/ngang và cùng tỷ lệ. {5}", result.Plan.RuleId,
+                    "Frame {3} che; khe hở {4:0.###} mm. Preview A tím / B vàng nâng khỏi mặt phẳng khung, cùng vị trí dọc/ngang và cùng tỷ lệ. {5}", result.Plan.RuleId,
                     result.A.RemovedVolume * 1e9, result.B.RemovedVolume * 1e9,
                     result.CoverA ? "A" : "B", result.AfterGap * 1000,
                     candidate == 2 ? "CUT: A đỏ / B xanh dương; KEEP: A tím / B vàng." : "Đang xem KEEP.");
@@ -492,6 +524,7 @@ namespace ADDIN.Commands.AutoFrameJoint
             }
             PreviewSourceState state = cachedSource;
             AfjJointSolution result = cachedSolution;
+            int reviewedPolicyRevision=previewPolicyRevision;
             if (!SameSourceState(state, current)||!IsOrientationCurrent(result))
             { message = "PREVIEW_STALE: Frame hoặc liên kết xác định hướng giao đã thay đổi; hãy tạo Preview lại."; return false; }
             ModelDoc2 pa, pb;
@@ -500,7 +533,7 @@ namespace ADDIN.Commands.AutoFrameJoint
             Body2 b = AfjJointSolver.NativeBody(frameB, out pb, out tb);
             ticket = new AfjApplyTicket { FrameA=frameA, FrameB=frameB, Preview=result,
                 BeforeA=a, BeforeB=b,
-                IsSourceCurrent=() => !closeRequested && IsOriginalAssemblyActive() &&
+                IsSourceCurrent=() => !closeRequested && reviewedPolicyRevision==previewPolicyRevision && IsOriginalAssemblyActive() &&
                     SameSourceState(state, TryCaptureSourceState(frameA, frameB)) && IsOrientationCurrent(result) };
             message = "Validated Preview ticket prepared; no Part mutation.";
             return true;
@@ -796,13 +829,23 @@ namespace ADDIN.Commands.AutoFrameJoint
         private PreviewPresentation CreateFrameNormalPresentation(Component2 frameA,Component2 frameB)
         {
             // Read the actual BaseFlange profile Sketch and aligned R/R+t Bend
-            // evidence. Presentation never guesses a Frame axis from a box.
+            // evidence (or B-rep sheet-metal axis for Edge-Flange / general profiles).
             ModelDoc2 partA,partB;MathTransform transformA,transformB;
             Body2 bodyA=AfjJointSolver.NativeBody(frameA,out partA,out transformA);
             Body2 bodyB=AfjJointSolver.NativeBody(frameB,out partB,out transformB);
-            AfjProfile profileA=AfjProfileAnalyzer.Analyze(partA,bodyA),profileB=AfjProfileAnalyzer.Analyze(partB,bodyB);
-            return CreateFrameNormalPresentation(bodyA,bodyB,transformA,transformB,
-                PreviewWorldVector(profileA.Axis,transformA),PreviewWorldVector(profileB.Axis,transformB),null);
+            double[] worldAxisA,worldAxisB;
+            try
+            {
+                AfjProfile profileA=AfjProfileAnalyzer.Analyze(partA,bodyA),profileB=AfjProfileAnalyzer.Analyze(partB,bodyB);
+                worldAxisA=PreviewWorldVector(profileA.Axis,transformA);
+                worldAxisB=PreviewWorldVector(profileB.Axis,transformB);
+            }
+            catch(InvalidOperationException)
+            {
+                worldAxisA=AutoFrameJointLayerSolver.ExtractWorldAxis(partA,bodyA,transformA);
+                worldAxisB=AutoFrameJointLayerSolver.ExtractWorldAxis(partB,bodyB,transformB);
+            }
+            return CreateFrameNormalPresentation(bodyA,bodyB,transformA,transformB,worldAxisA,worldAxisB,null);
         }
 
         private PreviewPresentation CreateFrameNormalPresentation(Component2 frameA,Component2 frameB,AfjJointSolution reviewed)
@@ -2066,7 +2109,8 @@ namespace ADDIN.Commands.AutoFrameJoint
         internal ModelDoc2 PartA, PartB;
         internal MathTransform TransformA, TransformB;
         internal double BeforeOverlap, AfterOverlap, AfterGap, LengthA, LengthB;
-        internal bool CoverA;
+        internal bool CoverA, EqualActualLengths;
+        internal int EqualLengthCoverChoice;
         internal string CoverageWarning, ProfileGraphAJson, ProfileGraphBJson;
         internal string CoverageMeasurementStatus="NOT_APPLICABLE", CoverageMeasurementDetail;
         internal double? LongCutExposedAreaSquareMetres, LongCutTotalAreaSquareMetres, LongCutCoveredAreaSquareMetres;
@@ -2847,7 +2891,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                 if(minimum < -AfjParametricRules.AssemblyGap-1e-7)throw new InvalidOperationException("UNVERIFIED_RULE: removed material extends beyond selected end");
             }
         }
-        internal static AfjJointSolution Solve(ISldWorks sw, ModelDoc2 assembly, Component2 ca, Component2 cb)
+        internal static AfjJointSolution Solve(ISldWorks sw, ModelDoc2 assembly, Component2 ca, Component2 cb, int equalLengthCoverChoice=0)
         {
             ModelDoc2 pa, pb;
             MathTransform ta, tb;
@@ -2858,41 +2902,78 @@ namespace ADDIN.Commands.AutoFrameJoint
             timing.Mark("native_body_B_BEGIN");
             Body2 b=NativeBody(cb, out pb, out tb);
             timing.Mark("native_body_B_END");
-            timing.Mark("profile_A_BEGIN");
-            AfjProfile pfa=AfjProfileAnalyzer.Analyze(pa, a);
-            timing.Mark("profile_A_END");
-            timing.Mark("profile_B_BEGIN");
-            AfjProfile pfb=AfjProfileAnalyzer.Analyze(pb, b);
-            timing.Mark("profile_B_END");
-            timing.Mark("assembly_orientation_BEGIN");
-            AfjMeasuredOrientationContext orientation;
-            try{orientation=AfjMeasuredAssemblyOrientation.Resolve(sw,assembly,ca,cb,pfa,pfb,a,b,ta,tb);}
-            catch(InvalidOperationException error)
+
+            // Acute (<90 deg) and obtuse (>90 deg) joints route directly to the principled
+            // Layer-by-Layer Solver (Winner straight 90-deg walls + Web miter + Loser 0.10mm fit).
+            if(AutoFrameJointLayerSolver.ShouldRouteDirectly(pa, pb, a, b, ta, tb))
             {
-                if(error.Message.StartsWith("UNVERIFIED_RULE",StringComparison.Ordinal))
-                    throw new InvalidOperationException("UNVERIFIED_ORIENTATION_RESOLUTION: "+error.Message,error);
-                throw;
+                timing.Mark("LayerSolver_non_orthogonal_BEGIN");
+                var layerNonOrtho=AutoFrameJointLayerSolver.Solve(sw, assembly, ca, cb, equalLengthCoverChoice);
+                timing.Mark("LayerSolver_non_orthogonal_END");
+                return layerNonOrtho;
             }
-            timing.Mark("assembly_orientation_END");
-            if(orientation!=null&&!orientation.SourceStillCurrent())
-                throw new InvalidOperationException("UNVERIFIED_ORIENTATION: frozen remote source changed before planning");
-            timing.Mark("SolveBodies_BEGIN");
+
             try
             {
-                var result=SolveBodies(sw, assembly, a, b, pfa, pfb, pa, pb, ta, tb, orientation);
-                timing.Mark("SolveBodies_END");
-                return result;
+                timing.Mark("profile_A_BEGIN");
+                AfjProfile pfa=AfjProfileAnalyzer.Analyze(pa, a);
+                timing.Mark("profile_A_END");
+                timing.Mark("profile_B_BEGIN");
+                AfjProfile pfb=AfjProfileAnalyzer.Analyze(pb, b);
+                timing.Mark("profile_B_END");
+                timing.Mark("assembly_orientation_BEGIN");
+                AfjMeasuredOrientationContext orientation;
+                try{orientation=AfjMeasuredAssemblyOrientation.Resolve(sw,assembly,ca,cb,pfa,pfb,a,b,ta,tb);}
+                catch(InvalidOperationException error)
+                {
+                    if(error.Message.StartsWith("UNVERIFIED_RULE",StringComparison.Ordinal))
+                        throw new InvalidOperationException("UNVERIFIED_ORIENTATION_RESOLUTION: "+error.Message,error);
+                    throw;
+                }
+                timing.Mark("assembly_orientation_END");
+                if(orientation!=null&&!orientation.SourceStillCurrent())
+                    throw new InvalidOperationException("UNVERIFIED_ORIENTATION: frozen remote source changed before planning");
+                timing.Mark("SolveBodies_BEGIN");
+                try
+                {
+                    var result=SolveBodies(sw, assembly, a, b, pfa, pfb, pa, pb, ta, tb, orientation, equalLengthCoverChoice);
+                    timing.Mark("SolveBodies_END");
+                    return result;
+                }
+                catch(InvalidOperationException error)
+                {
+                    // An A/B-only failed-state cache cannot qualify a refusal that
+                    // depends on remote Assembly geometry not captured in that cache.
+                    if(orientation!=null&&error.Message.StartsWith("UNVERIFIED_RULE",StringComparison.Ordinal))
+                        throw new InvalidOperationException("UNVERIFIED_ORIENTATION_DEPENDENT_RULE: "+error.Message,error);
+                    throw;
+                }
             }
-            catch(InvalidOperationException error)
+            catch(InvalidOperationException r77Error)
             {
-                // An A/B-only failed-state cache cannot qualify a refusal that
-                // depends on remote Assembly geometry not captured in that cache.
-                if(orientation!=null&&error.Message.StartsWith("UNVERIFIED_RULE",StringComparison.Ordinal))
-                    throw new InvalidOperationException("UNVERIFIED_ORIENTATION_DEPENDENT_RULE: "+error.Message,error);
+                // Preserve equal-length user choice prompt verbatim without re-running.
+                if(r77Error.Message.IndexOf("equal-length Frames require",StringComparison.Ordinal)>=0)
+                    throw;
+                if(r77Error.Message.StartsWith("UNVERIFIED_RULE",StringComparison.Ordinal)||
+                   r77Error.Message.StartsWith("UNVERIFIED_ORIENTATION",StringComparison.Ordinal))
+                {
+                    Trace.WriteLine("[AFJ-LAYER] R77 orthogonal gate declined ("+r77Error.Message+"); delegating to AutoFrameJointLayerSolver");
+                    return AutoFrameJointLayerSolver.Solve(sw, assembly, ca, cb, equalLengthCoverChoice);
+                }
                 throw;
             }
         }
-        internal static AfjJointSolution SolveBodies(ISldWorks sw, ModelDoc2 assembly, Body2 a, Body2 b, AfjProfile pfa, AfjProfile pfb, ModelDoc2 pa, ModelDoc2 pb, MathTransform ta, MathTransform tb, AfjMeasuredOrientationContext orientation=null)
+        internal static bool ResolveCoverPolicy(double actualLengthA,double actualLengthB,int equalLengthChoice,out bool equalActualLengths)
+        {
+            if(!AfjTemporaryBoolean.Finite(actualLengthA)||!AfjTemporaryBoolean.Finite(actualLengthB)||actualLengthA<=0||actualLengthB<=0)
+                throw new InvalidOperationException("UNVERIFIED_RULE: actual Frame length is unavailable");
+            if(equalLengthChoice<0||equalLengthChoice>2)throw new ArgumentOutOfRangeException("equalLengthChoice");
+            equalActualLengths=Math.Abs(actualLengthA-actualLengthB)<1e-6;
+            if(equalActualLengths&&equalLengthChoice==0)
+                throw new InvalidOperationException("UNVERIFIED_RULE: equal-length Frames require a consistent drawing cover side");
+            return equalActualLengths?equalLengthChoice==1:actualLengthA<actualLengthB;
+        }
+        internal static AfjJointSolution SolveBodies(ISldWorks sw, ModelDoc2 assembly, Body2 a, Body2 b, AfjProfile pfa, AfjProfile pfb, ModelDoc2 pa, ModelDoc2 pb, MathTransform ta, MathTransform tb, AfjMeasuredOrientationContext orientation=null, int equalLengthCoverChoice=0)
         {
             var timing=new AfjStageTiming("solve_bodies");
             timing.Mark("rigid_and_length_BEGIN");
@@ -2902,8 +2983,10 @@ namespace ADDIN.Commands.AutoFrameJoint
             Rigid(ta.ArrayData as double[]);
             Rigid(tb.ArrayData as double[]);
             double la=Length(a, pfa.Axis), lb=Length(b, pfb.Axis);
-            if(Math.Abs(la-lb)<1e-6)throw new InvalidOperationException("UNVERIFIED_RULE: equal-length Frames require a consistent drawing cover side");
-            bool coverA=la<lb;
+            bool equalActualLengths;
+            bool coverA=ResolveCoverPolicy(la,lb,equalLengthCoverChoice,out equalActualLengths);
+            Trace.WriteLine("[AFJ-R77] COVER_DECISION authority="+(equalActualLengths?"EXPLICIT_EQUAL_LENGTH_USER_CHOICE":"SHORTER_ACTUAL_FRAME")+
+                " cover="+(coverA?"A":"B")+" actual_length_A_m="+la.ToString("R",CultureInfo.InvariantCulture)+" actual_length_B_m="+lb.ToString("R",CultureInfo.InvariantCulture));
             timing.Mark("rigid_and_length_END");
             timing.Mark("rule_library_CREATE_BEGIN");
             AfjParametricPlan generated=AfjJointRuleLibrary.Create(pfa, pfb, a, b, ta, tb, coverA, orientation);
@@ -2914,7 +2997,7 @@ namespace ADDIN.Commands.AutoFrameJoint
             AfjSheetCutPolicy.Validate(generated.Plan,pfa.Thickness,pfb.Thickness);
             var result=new AfjJointSolution
             {
-                Plan=generated.Plan, ReviewedIntent=generated, PartA=pa, PartB=pb, TransformA=ta, TransformB=tb, LengthA=la, LengthB=lb, CoverA=coverA, CoverageWarning=generated.CoverageWarning, ProfileGraphAJson=generated.Folded==null?null:(coverA?generated.Folded.Winner.GraphJson:generated.Folded.Loser.GraphJson), ProfileGraphBJson=generated.Folded==null?null:(coverA?generated.Folded.Loser.GraphJson:generated.Folded.Winner.GraphJson)
+                Plan=generated.Plan, ReviewedIntent=generated, PartA=pa, PartB=pb, TransformA=ta, TransformB=tb, LengthA=la, LengthB=lb, CoverA=coverA, EqualActualLengths=equalActualLengths, EqualLengthCoverChoice=equalActualLengths?equalLengthCoverChoice:0, CoverageWarning=generated.CoverageWarning, ProfileGraphAJson=generated.Folded==null?null:(coverA?generated.Folded.Winner.GraphJson:generated.Folded.Loser.GraphJson), ProfileGraphBJson=generated.Folded==null?null:(coverA?generated.Folded.Loser.GraphJson:generated.Folded.Winner.GraphJson)
             }
             ;
             if(generated.GeneralFoldFootprint)
@@ -4133,6 +4216,7 @@ namespace ADDIN.Commands.AutoFrameJoint
         public double GapMetres, InterferenceCubicMetres;
         public readonly List<AfjNativeCutEvidence> Cuts = new List<AfjNativeCutEvidence>();
         public readonly List<string> Rollback = new List<string>();
+        public readonly List<string> BaselineSketchWarnings = new List<string>();
     }
 
     /// <summary>
@@ -4838,6 +4922,52 @@ private static Feature WriteEndFaceSection(ISldWorks app,PartEdit edit,AfjToolDe
                 return false;
             }
         }
+        internal static string NextShortAfjRunPrefix(IEnumerable<string> existingFeatureNames)
+        {
+            var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (existingFeatureNames != null)
+            {
+                foreach (string raw in existingFeatureNames)
+                {
+                    if (String.IsNullOrWhiteSpace(raw)) continue;
+                    string trimmed = raw.Trim();
+                    if (trimmed.StartsWith("AFJ_", StringComparison.OrdinalIgnoreCase))
+                        used.Add(trimmed);
+                }
+            }
+
+            for (int n = 1; n < 10000; n++)
+            {
+                string candidate = "AFJ_" + n.ToString(CultureInfo.InvariantCulture);
+                string candidatePrefix = candidate + "_";
+                bool collision = used.Any(name =>
+                    String.Equals(name, candidate, StringComparison.OrdinalIgnoreCase) ||
+                    name.StartsWith(candidatePrefix, StringComparison.OrdinalIgnoreCase));
+                if (!collision) return candidate;
+            }
+
+            return "AFJ_" + Guid.NewGuid().ToString("N").Substring(0, 6);
+        }
+
+        internal static string NextShortAfjRunPrefix(ModelDoc2 assembly, ModelDoc2 partA, ModelDoc2 partB)
+        {
+            var names = new List<string>();
+            foreach (ModelDoc2 doc in new[] { partA, partB, assembly })
+            {
+                if (doc == null) continue;
+                try
+                {
+                    foreach (Feature f in AfjNativeFeatureTraversal.Union(doc))
+                    {
+                        if (f != null && !String.IsNullOrEmpty(f.Name))
+                            names.Add(f.Name);
+                    }
+                }
+                catch { }
+            }
+            return NextShortAfjRunPrefix(names);
+        }
+
         internal static bool TryApply(ISldWorks app, ModelDoc2 assembly, AfjApplyTicket ticket,
                                       out AfjNativeApplyReport report, out string message)
         {
@@ -4857,8 +4987,9 @@ private static Feature WriteEndFaceSection(ISldWorks app,PartEdit edit,AfjToolDe
                     throw new InvalidOperationException("PREVIEW_STALE: hãy tạo lại Preview đúng hai Frame trước khi OK");
                 ticket.Consumed = true;
                 var result = ticket.Preview;
+                bool layerRule = result.Plan!=null && result.Plan.RuleId==AutoFrameJointLayerSolver.RuleId;
                 bool measuredRule = result.Plan!=null && result.Plan.RuleId==AfjMeasuredContactRules.RuleId && result.ReviewedIntent!=null && result.ReviewedIntent.MeasuredContactOnly && result.ReviewedIntent.MeasuredContactValidated;
-                if (result.Plan==null || result.Plan.RuleId!="ORTHOGONAL_U_PER_FOLD_NORMAL_BLIND" && !measuredRule)
+                if (result.Plan==null || result.Plan.RuleId!="ORTHOGONAL_U_PER_FOLD_NORMAL_BLIND" && !measuredRule && !layerRule)
                     throw new InvalidOperationException("UNVERIFIED_RULE: native Cut writer has no qualified rule mapping");
                 bool uRule = result.Plan.RuleId == "ORTHOGONAL_U_PER_FOLD_NORMAL_BLIND" || measuredRule;
                 // The existing U rule never falls through to the free-Sketch/plane writer.
@@ -4866,7 +4997,7 @@ private static Feature WriteEndFaceSection(ISldWorks app,PartEdit edit,AfjToolDe
                 // and source state before creating any Sketch. No free-plane fallback.
                 if (uRule && !ConstrainedURouteQualified)
                     throw new InvalidOperationException("UNVERIFIED_APPLY: constrained U writer qualification is pending; no native Cut was created");
-                if (uRule && (result.ReviewedIntent == null || !Object.ReferenceEquals(result.ReviewedIntent.Plan, result.Plan)))
+                if ((uRule || layerRule) && (result.ReviewedIntent == null || !Object.ReferenceEquals(result.ReviewedIntent.Plan, result.Plan)))
                     throw new InvalidOperationException("UNVERIFIED_APPLY: exact reviewed U intent is unavailable; create a new Preview");
                 var activeAssembly = app.ActiveDoc as ModelDoc2;
                 Trace.WriteLine("[AFJ-APPLY] PREFLIGHT active=" + (activeAssembly==null?"NONE":activeAssembly.GetTitle()) + " bound=" + assembly.GetTitle() +
@@ -4880,8 +5011,10 @@ private static Feature WriteEndFaceSection(ISldWorks app,PartEdit edit,AfjToolDe
                         throw new InvalidOperationException("UNVERIFIED_RULE: native writer only supports verified subtractive prism plans");
                 PreflightPart(app, assembly, ticket.FrameA, result.PartA);
                 PreflightPart(app, assembly, ticket.FrameB, result.PartB);
-                string run = "AFJ_" + Guid.NewGuid().ToString("N").Substring(0,8);
+                string run = NextShortAfjRunPrefix(assembly, result.PartA, result.PartB);
                 if (!ticket.IsSourceCurrent()) throw new InvalidOperationException("PREVIEW_STALE: source changed before mutation");
+                if (layerRule)
+                    return AutoFrameJointLayerSolver.TryApplyNative(app, assembly, ticket, run, report, out message);
                 if (uRule)
                 {
                     // Assign the transaction before Apply: even the first native Sketch
@@ -4893,8 +5026,8 @@ private static Feature WriteEndFaceSection(ISldWorks app,PartEdit edit,AfjToolDe
                 else
                 {
                     // Preserve the existing qualified folded writer and its rollback.
-                    a = new PartEdit { Part=result.PartA, Before=ticket.BeforeA, Tree=Tree(result.PartA), SheetMetal=CurrentBody(result.PartA).IsSheetMetal(), Prefix=run+"_A" };
-                    b = new PartEdit { Part=result.PartB, Before=ticket.BeforeB, Tree=Tree(result.PartB), SheetMetal=CurrentBody(result.PartB).IsSheetMetal(), Prefix=run+"_B" };
+                    a = new PartEdit { Part=result.PartA, Before=ticket.BeforeA, Tree=Tree(result.PartA), SheetMetal=CurrentBody(result.PartA).IsSheetMetal(), Prefix=run };
+                    b = new PartEdit { Part=result.PartB, Before=ticket.BeforeB, Tree=Tree(result.PartB), SheetMetal=CurrentBody(result.PartB).IsSheetMetal(), Prefix=run };
                     ApplyPart(app, a, result.Plan.A, result.A.Kept.Single(), "A", report);
                     ApplyPart(app, b, result.Plan.B, result.B.Kept.Single(), "B", report);
                 }
@@ -4929,6 +5062,14 @@ private static Feature WriteEndFaceSection(ISldWorks app,PartEdit edit,AfjToolDe
                 }
                 report.Status = "APPLY_VERIFIED";
                 message = "Đã tạo " + report.Cuts.Count + " Cut-Extrude trên hai Frame, khớp Preview. Hãy kiểm tra và lưu Part khi muốn giữ thay đổi.";
+                if (report.BaselineSketchWarnings.Count > 0)
+                {
+                    Trace.WriteLine("[AFJ-APPLY] BASELINE_SKETCH_WARNINGS count=" + report.BaselineSketchWarnings.Count +
+                        " items=" + String.Join(" | ", report.BaselineSketchWarnings));
+                    message += "\n\nCảnh báo: " + report.BaselineSketchWarnings.Count +
+                        " sketch có sẵn bị ảnh hưởng bởi nhát cắt (hình học 3D vẫn khớp Preview, hãy kiểm tra trước khi lưu):\n- " +
+                        String.Join("\n- ", report.BaselineSketchWarnings);
+                }
                 return true;
             }
             catch (Exception ex)
@@ -5782,6 +5923,9 @@ namespace ADDIN.Commands.AutoFrameJoint
         private readonly AfjParametricPlan GuideIntent;
         private readonly AfjNativeApplyReport Report;
         private readonly string Prefix;
+        private readonly int[] PartCutSeq = new int[2];
+        private readonly int[] PartMiterSeq = new int[2];
+        private readonly int[] PartRefSeq = new int[2];
         private readonly Action<string> Sink;
         private readonly DocumentState[] Documents;
         private readonly Component2[] Components;
@@ -5793,7 +5937,16 @@ namespace ADDIN.Commands.AutoFrameJoint
         private readonly AfjUOwnedFeatureJournal Journal;
         private bool Applied, ApplyStarted, Committed, UnresolvedCreation;
         private bool MeasuredGuidesPrepared;
+        private sealed class R75PeerHeightBasisSpec
+        {
+            internal int PeerPartIndex, PeerStripIndex;
+            internal bool OppositeSkin;
+            internal double[] SupportWorld, OppositeSupportWorld, PlanePointWorld, PlaneNormalWorld;
+            internal double PeerThickness;
+            internal string EvidenceId;
+        }
         private readonly HashSet<string> RequiredMeasuredGuideKeys = new HashSet<string>(StringComparer.Ordinal);
+        private readonly List<R75PeerHeightBasisSpec> PeerHeightPlaneBasisSpecs = new List<R75PeerHeightBasisSpec>();
 
         internal AfjUParametricSketchWriter.WriteResult SketchWriterResult { get; private set; }
         internal readonly List<SketchCheck> SketchChecks = new List<SketchCheck>();
@@ -5865,6 +6018,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                     RequiredMeasuredGuideKeys.Add(step.Part+":"+metadata.MidpointEvidenceId);
                 }
             }
+            if (intent.MeasuredContactOnly) R75CollectPeerHeightPlaneBasisSpecs();
             Need(ticket.IsSourceCurrent != null && ticket.IsSourceCurrent(), "PREVIEW_STALE before first mutation");
             CheckInvariant("BEFORE_JOURNAL");
             Journal = new AfjUOwnedFeatureJournal(app, assembly, parts[0], parts[1], Expected[0], Expected[1], Log);
@@ -6174,22 +6328,25 @@ namespace ADDIN.Commands.AutoFrameJoint
                     "R61 contact-before-terminal schedule would change one Part's reviewed sequential targets");
             }
             bool retainedCoverDependency=Steps.Any(item=>item.Operation.Tools.Single().SheetSlice.TransverseExtensions.Any(e=>e.ExactObliqueRetainedContact));
-            if(retainedCoverDependency)
+            bool terminalButtDependency=Steps.Any(item=>item.Operation.Tools.Single().SheetSlice.MeasuredTerminalButt);
+            bool finalCoverDependency=retainedCoverDependency||terminalButtDependency;
+            if(finalCoverDependency)
             {
                 Need(!Steps.Any(item=>item.Operation.Tools.Single().SheetSlice.TerminalOverhangTrim),
-                    "retained-cover dependency conflicts with an unqualified cross-member terminal-overhang schedule");
+                    "final-cover datum dependency conflicts with an unqualified cross-member terminal-overhang schedule");
                 var coverFirst=contactFirst.Where(item=>item.Part==winner).Concat(contactFirst.Where(item=>item.Part!=winner)).ToArray();
                 for(int partIndex=0;partIndex<2;partIndex++)
                 {
                     var sequence=coverFirst.Where(item=>item.Part==partIndex).ToArray();
                     Need(sequence.Length==perPartSequence[partIndex].Length&&sequence.Where((item,index)=>!Object.ReferenceEquals(item,perPartSequence[partIndex][index])).Count()==0,
-                        "retained-cover dependency schedule would change a Part's exact reviewed Cut sequence");
+                        "final-cover datum dependency schedule would change a Part's exact reviewed Cut sequence");
                 }
                 contactFirst=coverFirst;
-                Trace.WriteLine("[AFJ-R75] NATIVE_DEPENDENCY_SCHEDULE covering_final_keep_before_dependent_losing_sketches=True each_part_target_sequence_unchanged=True fresh_native_datums_after_cover=True");
+                Trace.WriteLine("[AFJ-R77] NATIVE_DEPENDENCY_SCHEDULE covering_final_keep_before_dependent_losing_sketches=True each_part_target_sequence_unchanged=True"+
+                    " fresh_native_datums_after_cover=True retained_oblique_contact="+retainedCoverDependency+" terminal_butt_live_free_end="+terminalButtDependency);
             }
             Steps.Clear();Steps.AddRange(contactFirst);
-            if(!retainedCoverDependency)Trace.WriteLine("[AFJ-R61] NATIVE_SCHEDULE contacting_slices_both_frames_first=true terminal_overhangs_last=true each_part_target_sequence_unchanged=true");
+            if(!finalCoverDependency)Trace.WriteLine("[AFJ-R61] NATIVE_SCHEDULE contacting_slices_both_frames_first=true terminal_overhangs_last=true each_part_target_sequence_unchanged=true");
             Need(Steps.Count > 0 && Steps.Count <= 64 && Steps.Select(s => s.Operation.EvidenceId).Distinct().Count() == Steps.Count && Steps.All(s=>s.Operation.NormalCutIntent && s.Operation.Tools.Single().DepthPolicy=="PER_FOLD_NORMAL_BLIND_T_PLUS_OVERRUN"),
                 "Every admitted operation must be an independent finite NormalCut sheet slice");
             for (int i = 0; i < 2; i++)
@@ -6313,7 +6470,9 @@ namespace ADDIN.Commands.AutoFrameJoint
             var wa = AfjJointSolver.World(new[] { AfjTemporaryBoolean.Copy(AfjNativeCutCommit.CurrentBody(Documents[0].Model)) }, Components[0].GetTotalTransform(false));
             var wb = AfjJointSolver.World(new[] { AfjTemporaryBoolean.Copy(AfjNativeCutCommit.CurrentBody(Documents[1].Model)) }, Components[1].GetTotalTransform(false));
             Report.GapMetres = AfjJointSolver.Gap(Assembly, wa, wb); Report.InterferenceCubicMetres = AfjJointSolver.Overlap(wa, wb);
-            Need(Report.InterferenceCubicMetres <= 1e-12 && Math.Abs(Report.GapMetres - AfjManufacturingConventions.AssemblyFitGap) <= 2e-7,
+            Need(Report.InterferenceCubicMetres <= 1e-12 &&
+                 Math.Abs(Report.GapMetres - AfjManufacturingConventions.AssemblyFitGap) <= 1e-6 &&
+                 (!AfjTemporaryBoolean.Finite(Preview.AfterGap) || Math.Abs(Report.GapMetres - Preview.AfterGap) <= 2e-7),
                 "Final native pair fit/interference failed");
             Need(Report.Cuts.Count == Steps.Count && Raw.All(r => r.JournalReturned && r.ClosedConfirmed), "Every planned sheet Cut must have exact registered and verified ownership");
             Applied = true; AcceptStamps(); Log("PAIR_GEOMETRY_AND_SKETCHES_VERIFIED_NOT_YET_COMMITTED");
@@ -6337,7 +6496,8 @@ namespace ADDIN.Commands.AutoFrameJoint
         private static bool R72SameCanonicalGuide(AfjSheetSliceMetadata a,AfjSheetSliceMetadata b)
         {
             if(a==null||b==null||a.StripIndex!=b.StripIndex||a.MateStripIndex!=b.MateStripIndex||
-                a.GuideEvidenceId!=b.GuideEvidenceId||Math.Abs(a.ApiThickness-b.ApiThickness)>1e-12||Math.Abs(a.MateThickness-b.MateThickness)>1e-12)return false;
+                a.GuideEvidenceId!=b.GuideEvidenceId||a.MeasuredUnequalWidthMiter!=b.MeasuredUnequalWidthMiter||
+                Math.Abs(a.ApiThickness-b.ApiThickness)>1e-12||Math.Abs(a.MateThickness-b.MateThickness)>1e-12)return false;
             var aa=new[]{a.SupportPointNative,a.InwardNormalNative,a.SegmentStartNative,a.SegmentEndNative,a.UnitAxisNative,
                 a.MiterNearWorld,a.MiterFarWorld,a.MiterCornerWorld,a.MiterOwnNearProfileWorld,a.MiterOwnFarProfileWorld,
                 a.MiterMateNearProfileWorld,a.MiterMateFarProfileWorld,a.MiterOwnNearTangencyWorld,a.MiterOwnFarTangencyWorld,
@@ -6366,17 +6526,223 @@ namespace ADDIN.Commands.AutoFrameJoint
             return Math.Abs(AfjParametricRules.Dot(AfjParametricRules.Unit(section.Axis),own))>1e-5;
         }
         private static string R75PlaneBasisEvidenceId(AfjSheetSliceMetadata meta,bool opposite=false)
-        {return "MEASURED_PLANE_BASIS:SHEET:"+meta.MateStripIndex.ToString(CultureInfo.InvariantCulture)+(opposite?":T":":ZERO");}
+        {return R75PlaneBasisEvidenceId(meta.MateStripIndex,opposite);}
+        private static string R75PlaneBasisEvidenceId(int stripIndex,bool opposite=false)
+        {return "MEASURED_PLANE_BASIS:SHEET:"+stripIndex.ToString(CultureInfo.InvariantCulture)+(opposite?":T":":ZERO");}
+        private static double[] R75CrossVec(double[] a,double[] b)
+        {return new[]{a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]};}
+        private sealed class R75UncutPeerStrip
+        {
+            internal int StripIndex;
+            internal Face2 ZeroFace, OppFace;
+            internal double[] ZeroPointWorld, NormalWorld, ZeroWitnessWorld, OppWitnessWorld;
+            internal double Thickness;
+        }
+        private void R75CollectPeerHeightPlaneBasisSpecs()
+        {
+            var seen=new HashSet<string>(StringComparer.Ordinal);
+            var peerStripCache=new Dictionary<int,List<R75UncutPeerStrip>>();
+            Func<int,List<R75UncutPeerStrip>> getPeerStrips=peerIndex=>
+            {
+                List<R75UncutPeerStrip> cached;
+                if(peerStripCache.TryGetValue(peerIndex,out cached))return cached;
+                cached=new List<R75UncutPeerStrip>();
+                peerStripCache[peerIndex]=cached;
+                var section=peerIndex==(Preview.CoverA?0:1)?Intent.Winner:Intent.Loser;
+                var graph=section==null?null:section.FullGraph;
+                if(graph==null||graph.Ordered==null||graph.Profile==null||graph.Profile.Axis==null)return cached;
+                var peerBody=AfjNativeCutCommit.CurrentBody(Documents[peerIndex].Model);
+                var rawFaces=peerBody==null?null:peerBody.GetFaces() as Array;
+                if(rawFaces==null||rawFaces.Length>=50000)return cached;
+                var faces=rawFaces.Cast<object>().OfType<Face2>().ToArray();
+                var axisNative=AfjParametricRules.Unit(graph.Profile.Axis);
+                double t=graph.Profile.Thickness;
+                double low=-AfjJointSolver.Projection(peerBody,AfjParametricRules.Scale(axisNative,-1));
+                double high=AfjJointSolver.Projection(peerBody,axisNative);
+                var transform=OriginalTransforms[peerIndex];
+                Func<double[],double[]> toWorldPt=p=>AfjProfileAnalyzer.Transform(p,transform);
+                Func<double[],double[]> toWorldVec=v=>AfjParametricRules.Unit(AfjParametricRules.Sub(AfjProfileAnalyzer.Transform(v,transform),AfjProfileAnalyzer.Transform(new double[3],transform)));
+                for(int k=0;k<graph.Ordered.Length;k++)
+                {
+                    var seg=graph.Ordered[k];
+                    var a=seg.Take(3).ToArray();var b=seg.Skip(3).Take(3).ToArray();
+                    var u=AfjParametricRules.Unit(AfjParametricRules.Sub(b,a));
+                    var n=AfjParametricRules.Unit(R75CrossVec(axisNative,u));
+                    double support=AfjParametricRules.Dot(a,n);
+                    Face2 zeroFace=null,oppFace=null;double side=0;double[] seed=null;
+                    foreach(double fraction in new[]{.35,.65})
+                    {
+                        var mid=AfjParametricRules.Scale(AfjParametricRules.Add(a,b),.5);
+                        var p=AfjParametricRules.Add(mid,AfjParametricRules.Scale(axisNative,low+(high-low)*fraction-AfjParametricRules.Dot(mid,axisNative)));
+                        Func<Face2,double,double[],bool> matchFace=(face,targetSupport,witness)=>{
+                            var fp=R59NativePlane(face);if(fp==null)return false;
+                            var fn=AfjParametricRules.Unit(fp.Take(3).ToArray());
+                            if(Math.Abs(AfjParametricRules.Dot(fn,n))<.999999)return false;
+                            if(Math.Abs(AfjParametricRules.Dot(fp.Skip(3).ToArray(),n)-targetSupport)>1e-7)return false;
+                            return R59Inside(face,witness);
+                        };
+                        var zeros=faces.Where(f=>matchFace(f,support,p)).ToArray();
+                        var plus=faces.Where(f=>matchFace(f,support+t,AfjParametricRules.Add(p,AfjParametricRules.Scale(n,t)))).ToArray();
+                        var minus=faces.Where(f=>matchFace(f,support-t,AfjParametricRules.Add(p,AfjParametricRules.Scale(n,-t)))).ToArray();
+                        if(zeros.Length==1&&(plus.Length==1&&minus.Length==0||minus.Length==1&&plus.Length==0))
+                        {zeroFace=zeros[0];side=plus.Length==1?1:-1;oppFace=plus.Length==1?plus[0]:minus[0];seed=p;break;}
+                    }
+                    if(zeroFace==null||oppFace==null||seed==null)continue;
+                    var inwardNative=AfjParametricRules.Scale(n,side);
+                    var oppSeed=AfjParametricRules.Add(seed,AfjParametricRules.Scale(inwardNative,t));
+                    cached.Add(new R75UncutPeerStrip{StripIndex=k,ZeroFace=zeroFace,OppFace=oppFace,
+                        ZeroPointWorld=toWorldPt(a),NormalWorld=toWorldVec(inwardNative),
+                        ZeroWitnessWorld=toWorldPt(seed),OppWitnessWorld=toWorldPt(oppSeed),Thickness=t});
+                }
+                return cached;
+            };
+            foreach(var step in Steps)
+            {
+                var meta=step.Operation.Tools.Single().SheetSlice;
+                if(meta==null||!meta.MeasuredContactAuthority||meta.Role!="LOCAL_WALL_INTERSECTION")continue;
+                int ownIndex=step.Part,peerIndex=1-step.Part;
+                var peerSection=peerIndex==(Preview.CoverA?0:1)?Intent.Winner:Intent.Loser;
+                if(peerSection==null||peerSection.Axis==null)continue;
+                var ownTransform=OriginalTransforms[ownIndex];var peerTransform=OriginalTransforms[peerIndex];
+                Func<double[],double[]> ownVec=v=>AfjParametricRules.Unit(AfjParametricRules.Sub(AfjProfileAnalyzer.Transform(v,ownTransform),AfjProfileAnalyzer.Transform(new double[3],ownTransform)));
+                var ownDeltaNative=AfjParametricRules.Sub(meta.SegmentEndNative,meta.SegmentStartNative);
+                double ownLength=Math.Sqrt(AfjParametricRules.Dot(ownDeltaNative,ownDeltaNative));
+                if(ownLength<1e-9)continue;
+                var ownUNative=AfjParametricRules.Unit(ownDeltaNative);
+                var ownEntryStartNative=meta.OppositeEntrySkin?AfjParametricRules.Add(meta.SegmentStartNative,AfjParametricRules.Scale(meta.InwardNormalNative,meta.ApiThickness)):meta.SegmentStartNative;
+                var ownOriginWorld=AfjProfileAnalyzer.Transform(ownEntryStartNative,ownTransform);
+                var ownUWorld=ownVec(ownUNative);
+                var ownAxisWorld=ownVec(meta.UnitAxisNative);
+                var ownNormalWorld=ownVec(meta.EntryNormalNative??meta.InwardNormalNative);
+                var peerAxisWorld=AfjParametricRules.Unit(peerSection.Axis);
+                if(Math.Abs(AfjParametricRules.Dot(peerAxisWorld,ownNormalWorld))<=1e-5)continue;
+                var peerStrips=getPeerStrips(peerIndex);
+                if(peerStrips.Count==0)continue;
+                foreach(bool isLow in new[]{true,false})
+                {
+                    if(isLow?meta.ContactLowDatumOnOwnComponent:meta.ContactHighDatumOnOwnComponent)continue;
+                    double v=isLow?meta.ContactLow:meta.ContactHigh;
+                    double offset=isLow?meta.ContactLowDatumOffset:meta.ContactHighDatumOffset;
+                    var explicitWorld=isLow?meta.ContactLowDatumWorld:meta.ContactHighDatumWorld;
+                    if(explicitWorld==null&&(Math.Abs(v)<1e-7||Math.Abs(v-ownLength)<1e-7))continue;
+                    if(meta.MeasuredEntryPartition&&Math.Abs(v-meta.MeasuredEntryMidpoint)<1e-7)continue;
+                    if((meta.MeasuredUnequalWidthMiter||meta.MeasuredUnequalWidthButtClosure||meta.MeasuredNarrowCoverMiterCap)&&meta.MeasuredUnequalWidthSplitWorld!=null)
+                    {
+                        double vSplit=AfjParametricRules.Dot(AfjParametricRules.Sub(meta.MeasuredUnequalWidthSplitWorld,ownOriginWorld),ownUWorld);
+                        if(Math.Abs(v-vSplit)<1e-7)continue;
+                    }
+                    var boundWorld=AfjParametricRules.Add(ownOriginWorld,AfjParametricRules.Scale(ownUWorld,v-offset));
+                    var matches=new List<R75PeerHeightBasisSpec>();
+                    foreach(var ps in peerStrips)
+                    {
+                        int psIndex=ps.StripIndex;var zeroFace=ps.ZeroFace;var oppFace=ps.OppFace;
+                        var zeroPtWorld=ps.ZeroPointWorld;var nWorld=ps.NormalWorld;var zeroWitness=ps.ZeroWitnessWorld;var oppWitness=ps.OppWitnessWorld;double pt=ps.Thickness;
+                        if(Math.Abs(AfjParametricRules.Dot(nWorld,ownAxisWorld))>1e-7)continue;
+                        if(Math.Abs(AfjParametricRules.Dot(nWorld,ownUWorld))<=1e-7)continue;
+                        if(Math.Abs(AfjParametricRules.Dot(nWorld,ownNormalWorld))<=1e-7)continue;
+                        var oppPtWorld=AfjParametricRules.Add(zeroPtWorld,AfjParametricRules.Scale(nWorld,pt));
+                        bool zeroMatch=Math.Abs(AfjParametricRules.Dot(AfjParametricRules.Sub(boundWorld,zeroPtWorld),nWorld))<1e-7;
+                        bool oppMatch=Math.Abs(AfjParametricRules.Dot(AfjParametricRules.Sub(boundWorld,oppPtWorld),nWorld))<1e-7;
+                        if(zeroMatch==oppMatch)continue;
+                        var selectedPt=oppMatch?oppPtWorld:zeroPtWorld;
+                        if(explicitWorld!=null&&Math.Abs(AfjParametricRules.Dot(AfjParametricRules.Sub(explicitWorld,selectedPt),nWorld))>1e-7)continue;
+                        var selectedFace=oppMatch?oppFace:zeroFace;
+                        var rawEdges=selectedFace.GetEdges() as Array;
+                        if(rawEdges==null||rawEdges.Length>=1200)continue;
+                        int crossingEdges=0;
+                        foreach(Edge edge in rawEdges.Cast<object>().OfType<Edge>())
+                        {
+                            var curve=edge.GetCurve() as Curve;var va=edge.GetStartVertex() as Vertex;var vb=edge.GetEndVertex() as Vertex;
+                            if(curve==null||!curve.IsLine()||va==null||vb==null)continue;
+                            var an=va.GetPoint() as double[];var bn=vb.GetPoint() as double[];
+                            if(an==null||bn==null||an.Length!=3||bn.Length!=3)continue;
+                            var aw=AfjProfileAnalyzer.Transform(an,peerTransform);var bw=AfjProfileAnalyzer.Transform(bn,peerTransform);
+                            var delta=AfjParametricRules.Sub(bw,aw);double len=Math.Sqrt(AfjParametricRules.Dot(delta,delta));
+                            if(len<1e-7||Math.Abs(Math.Abs(AfjParametricRules.Dot(AfjParametricRules.Unit(delta),peerAxisWorld))-1)>1e-7)continue;
+                            double den=AfjParametricRules.Dot(delta,ownNormalWorld);if(Math.Abs(den)<1e-10)continue;
+                            double frac=AfjParametricRules.Dot(AfjParametricRules.Sub(ownOriginWorld,aw),ownNormalWorld)/den;
+                            if(frac>=-1e-8&&frac<=1+1e-8)crossingEdges++;
+                        }
+                        if(crossingEdges<2)continue;
+                        string evidenceId=R75PlaneBasisEvidenceId(psIndex,oppMatch);
+                        matches.Add(new R75PeerHeightBasisSpec{
+                            PeerPartIndex=peerIndex,PeerStripIndex=psIndex,OppositeSkin=oppMatch,
+                            SupportWorld=oppMatch?oppWitness:zeroWitness,OppositeSupportWorld=oppMatch?zeroWitness:oppWitness,
+                            PlanePointWorld=selectedPt,PlaneNormalWorld=nWorld,PeerThickness=pt,EvidenceId=evidenceId});
+                    }
+                    if(matches.Count==0)continue;
+                    var chosen=matches.OrderBy(m=>Math.Abs(m.PeerStripIndex-meta.MateStripIndex)==1?0:1).ThenBy(m=>Math.Abs(m.PeerStripIndex-meta.MateStripIndex)).First();
+                    string key=chosen.PeerPartIndex+":"+chosen.EvidenceId;
+                    if(seen.Add(key))
+                    {
+                        PeerHeightPlaneBasisSpecs.Add(chosen);
+                        RequiredMeasuredGuideKeys.Add(key);
+                        Trace.WriteLine("[AFJ-R75] PEER_HEIGHT_PLANE_BASIS_SCHEDULED own_slice="+meta.SliceId+
+                            " side="+(isLow?"LOW":"HIGH")+" peer_strip="+chosen.PeerStripIndex+" opposite_skin="+chosen.OppositeSkin+
+                            " guide_key="+key);
+                    }
+                }
+            }
+        }
+        private void R75WriteSingleOwnedPlaneBasisGuide(int source,int peerIndex,double[] supportWorld,double[] otherWorld,
+            double[] sourcePlanePoint,double[] normal,double mateThickness,string evidenceId,ref int sequence)
+        {
+            RequireAcceptedStamps();Activate(Assembly);
+            var component=Components[source];var other=Components[peerIndex];
+            var transform=component.GetTotalTransform(false);var inverse=transform.Inverse() as MathTransform;
+            Need(inverse!=null,"Owned plane basis occurrence inverse unavailable");
+            var part=Documents[source].Model;
+            var face=R59Skin(part,R59TransformPoint(supportWorld,inverse),R59TransformVector(normal,inverse));
+            var opposite=R59Skin(part,R59TransformPoint(otherWorld,inverse),R59TransformVector(normal,inverse));
+            var section=source==(Preview.CoverA?0:1)?Intent.Winner:Intent.Loser;
+            var axis=AfjParametricRules.Unit(section.Axis);
+            var raw=face.GetEdges() as Array;Need(raw!=null&&raw.Length<1200,"Owned plane basis source edge inventory unavailable");
+            var choices=new List<Tuple<Edge,double[],double[],double>>();
+            foreach(Edge edge in raw.Cast<object>().OfType<Edge>())
+            {
+                var curve=edge.GetCurve() as Curve;var a=edge.GetStartVertex() as Vertex;var b=edge.GetEndVertex() as Vertex;
+                if(curve==null||!curve.IsLine()||a==null||b==null)continue;
+                var an=a.GetPoint() as double[];var bn=b.GetPoint() as double[];
+                if(an==null||bn==null||an.Length!=3||bn.Length!=3)continue;
+                var aw=R59TransformPoint(an,transform);var bw=R59TransformPoint(bn,transform);
+                var delta=AfjParametricRules.Sub(bw,aw);double length=Math.Sqrt(AfjParametricRules.Dot(delta,delta));
+                if(length<1e-7||Math.Abs(Math.Abs(AfjParametricRules.Dot(AfjParametricRules.Unit(delta),axis))-1)>1e-8)continue;
+                if(Math.Abs(AfjParametricRules.Dot(AfjParametricRules.Sub(aw,sourcePlanePoint),normal))>1e-8||
+                    Math.Abs(AfjParametricRules.Dot(AfjParametricRules.Sub(bw,sourcePlanePoint),normal))>1e-8)continue;
+                choices.Add(Tuple.Create(edge,aw,bw,length));
+            }
+            Edge[] pair=null;double bestWidth=-1,bestLength=-1;
+            for(int i=0;i<choices.Count;i++)for(int j=i+1;j<choices.Count;j++)
+            {
+                var d=AfjParametricRules.Sub(choices[j].Item2,choices[i].Item2);
+                var transverse=AfjParametricRules.Sub(d,AfjParametricRules.Scale(axis,AfjParametricRules.Dot(d,axis)));
+                double width=Math.Sqrt(AfjParametricRules.Dot(transverse,transverse));
+                if(width<1e-7)continue;double length=Math.Min(choices[i].Item4,choices[j].Item4);
+                if(width<bestWidth-1e-8||Math.Abs(width-bestWidth)<1e-8&&length<=bestLength)continue;
+                pair=new[]{choices[i].Item1,choices[j].Item1};bestWidth=width;bestLength=length;
+            }
+            Need(pair!=null,"Owned plane basis needs two distinct original finite longitudinal source edges");
+            var recipe=new AfjUParametricSketchWriter.MeasuredPlaneBasisGuideRecipe{
+                EvidenceId=evidenceId,OwnComponent=component,PeerComponent=other,
+                OwnSupportFace=face,OwnOppositeFace=opposite,Thickness=mateThickness,
+                SupportPointWorld=supportWorld,AxisWorld=axis,SourceEdges=pair};
+            var checkpoint=Journal.CaptureCheckpoint(Assembly);
+            var result=AfjUParametricSketchWriter.TryWriteMeasuredPlaneBasisGuide(App,Assembly,recipe,
+                AfjNativeFeatureTraversal.Union(part).Select(feature=>feature.GetID()),
+                AfjNativeFeatureTraversal.Union(Documents[peerIndex].Model).Select(feature=>feature.GetID()),
+                Prefix+"_Ref"+(++PartRefSeq[source]).ToString(CultureInfo.InvariantCulture),Register,Log,ConfirmClosed);
+            sequence++;
+            R71AppendGuideResult(result,checkpoint,source,recipe.EvidenceId);
+        }
         private void R75PrepareOwnedPlaneBasisGuides(ref int sequence)
         {
+            var created=new HashSet<string>(StringComparer.Ordinal);
             foreach(var group in Steps.Where(R75NeedsOwnedPlaneBasis).GroupBy(step=>(1-step.Part)+":"+
                 R75PlaneBasisEvidenceId(step.Operation.Tools.Single().SheetSlice),StringComparer.Ordinal))
             {
-                RequireAcceptedStamps();Activate(Assembly);
                 var first=group.First();var meta=first.Operation.Tools.Single().SheetSlice;
-                int source=1-first.Part;var component=Components[source];var other=Components[first.Part];
-                var transform=component.GetTotalTransform(false);var inverse=transform.Inverse() as MathTransform;
-                Need(inverse!=null&&group.All(step=>1-step.Part==source&&
+                int source=1-first.Part;
+                Need(group.All(step=>1-step.Part==source&&
                     step.Operation.Tools.Single().SheetSlice.MateStripIndex==meta.MateStripIndex&&
                     R72GuidePointEqual(step.Operation.Tools.Single().SheetSlice.MatePlanePointWorld,meta.MatePlanePointWorld)&&
                     R72GuidePointEqual(step.Operation.Tools.Single().SheetSlice.MateInwardNormalWorld,meta.MateInwardNormalWorld)&&
@@ -6384,52 +6750,21 @@ namespace ADDIN.Commands.AutoFrameJoint
                     "Owned plane basis key combines different actual source skins");
                 foreach(bool oppositeSkin in new[]{false,true})
                 {
-                var part=Documents[source].Model;var normal=AfjParametricRules.Unit(meta.MateInwardNormalWorld);
-                var supportWorld=oppositeSkin?meta.MateOppositeSupportPointWorld:meta.MateSupportPointWorld;
-                var otherWorld=oppositeSkin?meta.MateSupportPointWorld:meta.MateOppositeSupportPointWorld;
-                var sourcePlanePoint=oppositeSkin?AfjParametricRules.Add(meta.MatePlanePointWorld,
-                    AfjParametricRules.Scale(normal,meta.MateThickness)):meta.MatePlanePointWorld;
-                var face=R59Skin(part,R59TransformPoint(supportWorld,inverse),R59TransformVector(normal,inverse));
-                var opposite=R59Skin(part,R59TransformPoint(otherWorld,inverse),R59TransformVector(normal,inverse));
-                var section=source==(Preview.CoverA?0:1)?Intent.Winner:Intent.Loser;
-                var axis=AfjParametricRules.Unit(section.Axis);
-                var raw=face.GetEdges() as Array;Need(raw!=null&&raw.Length<1200,"Owned plane basis source edge inventory unavailable");
-                var choices=new List<Tuple<Edge,double[],double[],double>>();
-                foreach(Edge edge in raw.Cast<object>().OfType<Edge>())
-                {
-                    var curve=edge.GetCurve() as Curve;var a=edge.GetStartVertex() as Vertex;var b=edge.GetEndVertex() as Vertex;
-                    if(curve==null||!curve.IsLine()||a==null||b==null)continue;
-                    var an=a.GetPoint() as double[];var bn=b.GetPoint() as double[];
-                    if(an==null||bn==null||an.Length!=3||bn.Length!=3)continue;
-                    var aw=R59TransformPoint(an,transform);var bw=R59TransformPoint(bn,transform);
-                    var delta=AfjParametricRules.Sub(bw,aw);double length=Math.Sqrt(AfjParametricRules.Dot(delta,delta));
-                    if(length<1e-7||Math.Abs(Math.Abs(AfjParametricRules.Dot(AfjParametricRules.Unit(delta),axis))-1)>1e-8)continue;
-                    if(Math.Abs(AfjParametricRules.Dot(AfjParametricRules.Sub(aw,sourcePlanePoint),normal))>1e-8||
-                        Math.Abs(AfjParametricRules.Dot(AfjParametricRules.Sub(bw,sourcePlanePoint),normal))>1e-8)continue;
-                    choices.Add(Tuple.Create(edge,aw,bw,length));
+                    string evidenceId=R75PlaneBasisEvidenceId(meta,oppositeSkin);
+                    if(!created.Add(source+":"+evidenceId))continue;
+                    var normal=AfjParametricRules.Unit(meta.MateInwardNormalWorld);
+                    var supportWorld=oppositeSkin?meta.MateOppositeSupportPointWorld:meta.MateSupportPointWorld;
+                    var otherWorld=oppositeSkin?meta.MateSupportPointWorld:meta.MateOppositeSupportPointWorld;
+                    var sourcePlanePoint=oppositeSkin?AfjParametricRules.Add(meta.MatePlanePointWorld,
+                        AfjParametricRules.Scale(normal,meta.MateThickness)):meta.MatePlanePointWorld;
+                    R75WriteSingleOwnedPlaneBasisGuide(source,first.Part,supportWorld,otherWorld,sourcePlanePoint,normal,meta.MateThickness,evidenceId,ref sequence);
                 }
-                Edge[] pair=null;double bestWidth=-1,bestLength=-1;
-                for(int i=0;i<choices.Count;i++)for(int j=i+1;j<choices.Count;j++)
-                {
-                    var d=AfjParametricRules.Sub(choices[j].Item2,choices[i].Item2);
-                    var transverse=AfjParametricRules.Sub(d,AfjParametricRules.Scale(axis,AfjParametricRules.Dot(d,axis)));
-                    double width=Math.Sqrt(AfjParametricRules.Dot(transverse,transverse));
-                    if(width<1e-7)continue;double length=Math.Min(choices[i].Item4,choices[j].Item4);
-                    if(width<bestWidth-1e-8||Math.Abs(width-bestWidth)<1e-8&&length<=bestLength)continue;
-                    pair=new[]{choices[i].Item1,choices[j].Item1};bestWidth=width;bestLength=length;
-                }
-                Need(pair!=null,"Owned plane basis needs two distinct original finite longitudinal source edges");
-                var recipe=new AfjUParametricSketchWriter.MeasuredPlaneBasisGuideRecipe{
-                    EvidenceId=R75PlaneBasisEvidenceId(meta,oppositeSkin),OwnComponent=component,PeerComponent=other,
-                    OwnSupportFace=face,OwnOppositeFace=opposite,Thickness=meta.MateThickness,
-                    SupportPointWorld=supportWorld,AxisWorld=axis,SourceEdges=pair};
-                var checkpoint=Journal.CaptureCheckpoint(Assembly);
-                var result=AfjUParametricSketchWriter.TryWriteMeasuredPlaneBasisGuide(App,Assembly,recipe,
-                    AfjNativeFeatureTraversal.Union(part).Select(feature=>feature.GetID()),
-                    AfjNativeFeatureTraversal.Union(Documents[first.Part].Model).Select(feature=>feature.GetID()),
-                    Prefix+"_G"+(sequence++).ToString("D2"),Register,Log,ConfirmClosed);
-                R71AppendGuideResult(result,checkpoint,source,recipe.EvidenceId);
-                }
+            }
+            foreach(var spec in PeerHeightPlaneBasisSpecs)
+            {
+                if(!created.Add(spec.PeerPartIndex+":"+spec.EvidenceId))continue;
+                R75WriteSingleOwnedPlaneBasisGuide(spec.PeerPartIndex,1-spec.PeerPartIndex,spec.SupportWorld,spec.OppositeSupportWorld,
+                    spec.PlanePointWorld,spec.PlaneNormalWorld,spec.PeerThickness,spec.EvidenceId,ref sequence);
             }
         }
 
@@ -6460,6 +6795,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                     R59TransformVector(meta.MateInwardNormalWorld, peerInverse));
                 var checkpoint = Journal.CaptureCheckpoint(Assembly);
                 var recipe = new AfjUParametricSketchWriter.MeasuredMiterGuideRecipe { EvidenceId = meta.GuideEvidenceId,
+                    UnequalWidthMiter = meta.MeasuredUnequalWidthMiter,
                     OwnComponent = own, PeerComponent = peer, OwnSupportFace = face, PeerSupportFace = peerFace,
                     OwnNearTangencyWorld = meta.MiterOwnNearTangencyWorld, OwnFarTangencyWorld = meta.MiterOwnFarTangencyWorld,
                     MateFarTangencyWorld = meta.MiterMateFarTangencyWorld, MateNearTangencyWorld=meta.MiterMateNearTangencyWorld, NearWorld = meta.MiterNearWorld,
@@ -6470,7 +6806,8 @@ namespace ADDIN.Commands.AutoFrameJoint
                 var result = AfjUParametricSketchWriter.TryWriteMeasuredMiterGuide(App, Assembly, recipe,
                     AfjNativeFeatureTraversal.Union(Documents[first.Part].Model).Select(feature => feature.GetID()),
                     AfjNativeFeatureTraversal.Union(Documents[1 - first.Part].Model).Select(feature => feature.GetID()),
-                    Prefix + "_G" + (sequence++).ToString("D2"), Register, Log, ConfirmClosed);
+                    Prefix + "_Miter" + (++PartMiterSeq[first.Part]).ToString(CultureInfo.InvariantCulture), Register, Log, ConfirmClosed);
+                sequence++;
                 R71AppendGuideResult(result, checkpoint, first.Part, meta.GuideEvidenceId);
             }
             foreach(var group in Steps.Where(step=>step.Operation.Tools.Single().SheetSlice.MeasuredEntryPartition)
@@ -6490,7 +6827,8 @@ namespace ADDIN.Commands.AutoFrameJoint
                 var result=AfjUParametricSketchWriter.TryWriteMeasuredMiterGuide(App,Assembly,recipe,
                     AfjNativeFeatureTraversal.Union(Documents[first.Part].Model).Select(feature=>feature.GetID()),
                     AfjNativeFeatureTraversal.Union(Documents[1-first.Part].Model).Select(feature=>feature.GetID()),
-                    Prefix+"_G"+(sequence++).ToString("D2"),Register,Log,ConfirmClosed);
+                    Prefix+"_Ref"+(++PartRefSeq[first.Part]).ToString(CultureInfo.InvariantCulture),Register,Log,ConfirmClosed);
+                sequence++;
                 R71AppendGuideResult(result,checkpoint,first.Part,meta.MidpointEvidenceId);
             }
             R75PrepareOwnedPlaneBasisGuides(ref sequence);
@@ -6598,7 +6936,7 @@ namespace ADDIN.Commands.AutoFrameJoint
             var closureSection=ownIndex==(Preview.CoverA?0:1)?Intent.Winner:Intent.Loser;
             Need(closureSection!=null,"R72 actual profile R unavailable for projected cap reference");
             bool requiresFiniteCapClosure;
-            var projectedCapCandidate=R72SelectProjectedCapIfNeeded(meta,face,polygon,closureSection.Radius,tool.Polygon,cap,bodyCap,out requiresFiniteCapClosure);
+            var projectedCapCandidate=R72SelectProjectedCapIfNeeded(ownIndex,meta,face,polygon,closureSection.Radius,tool.Polygon,cap,bodyCap,out requiresFiniteCapClosure);
             if(Intent.MeasuredContactOnly&&meta.MeasuredContactAuthority&&(meta.Role=="LOCAL_WALL_INTERSECTION"||meta.Role=="RETURN_MITER"))
             {
                 var measuredAxis=AfjParametricRules.Unit(meta.UnitAxisNative);var measuredU=AfjParametricRules.Unit(AfjParametricRules.Sub(meta.SegmentEndNative,meta.SegmentStartNative));
@@ -6642,7 +6980,7 @@ namespace ADDIN.Commands.AutoFrameJoint
             step.NativeProjectedCap=projectedCapCandidate!=null;
             if(step.NativeProjectedCap)Trace.WriteLine("[AFJ-R72] PROJECTED_CAP_ORIGINAL_CONTOUR_CERTIFIED original_contour_unchanged=True current_material_target_symmetric_difference_within_1e12=True native_normal_cut_shape_match=REQUIRED");
             var ownIds=AfjNativeFeatureTraversal.Union(part).Select(f=>f.GetID()).ToArray();var peerIds=AfjNativeFeatureTraversal.Union(Documents[peerIndex].Model).Select(f=>f.GetID()).ToArray();
-            string slicePrefix=Prefix+"_S"+Steps.IndexOf(step).ToString("D2");
+            string slicePrefix=Prefix+"_Sk"+(++PartCutSeq[step.Part]).ToString(CultureInfo.InvariantCulture);
             if(Intent.MeasuredContactOnly)
                 return R71PrepareMeasuredStepSketch(step,meta,face,polygon,ownTransform,peerTransform,
                     ownIds,peerIds,slicePrefix,assemblyBeforeSliceSketch,finiteCapClosure==null?null:finiteCapClosure.Support);
@@ -6687,7 +7025,8 @@ namespace ADDIN.Commands.AutoFrameJoint
                 var ownOpposite=R59Skin(part,AfjParametricRules.Add(meta.SupportPointNative,AfjParametricRules.Scale(meta.InwardNormalNative,meta.ApiThickness)),meta.InwardNormalNative);
                 double apiRadius=(ownIndex==(Preview.CoverA?0:1)?Intent.Winner:Intent.Loser).Radius;
                 var edges=face.GetEdges() as Array;Need(edges!=null,"R59 own cap edge inventory unavailable");
-                var caps=edges.Cast<object>().OfType<Edge>().Where(edge=>step.NativeProjectedCap?R72ProjectedCapSupports(face,edge,p0,p1,meta.UnitAxisNative,u,meta.ApiThickness+apiRadius+AfjManufacturingConventions.SheetCutOverrun):R59ExtendedCapSupports(edge,p0,p1,meta.UnitAxisNative,meta.ApiThickness+apiRadius+AfjManufacturingConventions.SheetCutOverrun)).ToArray();
+                double capExtension=R59TransverseBendExtension(ownIndex,face,meta.UnitAxisNative,meta.ApiThickness,apiRadius);
+                var caps=edges.Cast<object>().OfType<Edge>().Where(edge=>step.NativeProjectedCap?R72ProjectedCapSupports(face,edge,p0,p1,meta.UnitAxisNative,u,capExtension):R59ExtendedCapSupports(edge,p0,p1,meta.UnitAxisNative,capExtension)).ToArray();
                 Need(caps.Length==1,"R59 virtual Bend contact bounds lack one actual stock-cap supporting line within measured t+R+0.10mm");
                 var recipe=new AfjUParametricSketchWriter.WallSheetSliceRecipe{NativeObliqueCap=step.NativeObliqueCap,NativeProjectedCap=step.NativeProjectedCap,EvidenceId=step.Operation.EvidenceId,TerminalOverhangTrim=meta.TerminalOverhangTrim,TerminalAnchorStripIndex=meta.TerminalAnchorStripIndex,TerminalAnchorSliceId=meta.TerminalAnchorSliceId,TerminalAnchorPathIndices=meta.TerminalAnchorPathIndices==null?null:(int[])meta.TerminalAnchorPathIndices.Clone(),TerminalAxialCutoffNative=meta.ConstantAxialCutoff??Double.NaN,OwnComponent=own,PeerComponent=peer,OwnSupportFace=face,OwnOppositeFace=ownOpposite,PeerSupportFace=mating,PeerOppositeFace=peerOpposite,PeerSupportPointWorld=matingWitness,PeerGuideFeatureIds=SketchWriterResult.Owned.Where(owned=>Same(owned.Part,Documents[peerIndex].Model)&&owned.CallbackReturned&&owned.ClosedOwnerVerified&&owned.EvidenceId.StartsWith("U_RULE:",StringComparison.Ordinal)).Select(owned=>owned.FeatureId).Distinct().ToArray(),OwnCapEdge=caps[0],ProfileWorld=world,GapGuideStartWorld=mid,GapGuideEndWorld=foot,FrameAxisWorld=R59TransformVector(meta.UnitAxisNative,ownTransform),OwnTransform=(double[])ownTransform.ArrayData,PeerTransform=(double[])peerTransform.ArrayData,Thickness=meta.ApiThickness,PeerThickness=meta.MateThickness,AssemblyFitGap=AfjManufacturingConventions.AssemblyFitGap,LocalSeamGap=localGap,ApiBendRadius=apiRadius,SupportPointWorld=R59TransformPoint(meta.SupportPointNative,ownTransform),ContactLowDatumWorld=meta.ContactLowDatumWorld,ContactHighDatumWorld=meta.ContactHighDatumWorld,ContactLowDatumOffset=meta.ContactLowDatumOffset,ContactHighDatumOffset=meta.ContactHighDatumOffset,ContactLowDatumOnOwnComponent=meta.ContactLowDatumOnOwnComponent,ContactHighDatumOnOwnComponent=meta.ContactHighDatumOnOwnComponent,ContactLowDatumPlaneNormalWorld=meta.ContactLowDatumPlaneNormalWorld,ContactHighDatumPlaneNormalWorld=meta.ContactHighDatumPlaneNormalWorld,ContactLowDatumAdjacentStripIndex=meta.ContactLowDatumAdjacentStripIndex,ContactHighDatumAdjacentStripIndex=meta.ContactHighDatumAdjacentStripIndex};
                 var result=AfjUParametricSketchWriter.TryWriteWallSheetSlice(App,Assembly,recipe,ownIds,peerIds,slicePrefix,Register,Log,ConfirmClosed);R59AppendSketchResult(result,assemblyBeforeSliceSketch);return result.Owned.Single();
@@ -6755,6 +7094,13 @@ namespace ADDIN.Commands.AutoFrameJoint
                     Math.Abs(AfjParametricRules.Dot(conceptualNormal,R59TransformVector(meta.UnitAxisNative,ownTransform)))>.999999,
                     "Native terminal free-edge boundary is not transverse to the actual losing member");
             }
+            if(meta.MeasuredUnequalWidthButtClosure)
+            {
+                Need(!meta.CoveringMember&&meta.MeasuredUnequalWidthSplitWorld!=null,
+                    "Native unequal-width butt closure lacks its independently verified inner miter tangency corner");
+                conceptualNormal=AfjParametricRules.Unit(R59TransformVector(meta.UnitAxisNative,ownTransform));
+                conceptualPoint=meta.MeasuredUnequalWidthSplitWorld;
+            }
             if(meta.Role=="RETURN_MITER")
             {
                 miterGuide=SketchWriterResult.Owned.SingleOrDefault(owned=>Same(owned.Part,part) &&
@@ -6778,7 +7124,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                 var point=R59TransformPoint(plane.Skip(3).ToArray(),peerTransform);
                 double sourceSkinOffset=AfjParametricRules.Dot(AfjParametricRules.Sub(point,meta.MatePlanePointWorld),meta.MateInwardNormalWorld);
                 int skinIndex=Math.Abs(sourceSkinOffset)<1e-7?0:Math.Abs(sourceSkinOffset-meta.MateThickness)<1e-7?1:-1;
-                if(skinIndex<0 || (miterGuide!=null||meta.MeasuredTerminalFreeEnd||meta.OppositeEntrySkin) && skinIndex!=0)continue;
+                if(skinIndex<0 || (miterGuide!=null||meta.MeasuredTerminalFreeEnd||meta.MeasuredUnequalWidthButtClosure||meta.OppositeEntrySkin) && skinIndex!=0)continue;
                 var witness=finiteWitnesses[skinIndex];
                 if(Math.Abs(AfjParametricRules.Dot(AfjParametricRules.Sub(witness,point),n))>1e-7 ||
                     !R59Inside(candidate,R59TransformPoint(witness,peerInverse)))continue;
@@ -6792,7 +7138,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                 if(Math.Abs(d0-dEnd)>1e-7)continue;
                 double dot=AfjParametricRules.Dot(clearanceNormal,ownMaterial);
                 double d1=d0+meta.EntryNormalEnvelopeDepth*dot;
-                if(meta.OppositeEntrySkin)
+                if(meta.OppositeEntrySkin&&!meta.MeasuredUnequalWidthButtClosure)
                 {
                     // Draw from the original zero-skin plane, but certify
                     // manufacturing clearance against BOTH genuine peer skins.
@@ -6842,7 +7188,7 @@ namespace ADDIN.Commands.AutoFrameJoint
             if(!step.NativeVertexCap)
             {
             var edges=face.GetEdges() as Array;Need(edges!=null,"Measured native own stock-cap edges unavailable");
-            double capExtension=meta.ApiThickness+ownSection.Radius+AfjManufacturingConventions.SheetCutOverrun;
+            double capExtension=R59TransverseBendExtension(ownIndex,face,meta.UnitAxisNative,meta.ApiThickness,ownSection.Radius);
             if(certifiedFiniteCap!=null)Need(step.NativeObliqueCap&&!step.NativeProjectedCap&&
                 R59ExtendedCapSupports(certifiedFiniteCap,p0,p1,meta.UnitAxisNative,capExtension),
                 "R75 certified actual finite cap no longer supports its unchanged material-certified outer closure");
@@ -6864,6 +7210,15 @@ namespace ADDIN.Commands.AutoFrameJoint
             var midpointGuide=meta.MeasuredEntryPartition?SketchWriterResult.Owned.SingleOrDefault(owned=>Same(owned.Part,part)&&
                 owned.EvidenceId==meta.MidpointEvidenceId&&owned.CallbackReturned&&owned.ClosedOwnerVerified):null;
             Need(!meta.MeasuredEntryPartition||midpointGuide!=null,"Measured partition lost exact closed native midpoint guide");
+            AfjUParametricSketchWriter.OwnedSketch unequalMiterSplitGuide=null;
+            if(meta.MeasuredUnequalWidthMiter||meta.MeasuredUnequalWidthButtClosure||meta.MeasuredNarrowCoverMiterCap)
+            {
+                string splitEvidenceId=meta.MeasuredUnequalWidthMiter?meta.GuideEvidenceId:meta.MeasuredUnequalWidthMiterGuideId;
+                unequalMiterSplitGuide=SketchWriterResult.Owned.SingleOrDefault(owned=>Same(owned.Part,part)&&
+                    owned.EvidenceId==splitEvidenceId&&owned.CallbackReturned&&owned.ClosedOwnerVerified);
+                Need(unequalMiterSplitGuide!=null&&meta.MeasuredUnequalWidthSplitWorld!=null,
+                    "Unequal-width closed miter lost its exact owned miter guide split point");
+            }
             bool planeBasisOpposite=false;
             if(R75NeedsOwnedPlaneBasis(step))
             {
@@ -6883,16 +7238,23 @@ namespace ADDIN.Commands.AutoFrameJoint
                 MeasuredPeerPlaneBasisGuideFeatureId=R75NeedsOwnedPlaneBasis(step)?SketchWriterResult.Owned.Single(owned=>
                     Same(owned.Part,peerPart)&&owned.EvidenceId==R75PlaneBasisEvidenceId(meta,planeBasisOpposite)&&owned.CallbackReturned&&owned.ClosedOwnerVerified).FeatureId:-1,
                 MeasuredPeerPlaneBasisEvidenceId=R75NeedsOwnedPlaneBasis(step)?R75PlaneBasisEvidenceId(meta,planeBasisOpposite):null,
+                MeasuredPeerHeightPlaneBasisGuideFeatureIds=SketchWriterResult.Owned.Where(owned=>
+                    Same(owned.Part,peerPart)&&owned.CallbackReturned&&owned.ClosedOwnerVerified&&
+                    owned.EvidenceId.StartsWith("MEASURED_PLANE_BASIS:",StringComparison.Ordinal))
+                    .Select(owned=>owned.FeatureId).Distinct().ToArray(),
                 MeasuredMidpointGuideFeatureId=midpointGuide==null?-1:midpointGuide.FeatureId,
                 MeasuredMidpointWorld=midpointGuide==null?null:R59TransformPoint(AfjParametricRules.Scale(AfjParametricRules.Add(meta.SegmentStartNative,meta.SegmentEndNative),.5),ownTransform),
+                MeasuredMiterSplitGuideFeatureId=unequalMiterSplitGuide==null?-1:unequalMiterSplitGuide.FeatureId,
+                MeasuredMiterSplitWorld=unequalMiterSplitGuide==null?null:meta.MeasuredUnequalWidthSplitWorld,
+                MeasuredUnequalWidthButtClosure=meta.MeasuredUnequalWidthButtClosure,
                 EvidenceId=step.Operation.EvidenceId,MeasuredFiniteCell=true,OwnComponent=own,PeerComponent=peer,
-                MeasuredTerminalEntryVerified=meta.EntrySkinVerified,EntryNormalEnvelopeDepth=meta.EntryNormalEnvelopeDepth,UsePairedSkinClearance=meta.OppositeEntrySkin,
+                MeasuredTerminalEntryVerified=meta.EntrySkinVerified,EntryNormalEnvelopeDepth=meta.EntryNormalEnvelopeDepth,UsePairedSkinClearance=meta.OppositeEntrySkin&&!meta.MeasuredUnequalWidthButtClosure,
                 OwnSupportFace=face,OwnOppositeFace=ownOpposite,PeerSupportFace=mating,PeerOppositeFace=oppositeHits[0],
                 PeerSupportPointWorld=matingWitness,OwnCapEdge=step.NativeVertexCap?null:caps[0],ProfileWorld=world,
                 GapGuideStartWorld=mid,GapGuideEndWorld=foot,FrameAxisWorld=R59TransformVector(meta.UnitAxisNative,ownTransform),
                 MateAxisWorld=AfjParametricRules.Unit(peerSection.Axis),OwnTransform=(double[])ownTransform.ArrayData,PeerTransform=(double[])peerTransform.ArrayData,
-                RequireCoupledNormalPierce=meta.MeasuredTerminalFreeEnd||miterGuide==null && (meta.OppositeEntrySkin||Math.Abs(coupling)>1e-7),ExpectedProjectedContourGap=projectedGap,
-                MeasuredTerminalFreeEnd=meta.MeasuredTerminalFreeEnd,MeasuredFreeEndWorld=meta.MeasuredFreeEndWorld,MeasuredFreeEndNormalWorld=meta.MeasuredFreeEndNormalWorld,
+                RequireCoupledNormalPierce=!meta.MeasuredTerminalButt&&!meta.MeasuredUnequalWidthButtClosure&&(meta.MeasuredTerminalFreeEnd||miterGuide==null && (meta.OppositeEntrySkin||Math.Abs(coupling)>1e-7)),ExpectedProjectedContourGap=projectedGap,
+                MeasuredTerminalFreeEnd=meta.MeasuredTerminalFreeEnd,MeasuredTerminalButt=meta.MeasuredTerminalButt,MeasuredFreeEndWorld=meta.MeasuredFreeEndWorld,MeasuredFreeEndNormalWorld=meta.MeasuredFreeEndNormalWorld,
                 MeasuredTerminalInherited=meta.MeasuredTerminalInherited,MeasuredTerminalAnchorStripIndex=meta.MeasuredTerminalAnchorStripIndex,
                 Thickness=meta.ApiThickness,PeerThickness=meta.MateThickness,AssemblyFitGap=AfjManufacturingConventions.AssemblyFitGap,
                 LocalSeamGap=meta.RequiredNormalGap,ApiBendRadius=ownSection.Radius,
@@ -6951,7 +7313,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                         Math.Abs(meta.MeasuredSelectedCellHigh-length)<1e-10&&
                         Math.Abs(meta.MeasuredSelectedCellLow-anchors[0].MeasuredSelectedCellHigh)<1e-10&&
                         Math.Abs(meta.MeasuredEndSharedBoundary-meta.MeasuredSelectedCellLow)<1e-10),
-                    "Straight end plane basis lost its exact same-sheet anchor and physical free-edge interval");
+                    "Straight end plane basis lost its exact same-sheet anchor and physical profile boundary interval");
                 var frame=ownIndex==0?"A":"B";
                 var witnesses=Intent.SheetSlices.TerminalTrimWitnesses.Where(w=>w.Frame==frame&&w.StripIndex==meta.StripIndex&&
                     w.RegionId.StartsWith(meta.SliceId+":STRAIGHT_END_OUTSIDE_",StringComparison.Ordinal)&&
@@ -6961,7 +7323,30 @@ namespace ADDIN.Commands.AutoFrameJoint
                 Need(witnesses.Length>0&&witnesses.Sum(w=>AfjTemporaryBoolean.Volume(w.OutsideMaskPartCoordinates))>1e-12,
                     "Straight end plane basis lacks the independently verified positive original inside/outside witness contract");
                 intervals.Add(new[]{meta.MeasuredSelectedCellLow,meta.MeasuredSelectedCellHigh});
-                scopes.Add("VERIFIED_SAME_SHEET_STRAIGHT_END_COMPLETION_FREE_EDGE_INTERVAL");
+                scopes.Add("VERIFIED_SAME_SHEET_STRAIGHT_END_COMPLETION_PROFILE_BOUNDARY_INTERVAL");
+            }
+            if(meta.MeasuredTerminalInherited)
+            {
+                var selected=ownIndex==0?Intent.SheetSlices.A:Intent.SheetSlices.B;
+                var path=meta.MeasuredInheritedPath;
+                Need(meta.MeasuredTerminalAnchorStripIndex>=0&&path!=null&&path.Length>=2&&path.Length<=128&&
+                    path[0]==meta.StripIndex&&path[path.Length-1]==meta.MeasuredTerminalAnchorStripIndex&&
+                    path.Distinct().Count()==path.Length&&
+                    path.Skip(1).Where((index,k)=>Math.Abs(index-path[k])!=1).Count()==0,
+                    "Inherited terminal plane basis lost its contiguous native bend-chain provenance");
+                var anchors=selected.Where(m=>!m.MeasuredTerminalInherited&&!m.MeasuredStraightEndCompletion&&
+                    !m.MeasuredTerminalFreeEnd&&!m.MeasuredSecondaryObstruction&&m.Role=="LOCAL_WALL_INTERSECTION"&&
+                    m.StripIndex==meta.MeasuredTerminalAnchorStripIndex&&m.MateStripIndex==meta.MateStripIndex).ToArray();
+                Need(anchors.Length>=1,"Inherited terminal plane basis lacks its verified same-mate non-inherited anchor");
+                var uWorld=AfjParametricRules.Unit(R59TransformVector(AfjParametricRules.Sub(meta.SegmentEndNative,meta.SegmentStartNative),ownTransform));
+                double footShift=recipe.GapGuideEndWorld!=null&&recipe.GapGuideStartWorld!=null?
+                    Math.Abs(AfjParametricRules.Dot(AfjParametricRules.Sub(recipe.GapGuideEndWorld,recipe.GapGuideStartWorld),uWorld)):0;
+                Need(AfjTemporaryBoolean.Finite(footShift)&&footShift<=meta.MateThickness+meta.ApiThickness+meta.RequiredNormalGap+1e-6,
+                    "Inherited terminal plane basis foot shift exceeds finite sheet/gap envelope");
+                double lo=Math.Min(meta.ContactLow,meta.MeasuredSelectedCellLow)-footShift;
+                double hi=Math.Max(meta.ContactHigh,meta.MeasuredSelectedCellHigh)+footShift;
+                intervals.Add(new[]{lo,hi});
+                scopes.Add("VERIFIED_INHERITED_CONTIGUOUS_BEND_CHAIN_PLANE_BASIS");
             }
             if(intervals.Count==0)return;
             Need(intervals.Count<=16&&intervals.All(v=>v.Length==2&&v.All(AfjTemporaryBoolean.Finite)&&v[1]-v[0]>1e-10),
@@ -7124,7 +7509,7 @@ namespace ADDIN.Commands.AutoFrameJoint
             var plane=R59NativePlane(face);Need(plane!=null&&plane.Length==6,"R72 exact own support Face must remain planar");
             var normal=AfjParametricRules.Unit(plane.Take(3).ToArray());var planePoint=plane.Skip(3).ToArray();
             Need(polygon.All(p=>Math.Abs(AfjParametricRules.Dot(AfjParametricRules.Sub(p,planePoint),normal))<1e-8),"R72 reviewed contour left its actual own skin plane");
-            double extension=meta.ApiThickness+apiRadius+AfjManufacturingConventions.SheetCutOverrun;
+            double extension=R59TransverseBendExtension(step.Part,face,meta.UnitAxisNative,meta.ApiThickness,apiRadius);
             Need(AfjTemporaryBoolean.Finite(extension)&&extension>0,"R72 actual transverse t+R+overrun bound unavailable");
             Func<double[],double> ordinate=p=>AfjParametricRules.Dot(AfjParametricRules.Sub(p,meta.SegmentStartNative),u);
             Func<double[],double> axial=p=>AfjParametricRules.Dot(p,axis);
@@ -7211,7 +7596,13 @@ namespace ADDIN.Commands.AutoFrameJoint
             if(new[]{h0,h1}.Any(h=>h<lo-extension-1e-8||h>hi+extension+1e-8))return false;
             var midpoint=AfjParametricRules.Scale(AfjParametricRules.Add(a,b),.5);return R59InsideEdge(edge,midpoint)&&R59Inside(face,midpoint);
         }
-        private Edge R72SelectProjectedCapIfNeeded(AfjSheetSliceMetadata meta,Face2 face,double[][] polygon,double radius,
+        private double R59TransverseBendExtension(int partIndex,Face2 face,double[] nativeAxis,double thickness,double apiBendRadius)
+        {
+            var original=Documents[partIndex].Original;
+            return AfjUParametricSketchWriter.R59CertifiedTransverseBendExtension(App,face,nativeAxis,thickness,apiBendRadius,
+                candidate=>{var owner=candidate.GetFeature() as Feature;return owner!=null&&original.ContainsKey(owner.GetID())&&owner.GetTypeName2()!="Cut";});
+        }
+        private Edge R72SelectProjectedCapIfNeeded(int ownIndex,AfjSheetSliceMetadata meta,Face2 face,double[][] polygon,double radius,
             double[][] reviewedPolygon,double finiteSkinCap,double currentBodyCap,out bool requiresFiniteCapClosure)
         {
             requiresFiniteCapClosure=false;
@@ -7221,7 +7612,7 @@ namespace ADDIN.Commands.AutoFrameJoint
             Need(Math.Abs(AfjParametricRules.Dot(axis,u))<1e-8,"R72 actual strip ordinate must be transverse to Frame axis");
             var low=polygon.OrderBy(p=>AfjParametricRules.Dot(p,u)).Take(2).OrderBy(p=>AfjParametricRules.Dot(p,axis)).ToArray();
             var high=polygon.OrderByDescending(p=>AfjParametricRules.Dot(p,u)).Take(2).OrderBy(p=>AfjParametricRules.Dot(p,axis)).ToArray();
-            var p0=low[1];var p1=high[1];double extension=meta.ApiThickness+radius+AfjManufacturingConventions.SheetCutOverrun;
+            var p0=low[1];var p1=high[1];double extension=R59TransverseBendExtension(ownIndex,face,meta.UnitAxisNative,meta.ApiThickness,radius);
             var raw=face.GetEdges() as Array;Need(raw!=null&&raw.Length<=64,"R72 bounded actual projected cap edge inventory required");var edges=raw.Cast<object>().OfType<Edge>().ToArray();
             var legacy=edges.Where(edge=>R59ExtendedCapSupports(edge,p0,p1,axis,extension)).ToArray();if(legacy.Length==1)return null;Need(legacy.Length==0,"R72 existing native cap is ambiguous");
             Need(!meta.MeasuredTerminalFreeEnd,"UNVERIFIED_PROJECTED_CAP_TERMINAL_FREE_END: separate native Pierce direction qualification required");
@@ -7348,7 +7739,10 @@ namespace ADDIN.Commands.AutoFrameJoint
             int createdId=R60CreateCutInAssemblyContext(step,owned,reverse,normalCut,optimizeGeometry,phase);
             var cut=Find(part,createdId);
             Need(cut!=null,"R60 registered native Cut cannot be reacquired after EditAssembly");
-            cut.Name = owned.IntendedName + "_Cut";
+            string skPrefix = Prefix + "_Sk";
+            cut.Name = owned.IntendedName.StartsWith(skPrefix, StringComparison.Ordinal)
+                ? Prefix + "_Cut" + owned.IntendedName.Substring(skPrefix.Length)
+                : owned.IntendedName + "_Cut";
             Journal.CaptureNativeCutFoldedProfileInvalidations(part,factoryCheckpoint,cut);
             ConfirmClosed(part,cut,step.Operation.EvidenceId + ":CUT");
             var section=step.Part==(Preview.CoverA?0:1)?Intent.Winner:Intent.Loser;
@@ -7601,6 +7995,7 @@ namespace ADDIN.Commands.AutoFrameJoint
             Journal.VerifyAcceptedOriginalFoldedProfiles();
             Need(Same(App.ActiveDoc, Assembly) && Same(((AssemblyDoc)Assembly).GetEditTarget(), Assembly) &&
                 Assembly.GetActiveSketch2() == null, "Restore Assembly context before committing");
+            Journal.CopyBaselineSketchWarningsTo(Report.BaselineSketchWarnings);
             Committed = true; Log("COMMITTED_NO_SAVE");
         }
         internal AfjUOwnedFeatureJournal.RollbackReport Rollback()
@@ -7655,6 +8050,9 @@ namespace ADDIN.Commands.AutoFrameJoint
             internal Datum MatingAxialPointSourceDatum;
             internal double[] MatingExtendedSourcePointWorld;
             internal Datum MatingPierceAxisDatum;
+            internal bool HeightPierceRequired;
+            internal double[] HeightPiercePointWorld;
+            internal double[] HeightPierceSeedSketch;
             internal double HeightSheetThickness;
             internal double[] HeightSourceSeedSketch;
             internal double[] MatingSheetOffsetEndWorld;
@@ -8044,16 +8442,16 @@ namespace ADDIN.Commands.AutoFrameJoint
         }
         private string IntendedName(string role)
         {
-            if(role!=null&&role.StartsWith("SHEET_SLICE:",StringComparison.Ordinal))return _prefix+"_Sheet";
-            if(role!=null&&role.StartsWith("MEASURED_PLANE_BASIS:",StringComparison.Ordinal))return _prefix+"_PlaneBasisGuide";
-            if(role!=null&&role.StartsWith("MEASURED_MIDPOINT:",StringComparison.Ordinal))return _prefix+"_MidpointGuide";
-            if(role!=null&&role.StartsWith("MEASURED_MITER:",StringComparison.Ordinal))return _prefix+"_MiterGuide";
+            if(role!=null&&role.StartsWith("SHEET_SLICE:",StringComparison.Ordinal))return _prefix;
+            if(role!=null&&role.StartsWith("MEASURED_PLANE_BASIS:",StringComparison.Ordinal))return _prefix;
+            if(role!=null&&role.StartsWith("MEASURED_MIDPOINT:",StringComparison.Ordinal))return _prefix;
+            if(role!=null&&role.StartsWith("MEASURED_MITER:",StringComparison.Ordinal))return _prefix;
             switch(role)
             {
                 case "U_RULE:COVER_WEB_WALL":return _prefix+"_Cover";
                 case "U_RULE:LOSER_STEPPED_WEB_WALL_RETURN":return _prefix+"_Loser";
-                case "U_RULE:NORMAL_BEND_CAP":return _prefix+"_ShortRelief";
-                case "U_RULE:FAR_BEND_CLEARANCE":return _prefix+"_LongFarRelief";
+                case "U_RULE:NORMAL_BEND_CAP":return _prefix+"_Relief1";
+                case "U_RULE:FAR_BEND_CLEARANCE":return _prefix+"_Relief2";
                 default:throw new InvalidOperationException("UNVERIFIED_RULE: unknown Sketch intent role");
             }
         }
@@ -8175,7 +8573,11 @@ namespace ADDIN.Commands.AutoFrameJoint
                 "closed native Sketch confirmation requires restored Assembly context");
             // This is the fresh Part-context Feature reacquired after closing and
             // leaving EditPart. An early Assembly-context token is provisional.
-            if(_confirmClosed!=null)_confirmClosed(part,native,role);
+            if(_confirmClosed!=null)
+            {
+                try{_confirmClosed(part,native,role);}
+                catch{owned.ClosedOwnerVerified=false;throw;}
+            }
             ValidateTransactionHistory();
         }
         private ReacquiredBatch Reacquire(Feature originalAssemblyFeature,SketchSegment[] aliases,double[][] starts,double[][] ends,bool[] construction,SketchReport result)
@@ -8302,6 +8704,7 @@ namespace ADDIN.Commands.AutoFrameJoint
             internal bool RequireCoupledNormalPierce;
             internal int MeasuredPeerPlaneBasisGuideFeatureId=-1;
             internal string MeasuredPeerPlaneBasisEvidenceId;
+            internal int[] MeasuredPeerHeightPlaneBasisGuideFeatureIds;
             // A finite pair of Edge Pierces defines the plane intersection
             // line. Only an independently qualified geometric interval may
             // place the child foot beyond the finite construction span.
@@ -8316,7 +8719,7 @@ namespace ADDIN.Commands.AutoFrameJoint
             internal Vertex CapAxialVertexNative;
             internal double[] CapAxialVertexWorld;
             internal Face2 CapAxialVertexOwner;
-            internal bool MeasuredTerminalFreeEnd;
+            internal bool MeasuredTerminalFreeEnd,MeasuredTerminalButt;
             internal double[] MeasuredFreeEndWorld,MeasuredFreeEndNormalWorld;
             internal bool MeasuredTerminalInherited;
             internal int MeasuredTerminalAnchorStripIndex=-1;
@@ -8325,6 +8728,9 @@ namespace ADDIN.Commands.AutoFrameJoint
             internal int MeasuredMiterGuideFeatureId=-1;
             internal int MeasuredMidpointGuideFeatureId=-1;
             internal double[] MeasuredMidpointWorld;
+            internal int MeasuredMiterSplitGuideFeatureId=-1;
+            internal double[] MeasuredMiterSplitWorld;
+            internal bool MeasuredUnequalWidthButtClosure;
             internal double[] MeasuredMiterNearWorld,MeasuredMiterFarWorld;
             internal bool TerminalOverhangTrim;
             internal int TerminalAnchorStripIndex=-1;
@@ -8395,7 +8801,7 @@ namespace ADDIN.Commands.AutoFrameJoint
         }
         private static bool R72ExactMidpointDefinition(ISldWorks app,Datum datum,object entity)
         {
-            if(datum==null||datum.Kind!="R72_NATIVE_FULLY_CONSTRAINED_OWNED_MIDPOINT_POINT"||!(entity is SketchPoint)||!(datum.Native is SketchPoint))return false;
+            if(datum==null||(datum.Kind!="R72_NATIVE_FULLY_CONSTRAINED_OWNED_MIDPOINT_POINT"&&datum.Kind!="R71_NATIVE_FULLY_CONSTRAINED_OWNED_MITER_SPLIT_POINT")||!(entity is SketchPoint)||!(datum.Native is SketchPoint))return false;
             var part=datum.Component.GetModelDoc2() as ModelDoc2;var model=app.ActiveDoc as ModelDoc2;
             if(part==null||model==null)return false;
             var actual=(model.Extension.GetCorresponding2(entity) as SketchPoint)??(part.Extension.GetCorresponding2(entity) as SketchPoint)??(SketchPoint)entity;
@@ -8499,9 +8905,49 @@ namespace ADDIN.Commands.AutoFrameJoint
                     Norm(Sub(footDelta,Mul(mateAxis,Dot(footDelta,mateAxis))))>1e-8)continue;
                 candidates.Add(Tuple.Create(segment,hit,fraction));
             }
-            Need(candidates.Count==1,"UNVERIFIED_R71_TERMINAL_FINITE_BASE_PROFILE_PIERCE matches="+candidates.Count+
+            // When the actual mating skin is the opposite (+t) skin of a formed
+            // sheet, the original 2D base profile lies on the paired zero-skin
+            // plane at exact distance +-r.PeerThickness from matePlane. Admit
+            // that paired-skin Pierce with its exact projected thickness offset
+            // t / |dot(frameAxis, mateNormal)| when no zero-skin match exists.
+            var offsetCandidates=new List<Tuple<SketchSegment,double[],double,double,double[]>>();
+            var frameAxis=Unit(r.FrameAxisWorld);
+            double projectedNormalLength=Math.Abs(Dot(frameAxis,mateNormal));
+            if(candidates.Count==0&&r.PeerThickness>1e-9&&projectedNormalLength>1e-5)
+            {
+                double expectedProjectedThickness=r.PeerThickness/projectedNormalLength;
+                foreach(SketchSegment segment in segments.Cast<object>().OfType<SketchSegment>())
+                {
+                    if(segment.ConstructionGeometry||!(segment is SketchLine))continue;
+                    var av=SegmentStart(segment);var bv=SegmentEnd(segment);
+                    var a=World(_app,Point(_app,new[]{av.X,av.Y,av.Z},inverse),r.PeerComponent);
+                    var b=World(_app,Point(_app,new[]{bv.X,bv.Y,bv.Z},inverse),r.PeerComponent);var delta=Sub(b,a);
+                    if(Norm(delta)<1e-9)continue;
+                    double da=Dot(Sub(a,matePoint),mateNormal),db=Dot(Sub(b,matePoint),mateNormal);
+                    if(Math.Abs(da-db)>1e-8||Math.Abs(Math.Abs(da)-r.PeerThickness)>1e-8)continue;
+                    double den=Dot(delta,ownNormal);if(Math.Abs(den)<1e-10)continue;
+                    double fraction=Dot(Sub(ownPoint,a),ownNormal)/den;
+                    double extension=Math.Max(0,Math.Max(-fraction,fraction-1))*Norm(delta);
+                    double allowedExtension=r.MeasuredTerminalEntryVerified?r.Thickness+r.ApiBendRadius+AfjManufacturingConventions.SheetCutOverrun:0;
+                    if(extension>allowedExtension+1e-8)continue;
+                    var hit=Add(a,Mul(delta,fraction));
+                    if(Math.Abs(Dot(Sub(hit,ownPoint),ownNormal))>1e-8||Math.Abs(Dot(Sub(hit,matePoint),mateNormal)-da)>1e-8)continue;
+                    var footToHit=Sub(hit,r.GapGuideEndWorld);
+                    var perpOffset=Sub(footToHit,Mul(mateAxis,Dot(footToHit,mateAxis)));
+                    if(Math.Abs(Norm(perpOffset)-expectedProjectedThickness)>1e-8||
+                        Math.Abs(Dot(perpOffset,ownNormal))>1e-8||
+                        Math.Abs(Dot(perpOffset,mateNormal)-da)>1e-8||
+                        Math.Abs(Math.Abs(Dot(Unit(perpOffset),frameAxis))-1)>1e-7)continue;
+                    offsetCandidates.Add(Tuple.Create(segment,hit,fraction,expectedProjectedThickness,Add(r.GapGuideEndWorld,perpOffset)));
+                }
+            }
+            bool usingPairedOffset=candidates.Count==0&&offsetCandidates.Count==1;
+            Need(candidates.Count==1||usingPairedOffset,"UNVERIFIED_R71_TERMINAL_FINITE_BASE_PROFILE_PIERCE matches="+(usingPairedOffset?1:candidates.Count)+
                 "; only verified terminal entry within measured t+R+overrun may extend the original supporting line");
-            var chosen=candidates[0];var context=r.PeerComponent.GetCorresponding(chosen.Item1);
+            var chosen=usingPairedOffset
+                ? Tuple.Create(offsetCandidates[0].Item1,offsetCandidates[0].Item2,offsetCandidates[0].Item3)
+                : candidates[0];
+            var context=r.PeerComponent.GetCorresponding(chosen.Item1);
             Need(context is SketchSegment,"R71 exact original terminal profile segment occurrence unavailable");
             byte[] token=part.Extension.GetPersistReference3(chosen.Item1) as byte[];
             Need(token!=null&&token.Length>0,"R71 actual original terminal source segment has no persistent identity");
@@ -8520,9 +8966,13 @@ namespace ADDIN.Commands.AutoFrameJoint
             }
             Need(axis!=null,"R71 terminal single Pierce lacks an actual finite mating-sheet longitudinal axis Edge");
             var datum=new Datum{Component=r.PeerComponent,Native=chosen.Item1,Context=context,OwnerFeatureId=sources[0].GetID(),
-                Role="R71_TERMINAL_ACTUAL_ORIGINAL_BASE_PROFILE_SEGMENT_PIERCE",Kind="R71_FINITE_ORIGINAL_SKETCH_SEGMENT_PIERCE",
+                Role=usingPairedOffset?"R71_TERMINAL_PAIRED_THICKNESS_ORIGINAL_BASE_PROFILE_SEGMENT_PIERCE":"R71_TERMINAL_ACTUAL_ORIGINAL_BASE_PROFILE_SEGMENT_PIERCE",
+                Kind="R71_FINITE_ORIGINAL_SKETCH_SEGMENT_PIERCE",
                 SeedWorld=chosen.Item2,SeedOnFiniteTrim=chosen.Item3>=0&&chosen.Item3<=1,ClosestDistance=0,MatingPierceRequired=true,MatingSingleProfilePierce=true,
-                MatingPiercePointWorld=chosen.Item2,MatingPierceAxisDatum=axis};
+                MatingPiercePointWorld=chosen.Item2,MatingPierceAxisDatum=axis,
+                MatingProjectedThickness=usingPairedOffset,
+                MatingSheetOffsetDistance=usingPairedOffset?offsetCandidates[0].Item4:0,
+                MatingSheetOffsetEndWorld=usingPairedOffset?offsetCandidates[0].Item5:null};
             if(chosen.Item3<0||chosen.Item3>1)
             {
                 var sourcePoint=chosen.Item3>1?SegmentEnd(chosen.Item1):SegmentStart(chosen.Item1);
@@ -8536,7 +8986,63 @@ namespace ADDIN.Commands.AutoFrameJoint
             }
             Trace.WriteLine("[AFJ-R71] TERMINAL_NATIVE_SINGLE_PROFILE_PIERCE_SOURCE original_profile_feature="+sources[0].GetID()+
                 " actual_source_line_parameter="+chosen.Item3.ToString("R",CultureInfo.InvariantCulture)+" bounded_terminal_entry_extension_verified="+r.MeasuredTerminalEntryVerified+" persistent_identity_verified=True"+
-                " source_segment_wholly_on_mating_zero_skin=True own_face_plane_intersection=True axis_edge_length_m="+bestLength.ToString("R",CultureInfo.InvariantCulture));
+                " source_segment_wholly_on_mating_zero_skin="+(!usingPairedOffset)+
+                " paired_sheet_thickness_offset_m="+(usingPairedOffset?r.PeerThickness.ToString("R",CultureInfo.InvariantCulture):"0")+
+                " projected_thickness_m="+(usingPairedOffset?offsetCandidates[0].Item4.ToString("R",CultureInfo.InvariantCulture):"0")+
+                " own_face_plane_intersection=True axis_edge_length_m="+bestLength.ToString("R",CultureInfo.InvariantCulture));
+            return datum;
+        }
+        private Datum R77TerminalButtAxialDatum(WallSheetSliceRecipe r)
+        {
+            Need(r.MeasuredTerminalButt&&r.MeasuredTerminalFreeEnd&&!r.RequireCoupledNormalPierce&&
+                r.LocalSeamGap==AfjManufacturingConventions.AssemblyFitGap&&r.MeasuredFreeEndWorld!=null&&r.MeasuredFreeEndNormalWorld!=null,
+                "R77 terminal BUTT requires the explicit losing-only exact free-end plane and native gap");
+            var part=r.PeerComponent.GetModelDoc2() as ModelDoc2;var body=AfjNativeCutCommit.CurrentBody(part);
+            Need(body!=null&&!body.IsTemporaryBody()&&body.IsSheetMetal(),"R77 terminal BUTT datum requires the actual live winning sheet solid");
+            var boundary=Unit(r.MeasuredFreeEndNormalWorld);var point=r.MeasuredFreeEndWorld;var axis=Unit(r.FrameAxisWorld);
+            var own=R59Plane(_app,r.OwnComponent,r.OwnSupportFace);var peer=R59Plane(_app,r.PeerComponent,r.PeerSupportFace);
+            Need(Math.Abs(Dot(axis,boundary))>.999999&&Math.Abs(Dot(own.Take(3).ToArray(),peer.Take(3).ToArray()))>.999999&&
+                Math.Abs(Dot(boundary,own.Take(3).ToArray()))<1e-8,
+                "R77 terminal BUTT needs coplanar material skins and a physical free-end plane transverse to the losing axis");
+            var supportOwner=r.PeerSupportFace.GetFeature() as Feature;
+            Need(supportOwner!=null,"R77 terminal BUTT winning support lost its original modeling owner");
+            RequireOriginalDatum(r.PeerComponent,supportOwner.GetID());
+            var raw=body.GetFaces() as Array;Need(raw!=null&&raw.Length<=50000,"R77 bounded live winning Face inventory unavailable");
+            var choices=new List<Tuple<Face2,Edge,Vertex,double[]>>();
+            foreach(var face in raw.Cast<object>().OfType<Face2>())
+            {
+                // This is the reacquired LIVE winning Body inventory. Cylinders
+                // and other curved Bend faces are valid Body members but cannot
+                // be the terminal end-plane candidate; do not pass them to the
+                // strict planar-skin validator used for a selected authority.
+                var surface=face.GetSurface() as Surface;
+                if(surface==null||!surface.IsPlane())continue;
+                var plane=R59Plane(_app,r.PeerComponent,face);
+                if(Math.Abs(Dot(Unit(plane.Take(3).ToArray()),boundary))<.999999||
+                    Math.Abs(Dot(Sub(plane.Skip(3).ToArray(),point),boundary))>1e-8)continue;
+                var owner=face.GetFeature() as Feature;
+                if(owner==null||owner.GetID()!=supportOwner.GetID()||!Same(_app,owner,supportOwner))continue;
+                var edges=face.GetEdges() as Array;Need(edges!=null&&edges.Length<=128,"R77 live terminal end Face edge inventory unavailable");
+                foreach(var edge in edges.Cast<object>().OfType<Edge>())
+                {
+                    var curve=edge.GetCurve() as Curve;if(curve==null||!curve.IsLine())continue;
+                    var adjacent=edge.GetTwoAdjacentFaces2() as Array;
+                    if(adjacent==null||!adjacent.Cast<object>().OfType<Face2>().Any(f=>Same(_app,f,r.PeerSupportFace)))continue;
+                    var av=edge.GetStartVertex() as Vertex;var bv=edge.GetEndVertex() as Vertex;if(av==null||bv==null)continue;
+                    var a=R59VertexWorld(_app,r.PeerComponent,av);var b=R59VertexWorld(_app,r.PeerComponent,bv);var d=Sub(b,a);
+                    if(Norm(d)<1e-7||Math.Abs(Dot(Unit(d),R71MeasuredContactSeamDirection(r)))<.999999||
+                        Math.Abs(Dot(Sub(a,point),boundary))>1e-8||Math.Abs(Dot(Sub(b,point),boundary))>1e-8)continue;
+                    choices.Add(Tuple.Create(face,edge,av,a));
+                }
+            }
+            Need(choices.Count==1,"R77 terminal BUTT needs one exact live original-owner free-end Face/broad-skin longitudinal edge");
+            var chosen=choices[0];var datum=R59Datum(r.PeerComponent,chosen.Item3,chosen.Item1,chosen.Item4,
+                "R77_ACTUAL_WINNING_TERMINAL_FREE_END_VERTEX_AXIAL_ORDINATE_ONLY");
+            Need(Math.Abs(Dot(Sub(datum.SeedWorld,point),axis))<1e-8,
+                "R77 winning native free-end Vertex no longer supplies the exact independently reviewed axial station");
+            datum.MatingAxialPointRelation=true;datum.MatingSheetOffsetDistance=0;
+            Trace.WriteLine("[AFJ-R77] TERMINAL_BUTT_NATIVE_AXIAL_SOURCE live_part_body=True temporary_face=False original_support_owner=True"+
+                " actual_shared_free_longitudinal_edge=True native_vertex=True axial_coordinate_only=True coupled_pierce=False full3_and_normal_blind_parity=REQUIRED");
             return datum;
         }
         private Datum R71TerminalFreeEdgeDatum(WallSheetSliceRecipe r)
@@ -8575,7 +9081,7 @@ namespace ADDIN.Commands.AutoFrameJoint
         {
             station=Double.NaN;
             if(!r.MeasuredFinitePlaneBasisExtension)return false;
-            Need(r.MeasuredFiniteCell&&r.RequireCoupledNormalPierce&&
+            Need(r.MeasuredFiniteCell&&
                 r.MeasuredPlaneBasisOriginWorld!=null&&r.MeasuredPlaneBasisOriginWorld.Length==3&&
                 r.MeasuredPlaneBasisTransverseWorld!=null&&r.MeasuredPlaneBasisTransverseWorld.Length==3&&
                 r.MeasuredPlaneBasisOriginWorld.Concat(r.MeasuredPlaneBasisTransverseWorld).All(AfjTemporaryBoolean.Finite)&&
@@ -8724,6 +9230,12 @@ namespace ADDIN.Commands.AutoFrameJoint
         }
         private double[] R71WallMatingPlane(WallSheetSliceRecipe r)
         {
+            if(r.MeasuredUnequalWidthButtClosure)
+            {
+                Need(r.MeasuredMiterSplitGuideFeatureId>=0&&r.MeasuredMiterSplitWorld!=null&&r.FrameAxisWorld!=null,
+                    "Unequal-width butt closure plane requires its exact owned miter guide tangency corner");
+                return Unit(r.FrameAxisWorld).Concat(r.MeasuredMiterSplitWorld).ToArray();
+            }
             if(r.MeasuredTerminalFreeEnd)
             {
                 Need(r.MeasuredFreeEndNormalWorld!=null&&r.MeasuredFreeEndWorld!=null&&!r.TerminalOverhangTrim,
@@ -8805,6 +9317,7 @@ namespace ADDIN.Commands.AutoFrameJoint
             var matingPlane=R59Plane(_app,r.PeerComponent,r.PeerSupportFace);var matingNormal=Unit(matingPlane.Take(3).ToArray());var matingOrigin=matingPlane.Skip(3).ToArray();
             var capDirection=R71MeasuredContactSeamDirection(r);
             var raw=source.GetSketchSegments() as Array;Need(raw!=null&&raw.Length<256,"R59 bounded original profile segment inventory unavailable");
+            double certifiedFootStation;bool certifiedFoot=R75FinitePlaneBasisFootAllowed(r,out certifiedFootStation);
             foreach(SketchSegment segment in raw.Cast<object>().OfType<SketchSegment>())
             {
                 if(segment.ConstructionGeometry||!(segment is SketchLine))continue;
@@ -8814,9 +9327,10 @@ namespace ADDIN.Commands.AutoFrameJoint
                 var delta=Sub(wb,wa);if(Norm(delta)<1e-9||Math.Abs(Math.Abs(Dot(Unit(delta),capDirection))-1)>1e-7)continue;
                 var pa=Sub(wa,Mul(ownNormal,Dot(Sub(wa,ownOrigin),ownNormal)));var pb=Sub(wb,Mul(ownNormal,Dot(Sub(wb,ownOrigin),ownNormal)));var projected=Sub(pb,pa);double length2=Dot(projected,projected);if(length2<1e-18)continue;
                 double along=Dot(Sub(r.GapGuideEndWorld,pa),projected)/length2;
-                if(along<-1e-8||along>1+1e-8||Norm(Sub(Add(pa,Mul(projected,along)),r.GapGuideEndWorld))>1e-8)continue;
+                bool outsideFiniteSpan=along<-1e-8||along>1+1e-8;
+                if((outsideFiniteSpan&&!certifiedFoot)||Norm(Sub(Add(pa,Mul(projected,along)),r.GapGuideEndWorld))>1e-8)continue;
                 var context=r.PeerComponent.GetCorresponding(segment);Need(context is SketchSegment,"R59 original profile line occurrence correspondence unavailable");
-                Trace.WriteLine("[AFJ-R59] STABLE_MATING_PROFILE_SOURCE actual_original_profile_feature="+sourceFeatures[0].GetID()+" actual_same_measured_skin_plane=true finite_source_range=true finite_live_edge_authority_retained=true");
+                Trace.WriteLine("[AFJ-R59] STABLE_MATING_PROFILE_SOURCE actual_original_profile_feature="+sourceFeatures[0].GetID()+" actual_same_measured_skin_plane=true finite_source_range="+(!outsideFiniteSpan)+" certified_plane_basis_extension="+(outsideFiniteSpan&&certifiedFoot)+" finite_live_edge_authority_retained=true");
                 return new Datum{Component=r.PeerComponent,Native=segment,Context=context,OwnerFeatureId=sourceFeatures[0].GetID(),Role="ORIGINAL_BASE_PROFILE_LINE_ON_ACTUAL_MATING_SKIN",Kind="VERIFIED_BASE_PROFILE_NATIVE_SKETCH_SEGMENT",SeedWorld=r.PeerSupportPointWorld,SeedOnFiniteTrim=true};
             }
             // The original profile may describe only the outer side of a
@@ -8862,7 +9376,8 @@ namespace ADDIN.Commands.AutoFrameJoint
                 var delta=Sub(wb,wa);if(Norm(delta)<1e-9||Math.Abs(Math.Abs(Dot(Unit(delta),capDirection))-1)>1e-7)continue;
                 var pa=Sub(wa,Mul(ownNormal,Dot(Sub(wa,ownOrigin),ownNormal)));var pb=Sub(wb,Mul(ownNormal,Dot(Sub(wb,ownOrigin),ownNormal)));var projected=Sub(pb,pa);double length2=Dot(projected,projected);if(length2<1e-18)continue;
                 double along=Dot(Sub(r.GapGuideEndWorld,pa),projected)/length2;
-                if(along<-1e-8||along>1+1e-8)
+                bool outsideFiniteSpan=along<-1e-8||along>1+1e-8;
+                if(outsideFiniteSpan&&!certifiedFoot)
                 {
                     Trace.WriteLine("[AFJ-R59] STABLE_OFFSET_RANGE_REJECT along="+along.ToString("R",CultureInfo.InvariantCulture)+" source_length="+Math.Sqrt(length2).ToString("R",CultureInfo.InvariantCulture)+" a="+String.Join(",",wa.Select(v=>v.ToString("R",CultureInfo.InvariantCulture)))+" b="+String.Join(",",wb.Select(v=>v.ToString("R",CultureInfo.InvariantCulture)))+" foot="+String.Join(",",r.GapGuideEndWorld.Select(v=>v.ToString("R",CultureInfo.InvariantCulture)))+" skin_distance="+da.ToString("R",CultureInfo.InvariantCulture));
                     continue;
@@ -8871,7 +9386,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                 if(Math.Abs(Norm(offset)-r.PeerThickness)>1e-8||Math.Abs(Dot(Unit(offset),capDirection))>1e-7||
                     Math.Abs(Math.Abs(Dot(Unit(offset),matingNormal))-1)>1e-7)continue;
                 var context=r.PeerComponent.GetCorresponding(segment);Need(context is SketchSegment,"R59 original paired-profile line occurrence unavailable");
-                Trace.WriteLine("[AFJ-R59] STABLE_MATING_THICKNESS_SOURCE original_profile_feature="+sourceFeatures[0].GetID()+" finite_source_range=true actual_paired_skin_offset_m="+r.PeerThickness.ToString("R",CultureInfo.InvariantCulture)+" parameter_meaning=SHEET_THICKNESS_NOT_ASSEMBLY_GAP");
+                Trace.WriteLine("[AFJ-R59] STABLE_MATING_THICKNESS_SOURCE original_profile_feature="+sourceFeatures[0].GetID()+" finite_source_range="+(!outsideFiniteSpan)+" certified_plane_basis_extension="+(outsideFiniteSpan&&certifiedFoot)+" actual_paired_skin_offset_m="+r.PeerThickness.ToString("R",CultureInfo.InvariantCulture)+" parameter_meaning=SHEET_THICKNESS_NOT_ASSEMBLY_GAP");
                 return new Datum{Component=r.PeerComponent,Native=segment,Context=context,OwnerFeatureId=sourceFeatures[0].GetID(),Role="ORIGINAL_BASE_PROFILE_WITH_VERIFIED_PAIRED_SHEET_THICKNESS",Kind="VERIFIED_BASE_PROFILE_NATIVE_SKETCH_SEGMENT",SeedWorld=r.PeerSupportPointWorld,SeedOnFiniteTrim=true,MatingSheetOffsetDistance=r.PeerThickness,MatingSheetOffsetEndWorld=end};
             }
             // A vertical original-profile line can collapse when projected on
@@ -8955,8 +9470,45 @@ namespace ADDIN.Commands.AutoFrameJoint
             return picked[0];
         }
 
+        private Datum R71OwnedMiterSplitAxialDatum(WallSheetSliceRecipe r)
+        {
+            Need(r.MeasuredUnequalWidthButtClosure&&r.MeasuredMiterSplitGuideFeatureId>=0&&r.MeasuredMiterSplitWorld!=null&&
+                r.MeasuredMiterSplitWorld.Length==3&&r.MeasuredMiterSplitWorld.All(AfjTemporaryBoolean.Finite),
+                "R71 unequal-width butt closure requires its exact owned miter guide tangency corner");
+            Need(OriginalIds(_longPart).Contains(r.MeasuredMiterSplitGuideFeatureId),
+                "R71 unequal-width butt closure guide is not in the caller's exact pre-child history");
+            var feature=FindFeature(_longPart,r.MeasuredMiterSplitGuideFeatureId);
+            var guide=feature==null?null:feature.GetSpecificFeature2() as Sketch;
+            Need(feature!=null&&feature.Name.StartsWith("AFJ_",StringComparison.Ordinal)&&guide!=null&&!guide.Is3D()&&
+                guide.GetConstrainedStatus()==(int)swConstrainedStatus_e.swFullyConstrained&&
+                guide.RelationManager.GetRelationsCount((int)swSketchRelationFilterType_e.swDangling)==0&&
+                guide.RelationManager.GetRelationsCount((int)swSketchRelationFilterType_e.swOverDefining)==0&&
+                feature.GetFirstDisplayDimension()==null,
+                "R71 unequal-width butt closure source is not a closed native zero-dim fully constrained 2D guide");
+            var sourceInverse=guide.ModelToSketchTransform.Inverse() as MathTransform;
+            Need(sourceInverse!=null,"R71 unequal-width butt closure guide inverse unavailable");
+            Func<SketchPoint,double[]> world=p=>World(_app,Point(_app,new[]{p.X,p.Y,p.Z},sourceInverse),r.OwnComponent);
+            var rawPoints=guide.GetSketchPoints2() as Array;
+            Need(rawPoints!=null&&rawPoints.Length<=32,"R71 bounded unequal-width butt closure point inventory unavailable");
+            var hits=rawPoints.Cast<object>().OfType<SketchPoint>()
+                .Where(p=>Norm(Sub(world(p),r.MeasuredMiterSplitWorld))<1e-8)
+                .GroupBy(PointId).Select(g=>g.First()).ToArray();
+            Need(hits.Length>=1,"R71 owned miter guide lacks its exact native inner miter tangency vertex");
+            var splitPt=hits[0];
+            var actualWorld=world(splitPt);
+            splitPt=(_model.Extension.GetCorresponding2(splitPt) as SketchPoint)??(_longPart.Extension.GetCorresponding2(splitPt) as SketchPoint)??splitPt;
+            var context=r.OwnComponent.GetCorresponding(splitPt);
+            Need(context is SketchPoint,"R71 unequal-width butt closure occurrence point correspondence unavailable");
+            Trace.WriteLine("[AFJ-R71] OWNED_UNEQUAL_WIDTH_BUTT_AXIAL_DATUM guide="+feature.GetID()+" point="+PointId(splitPt)+
+                " axial_ordinate_only=True copied_dimension=False");
+            return new Datum{Component=r.OwnComponent,Native=splitPt,Context=context,OwnerFeatureId=feature.GetID(),
+                Role="R71_OWNED_UNEQUAL_WIDTH_BUTT_AXIAL_ORDINATE",Kind="R71_NATIVE_FULLY_CONSTRAINED_OWNED_MITER_SPLIT_POINT",
+                PlaneWorld=R71WallMatingPlane(r),SeedWorld=actualWorld,SeedOnFiniteTrim=true,MatingAxialPointRelation=true};
+        }
         private Datum R59MatingFiniteEdgeDatum(WallSheetSliceRecipe r)
         {
+            if(r.MeasuredUnequalWidthButtClosure)return R71OwnedMiterSplitAxialDatum(r);
+            if(r.MeasuredTerminalButt)return R77TerminalButtAxialDatum(r);
             if(r.MeasuredTerminalFreeEnd)return R71TerminalFreeEdgeDatum(r);
             if(r.MeasuredMiterGuideFeatureId>=0)return R71OwnedMiterDatum(r);
             if(r.MeasuredFiniteCell||r.RequireCoupledNormalPierce&&r.MeasuredTerminalEntryVerified)
@@ -8971,6 +9523,18 @@ namespace ADDIN.Commands.AutoFrameJoint
                     R59Datum(r.PeerComponent,r.PeerSupportFace,r.PeerSupportFace,r.PeerSupportPointWorld,
                         "MEASURED_FINITE_MATING_PLANE_FOR_ORIGINAL_PROFILE_AXIAL_ORDINATE");
                     Trace.WriteLine("[AFJ-R71] MEASURED_ORTHOGONAL_MATING_AXIAL_SOURCE finite_actual_skin_witness=True whole_original_0_t_profile_required=True no_stock_edge_extrapolation=True");
+                    return R59StableBaseProfileMatingDatum(r,null);
+                }
+                if(Math.Abs(Dot(ownNormal,mateNormal))<1e-8&&r.MateAxisWorld!=null&&r.MateAxisWorld.Length==3&&
+                    Math.Abs(Math.Abs(Dot(Unit(r.MateAxisWorld),ownNormal))-1)<1e-7)
+                {
+                    // Own plane is perpendicular to the mating plane and parallel
+                    // to the peer extrusion profile plane. The immutable original
+                    // base-profile line directly defines the exact mating seam
+                    // intersection without mutable cross-part B-rep edge Pierces.
+                    R59Datum(r.PeerComponent,r.PeerSupportFace,r.PeerSupportFace,r.PeerSupportPointWorld,
+                        "MEASURED_FINITE_MATING_PLANE_FOR_PARALLEL_BASE_PROFILE_LINE");
+                    Trace.WriteLine("[AFJ-R71] MEASURED_ORTHOGONAL_PARALLEL_PROFILE_SOURCE finite_actual_skin_witness=True immutable_base_profile_line_required=True no_mutable_edge_pierce=True");
                     return R59StableBaseProfileMatingDatum(r,null);
                 }
             }
@@ -9033,6 +9597,89 @@ namespace ADDIN.Commands.AutoFrameJoint
             Trace.WriteLine("[AFJ-R59] MATING_EDGE_PROJECTION exact_mating_face=true finite_range=true offset_m="+bestOffset.ToString("R",CultureInfo.InvariantCulture));
             var finite=R59Datum(r.PeerComponent,selected,r.PeerSupportFace,selectedWitness,"MATING_FACE_FINITE_EDGE_PROJECTED_TO_OWN_SKIN");return R59StableBaseProfileMatingDatum(r,finite);
         }
+        // Exact live-B-rep transverse bend tangency setback for a planar sheet skin.
+        // For a 90-degree bend this reduces identically to t + R + SheetCutOverrun;
+        // for an acute interior bend (turn angle phi > 90 deg) the true outer-skin
+        // tangency setback is (t + R) * tan(phi / 2) + SheetCutOverrun, and on an
+        // inner-skin bend the opposite-skin projection is R * tan(phi / 2) + t / sin(phi).
+        internal static double R59CertifiedTransverseBendExtension(ISldWorks app,Face2 ownSupportFace,double[] nativeAxis,double thickness,double apiBendRadius,Func<Face2,bool> isOriginalFace=null)
+        {
+            double baseSetback=thickness+apiBendRadius;
+            double baseExtension=baseSetback+AfjManufacturingConventions.SheetCutOverrun;
+            if(app==null||ownSupportFace==null||nativeAxis==null||nativeAxis.Length!=3||!AfjTemporaryBoolean.Finite(baseExtension)||baseExtension<=0)return baseExtension;
+            var axis=Unit(nativeAxis);
+            var ownSurface=ownSupportFace.GetSurface() as Surface;if(ownSurface==null||!ownSurface.IsPlane())return baseExtension;
+            var ownPlane=ownSurface.PlaneParams as double[];if(ownPlane==null||ownPlane.Length<6||ownPlane.Any(v=>!AfjTemporaryBoolean.Finite(v)))return baseExtension;
+            var ownNormal=Unit(ownPlane.Take(3).ToArray());
+            var edges=ownSupportFace.GetEdges() as Array;if(edges==null||edges.Length>256)return baseExtension;
+            double maxSetback=baseSetback,maxAngle=0;
+            const double minPhi=15d*Math.PI/180d,maxPhi=165d*Math.PI/180d;
+            foreach(Edge edge in edges.Cast<object>().OfType<Edge>())
+            {
+                var curve=edge.GetCurve() as Curve;if(curve==null||!curve.IsLine())continue;
+                var av=edge.GetStartVertex() as Vertex;var bv=edge.GetEndVertex() as Vertex;
+                var a=av==null?null:av.GetPoint() as double[];var b=bv==null?null:bv.GetPoint() as double[];
+                if(a==null||b==null||a.Length!=3||b.Length!=3||a.Concat(b).Any(v=>!AfjTemporaryBoolean.Finite(v)))continue;
+                var delta=Sub(b,a);double len=Norm(delta);
+                if(len<1e-7||Math.Abs(Dot(Mul(delta,1/len),axis))<.999999)continue;
+                var adjFaces=edge.GetTwoAdjacentFaces2() as Array;if(adjFaces==null)continue;
+                Face2 cylFace=adjFaces.Cast<object>().OfType<Face2>().FirstOrDefault(f=>!Same(app,f,ownSupportFace));
+                if(cylFace==null||(isOriginalFace!=null&&!isOriginalFace(cylFace)))continue;
+                var cylSurface=cylFace.GetSurface() as Surface;if(cylSurface==null||!cylSurface.IsCylinder())continue;
+                var cp=cylSurface.CylinderParams as double[];
+                if(cp==null||cp.Length<7||cp.Take(7).Any(v=>!AfjTemporaryBoolean.Finite(v)))continue;
+                var cylCenter=cp.Take(3).ToArray();var cylAxis=Unit(cp.Skip(3).Take(3).ToArray());double cylRadius=cp[6];
+                if(Math.Abs(Dot(cylAxis,axis))<.999999)continue;
+                bool isOuterBend=Math.Abs(cylRadius-baseSetback)<1e-6;
+                bool isInnerBend=apiBendRadius>1e-9&&Math.Abs(cylRadius-apiBendRadius)<1e-6;
+                if(!isOuterBend&&!isInnerBend)continue;
+                var m1=Mul(Add(a,b),.5);var rawR1=Sub(m1,cylCenter);rawR1=Sub(rawR1,Mul(axis,Dot(rawR1,axis)));
+                double r1Len=Norm(rawR1);if(Math.Abs(r1Len-cylRadius)>1e-6)continue;
+                var r1=Mul(rawR1,1/r1Len);if(Math.Abs(Dot(r1,ownNormal))<.999999)continue;
+                var cylEdges=cylFace.GetEdges() as Array;if(cylEdges==null||cylEdges.Length>256)continue;
+                foreach(Edge ce in cylEdges.Cast<object>().OfType<Edge>())
+                {
+                    var cc=ce.GetCurve() as Curve;if(cc==null||!cc.IsLine())continue;
+                    var cav=ce.GetStartVertex() as Vertex;var cbv=ce.GetEndVertex() as Vertex;
+                    var ca=cav==null?null:cav.GetPoint() as double[];var cb=cbv==null?null:cbv.GetPoint() as double[];
+                    if(ca==null||cb==null||ca.Length!=3||cb.Length!=3||ca.Concat(cb).Any(v=>!AfjTemporaryBoolean.Finite(v)))continue;
+                    var cd=Sub(cb,ca);double clen=Norm(cd);
+                    if(clen<1e-7||Math.Abs(Dot(Mul(cd,1/clen),axis))<.999999)continue;
+                    var m2=Mul(Add(ca,cb),.5);var rawR2=Sub(m2,cylCenter);rawR2=Sub(rawR2,Mul(axis,Dot(rawR2,axis)));
+                    double r2Len=Norm(rawR2);if(Math.Abs(r2Len-cylRadius)>1e-6)continue;
+                    var r2=Mul(rawR2,1/r2Len);double cosTurn=Dot(r1,r2);if(cosTurn>1-1e-6)continue;
+                    var ceAdj=ce.GetTwoAdjacentFaces2() as Array;if(ceAdj==null)continue;
+                    Face2 otherFace=ceAdj.Cast<object>().OfType<Face2>().FirstOrDefault(f=>!Same(app,f,cylFace)&&!Same(app,f,ownSupportFace));
+                    if(otherFace==null||(isOriginalFace!=null&&!isOriginalFace(otherFace)))continue;
+                    var otherSurface=otherFace.GetSurface() as Surface;if(otherSurface==null||!otherSurface.IsPlane())continue;
+                    var op=otherSurface.PlaneParams as double[];if(op==null||op.Length<6||op.Any(v=>!AfjTemporaryBoolean.Finite(v)))continue;
+                    var otherNormal=Unit(op.Take(3).ToArray());
+                    if(Math.Abs(Dot(otherNormal,axis))>1e-6||Math.Abs(Dot(otherNormal,r2))<.999999)continue;
+                    double phi=Math.Acos(Math.Max(-1d,Math.Min(1d,cosTurn)));
+                    if(!AfjTemporaryBoolean.Finite(phi)||phi<minPhi||phi>maxPhi)continue;
+                    double halfTan=Math.Tan(phi*.5);
+                    double bendSetback=isOuterBend?(baseSetback*halfTan):(apiBendRadius*halfTan+thickness/Math.Sin(phi));
+                    if(AfjTemporaryBoolean.Finite(bendSetback)&&bendSetback>maxSetback){maxSetback=bendSetback;maxAngle=phi;}
+                }
+            }
+            double extension=maxSetback+AfjManufacturingConventions.SheetCutOverrun;
+            if(maxSetback>baseSetback+1e-8)
+                Trace.WriteLine("[AFJ-R59] CERTIFIED_OBLIQUE_BEND_TRANSVERSE_SETBACK turn_deg="+(maxAngle*180d/Math.PI).ToString("R",System.Globalization.CultureInfo.InvariantCulture)+
+                    " api_t_plus_R_m="+baseSetback.ToString("R",System.Globalization.CultureInfo.InvariantCulture)+
+                    " certified_setback_m="+maxSetback.ToString("R",System.Globalization.CultureInfo.InvariantCulture)+
+                    " extension_with_overrun_m="+extension.ToString("R",System.Globalization.CultureInfo.InvariantCulture));
+            return extension;
+        }
+        private double R59CertifiedTransverseBendExtension(WallSheetSliceRecipe r)
+        {
+            var part=r.OwnComponent.GetModelDoc2() as ModelDoc2;
+            var inverse=r.OwnComponent.GetTotalTransform(false).Inverse() as MathTransform;
+            Need(part!=null&&inverse!=null,"R59 transverse bend extension requires live Part occurrence inverse");
+            var nativeAxis=Unit(Sub(Point(_app,Unit(r.FrameAxisWorld),inverse),Point(_app,new double[3],inverse)));
+            var originalIds=OriginalIds(part);
+            return R59CertifiedTransverseBendExtension(_app,r.OwnSupportFace,nativeAxis,r.Thickness,r.ApiBendRadius,
+                face=>{var owner=face.GetFeature() as Feature;return owner!=null&&originalIds.Contains(owner.GetID())&&owner.GetTypeName2()!="Cut"&&!owner.Name.StartsWith("AFJ_",StringComparison.Ordinal);});
+        }
         private double[][] R72ProjectedCapReference(WallSheetSliceRecipe r,double[] actualA,double[] actualB)
         {
             if(!r.NativeProjectedCap)return new[]{actualA,actualB};
@@ -9042,8 +9689,8 @@ namespace ADDIN.Commands.AutoFrameJoint
             Need(new[]{actualA,actualB,r.ProfileWorld[0],r.ProfileWorld[3]}.All(p=>p!=null&&p.Length==3&&p.All(AfjTemporaryBoolean.Finite)&&Math.Abs(Dot(Sub(p,o),n))<1e-8),"Projected cap endpoints must remain on exact own skin plane");
             var projectedA=Add(actualA,Mul(axis,station-Dot(actualA,axis)));var projectedB=Add(actualB,Mul(axis,station-Dot(actualB,axis)));var delta=Sub(projectedB,projectedA);
             Need(Norm(delta)>1e-9&&Math.Abs(Math.Abs(Dot(Unit(delta),u))-1)<1e-8&&Math.Abs(Dot(delta,axis))<1e-8,"Actual cap projection has no finite genuinely transverse span");
-            double low=Math.Min(Dot(actualA,u),Dot(actualB,u)),high=Math.Max(Dot(actualA,u),Dot(actualB,u));double extension=r.Thickness+r.ApiBendRadius+AfjManufacturingConventions.SheetCutOverrun;
-            Need(new[]{r.ProfileWorld[0],r.ProfileWorld[3]}.All(p=>Dot(p,u)>=low-extension-1e-8&&Dot(p,u)<=high+extension+1e-8),"Projected cap corner exceeds actual finite endpoint height span plus API t+R+overrun");
+            double low=Math.Min(Dot(actualA,u),Dot(actualB,u)),high=Math.Max(Dot(actualA,u),Dot(actualB,u));double extension=R59CertifiedTransverseBendExtension(r);
+            Need(new[]{r.ProfileWorld[0],r.ProfileWorld[3]}.All(p=>Dot(p,u)>=low-extension-1e-8&&Dot(p,u)<=high+extension+1e-8),"Projected cap corner exceeds actual finite endpoint height span plus certified transverse bend setback");
             R59Datum(r.OwnComponent,r.OwnCapEdge,r.OwnSupportFace,Mul(Add(actualA,actualB),.5),"FINITE_ACTUAL_EDGE_AUTHORITY_FOR_AXIAL_CAP_PROJECTION");
             return new[]{projectedA,projectedB};
         }
@@ -9141,7 +9788,7 @@ namespace ADDIN.Commands.AutoFrameJoint
             Need(AfjTemporaryBoolean.Finite(r.ApiBendRadius)&&r.ApiBendRadius>=0&&r.SupportPointWorld!=null,"R59 native Bend R and finite skin witness are required");
             var part=r.OwnComponent.GetModelDoc2() as ModelDoc2;var radii=AfjNativeFeatureTraversal.Union(part).Where(f=>f.GetTypeName2()=="SheetMetal").Select(f=>f.GetDefinition() as SheetMetalFeatureData).Where(d=>d!=null).Select(d=>d.BendRadius).ToArray();
             Need(radii.Length>0&&radii.All(value=>AfjTemporaryBoolean.Finite(value)&&Math.Abs(value-r.ApiBendRadius)<1e-8),"R59 cap extension R differs from actual SheetMetal API");
-            double capExtension=r.Thickness+r.ApiBendRadius+AfjManufacturingConventions.SheetCutOverrun;
+            double capExtension=R59CertifiedTransverseBendExtension(r);
             R59Datum(r.OwnComponent,r.OwnSupportFace,r.OwnSupportFace,r.SupportPointWorld,"FINITE_PLANAR_SKIN_SUPPORT_WITNESS");
             var inverse=r.OwnComponent.GetTotalTransform(false).Inverse() as MathTransform;
             foreach(var seed in p)
@@ -9455,12 +10102,138 @@ namespace ADDIN.Commands.AutoFrameJoint
                 PlaneWorld=sourcePlane,SeedWorld=projectedMidpoint,SeedOnFiniteTrim=true,HeightSheetThickness=0,HeightSourceSeedSketch=(double[])seedSketch.Clone()};
         }
 
+        private Datum R71OwnedMiterSplitHeightDatum(WallSheetSliceRecipe r,Sketch child,double[] seedSketch,bool axisX)
+        {
+            if(r.MeasuredMiterSplitGuideFeatureId<0)return null;
+            Need(r.MeasuredFiniteCell&&r.MeasuredMiterSplitWorld!=null&&r.MeasuredMiterSplitWorld.Length==3&&
+                r.MeasuredMiterSplitWorld.All(AfjTemporaryBoolean.Finite)&&child!=null&&!child.Is3D()&&
+                seedSketch!=null&&seedSketch.Length==3&&seedSketch.All(AfjTemporaryBoolean.Finite),
+                "R71 unequal-width miter split height requires its exact measured recipe and native 2D child");
+            var ownInverse=r.OwnComponent.GetTotalTransform(false).Inverse() as MathTransform;
+            Need(ownInverse!=null,"R71 miter split height occurrence inverse unavailable");
+            Func<double[],double[]> local=w=>Point(_app,Point(_app,w,ownInverse),child.ModelToSketchTransform);
+            var expectedSplitLocal=local(r.MeasuredMiterSplitWorld);int ordinate=axisX?1:0;
+            if(Math.Abs(seedSketch[ordinate]-expectedSplitLocal[ordinate])>1e-8)return null;
+            Need(Math.Abs(seedSketch[2])<1e-8&&r.FrameAxisWorld!=null&&r.FrameAxisWorld.Length==3&&r.FrameAxisWorld.All(AfjTemporaryBoolean.Finite),
+                "R71 miter split height target must lie on the actual child plane with a measured Frame axis");
+            Need(OriginalIds(_longPart).Contains(r.MeasuredMiterSplitGuideFeatureId),"R71 miter split guide is not in the caller's exact pre-child history");
+            var feature=FindFeature(_longPart,r.MeasuredMiterSplitGuideFeatureId);var guide=feature==null?null:feature.GetSpecificFeature2() as Sketch;
+            Need(feature!=null&&feature.Name.StartsWith("AFJ_",StringComparison.Ordinal)&&guide!=null&&!guide.Is3D()&&
+                guide.GetConstrainedStatus()==(int)swConstrainedStatus_e.swFullyConstrained&&
+                guide.RelationManager.GetRelationsCount((int)swSketchRelationFilterType_e.swDangling)==0&&
+                guide.RelationManager.GetRelationsCount((int)swSketchRelationFilterType_e.swOverDefining)==0&&
+                feature.GetFirstDisplayDimension()==null,
+                "R71 exact owned miter split source is not a closed native zero-dim fully constrained 2D guide");
+            var sourceInverse=guide.ModelToSketchTransform.Inverse() as MathTransform;Need(sourceInverse!=null,"R71 miter split guide inverse unavailable");
+            Func<SketchPoint,double[]> world=p=>World(_app,Point(_app,new[]{p.X,p.Y,p.Z},sourceInverse),r.OwnComponent);
+            var sourceOrigin=World(_app,Point(_app,new double[3],sourceInverse),r.OwnComponent);
+            var sourceNormal=Unit(Sub(World(_app,Point(_app,new[]{0d,0d,1d},sourceInverse),r.OwnComponent),sourceOrigin));
+            var ownPlane=R59Plane(_app,r.OwnComponent,r.OwnSupportFace);var ownNormal=Unit(ownPlane.Take(3).ToArray());var ownOrigin=ownPlane.Skip(3).ToArray();
+            double planeDepth=Dot(Sub(sourceOrigin,ownOrigin),ownNormal);
+            Need(Math.Abs(Math.Abs(Dot(sourceNormal,ownNormal))-1)<1e-7&&
+                (Math.Abs(planeDepth)<1e-8||r.MeasuredTerminalEntryVerified&&r.UsePairedSkinClearance&&Math.Abs(Math.Abs(planeDepth)-r.Thickness)<1e-8),
+                "R71 miter split source must lie on the actual canonical own skin or its independently paired opposite entry skin");
+            var rawPoints=guide.GetSketchPoints2() as Array;Need(rawPoints!=null&&rawPoints.Length<=32,"R71 bounded miter split point inventory unavailable");
+            var hits=rawPoints.Cast<object>().OfType<SketchPoint>()
+                .Where(p=>Norm(Sub(world(p),r.MeasuredMiterSplitWorld))<1e-8)
+                .GroupBy(PointId).Select(g=>g.First()).ToArray();
+            Need(hits.Length>=1,"R71 owned miter guide lacks its exact native split vertex");
+            var splitPt=hits[0];
+            var actualSplitWorld=world(splitPt);
+            var actualSplitLocal=local(actualSplitWorld);
+            Need(Math.Abs(actualSplitLocal[ordinate]-seedSketch[ordinate])<1e-8&&
+                Math.Abs(Math.Abs(actualSplitLocal[2])-Math.Abs(planeDepth))<1e-8,
+                "R71 actual owned miter split point does not project to the independently selected transverse boundary");
+            splitPt=(_model.Extension.GetCorresponding2(splitPt) as SketchPoint)??(_longPart.Extension.GetCorresponding2(splitPt) as SketchPoint)??splitPt;
+            var context=r.OwnComponent.GetCorresponding(splitPt);Need(context is SketchPoint,"R71 owned miter split occurrence point correspondence unavailable");
+            var projectedSplit=Sub(actualSplitWorld,Mul(ownNormal,Dot(Sub(actualSplitWorld,ownOrigin),ownNormal)));
+            var sourcePlane=sourceNormal.Concat(sourceOrigin).ToArray();
+            Trace.WriteLine("[AFJ-R71] OWNED_MITER_SPLIT_HEIGHT_DATUM guide="+feature.GetID()+" point="+PointId(splitPt)+
+                " relation="+(axisX?"HORIZPOINTS":"VERTPOINTS")+" only_transverse_coordinate=True copied_dimension=False");
+            return new Datum{Component=r.OwnComponent,Native=splitPt,Context=context,OwnerFeatureId=feature.GetID(),
+                Role="R71_OWNED_UNEQUAL_WIDTH_MITER_SPLIT_TRANSVERSE_ORDINATE",Kind="R71_NATIVE_FULLY_CONSTRAINED_OWNED_MITER_SPLIT_POINT",
+                PlaneWorld=sourcePlane,SeedWorld=projectedSplit,SeedOnFiniteTrim=true,HeightSheetThickness=0,HeightSourceSeedSketch=(double[])seedSketch.Clone()};
+        }
+
+        private Datum R75OwnedPlaneBasisHeightDatum(WallSheetSliceRecipe r,Sketch child,double[] seedSketch,bool axisX,double[] measuredWorld,double[] measuredPlaneNormalWorld)
+        {
+            var guideIds=r.MeasuredPeerHeightPlaneBasisGuideFeatureIds;
+            if(!r.MeasuredFiniteCell||guideIds==null||guideIds.Length==0||r.MateAxisWorld==null||r.MateAxisWorld.Length!=3)return null;
+            var ownPlane=R59Plane(_app,r.OwnComponent,r.OwnSupportFace);
+            var ownNormal=Unit(ownPlane.Take(3).ToArray());var ownOrigin=ownPlane.Skip(3).ToArray();
+            var strip=R72WallTransverse(r);var frameAxis=Unit(r.FrameAxisWorld);var mateAxis=Unit(r.MateAxisWorld);
+            if(Math.Abs(Dot(mateAxis,ownNormal))<=1e-5)return null;
+            var ownInverse=r.OwnComponent.GetTotalTransform(false).Inverse() as MathTransform;
+            Need(ownInverse!=null,"R75 owned plane basis height occurrence inverse unavailable");
+            Func<double[],double[]> toChild=w=>Point(_app,Point(_app,w,ownInverse),child.ModelToSketchTransform);
+            var polySketch=r.ProfileWorld.Select(toChild).ToArray();
+            int ordinate=axisX?1:0;
+            Tuple<SketchSegment,double[],double[],int,double> best=null;
+            foreach(int id in guideIds)
+            {
+                if(id<0||!OriginalIds(_shortPart).Contains(id))continue;
+                var feature=FindFeature(_shortPart,id);var source=feature==null?null:feature.GetSpecificFeature2() as Sketch;
+                if(feature==null||!feature.Name.StartsWith("AFJ_",StringComparison.Ordinal)||source==null||source.Is3D()||
+                    source.GetConstrainedStatus()!=(int)swConstrainedStatus_e.swFullyConstrained||
+                    source.RelationManager.GetRelationsCount((int)swSketchRelationFilterType_e.swDangling)!=0||
+                    source.RelationManager.GetRelationsCount((int)swSketchRelationFilterType_e.swOverDefining)!=0)continue;
+                int referenceType=0;var support=source.GetReferenceEntity(ref referenceType) as Face2;
+                if(referenceType!=2||support==null)continue;
+                var plane=R59Plane(_app,r.PeerComponent,support);
+                var n=Unit(plane.Take(3).ToArray());var origin=plane.Skip(3).ToArray();
+                if(Math.Abs(Dot(n,frameAxis))>1e-7||Math.Abs(Dot(n,strip))<=1e-7||Math.Abs(Dot(n,ownNormal))<=1e-7)continue;
+                if(measuredPlaneNormalWorld!=null&&Math.Abs(Math.Abs(Dot(n,Unit(measuredPlaneNormalWorld)))-1)>1e-7)continue;
+                if(measuredWorld!=null&&Math.Abs(Dot(Sub(measuredWorld,origin),n))>1e-7)continue;
+                var sourceInverse=source.ModelToSketchTransform.Inverse() as MathTransform;
+                if(sourceInverse==null)continue;
+                var raw=source.GetSketchSegments() as Array;
+                if(raw==null||raw.Length!=2)continue;
+                foreach(var line in raw.Cast<object>().OfType<SketchLine>())
+                {
+                    var segment=(SketchSegment)line;
+                    if(!segment.ConstructionGeometry)continue;
+                    var a=World(_app,Point(_app,new[]{SegmentStart(segment).X,SegmentStart(segment).Y,SegmentStart(segment).Z},sourceInverse),r.PeerComponent);
+                    var b=World(_app,Point(_app,new[]{SegmentEnd(segment).X,SegmentEnd(segment).Y,SegmentEnd(segment).Z},sourceInverse),r.PeerComponent);
+                    var d=Sub(b,a);double len=Norm(d);
+                    if(len<1e-7||Math.Abs(Math.Abs(Dot(Unit(d),mateAxis))-1)>1e-8||
+                        Math.Abs(Dot(Sub(a,origin),n))>1e-8||Math.Abs(Dot(Sub(b,origin),n))>1e-8)continue;
+                    double den=Dot(d,ownNormal);if(Math.Abs(den)<1e-10)continue;
+                    double parameter=Dot(Sub(ownOrigin,a),ownNormal)/den;
+                    if(parameter<-1e-8||parameter>1+1e-8)continue;
+                    var hit=Add(a,Mul(d,parameter));
+                    if(Math.Abs(Dot(Sub(hit,origin),n))>1e-8||Math.Abs(Dot(Sub(hit,ownOrigin),ownNormal))>1e-8)continue;
+                    var localHit=toChild(hit);
+                    if(Math.Abs(localHit[2])>1e-8||Math.Abs(localHit[ordinate]-seedSketch[ordinate])>1e-8)continue;
+                    double minSep=Math.Min(Norm(Sub(localHit,seedSketch)),polySketch.Min(q=>Norm(Sub(localHit,q))));
+                    if(minSep<1e-6)continue;
+                    var token=_shortPart.Extension.GetPersistReference3(line) as byte[];
+                    if(token==null||token.Length==0)continue;
+                    int state;var resolved=_shortPart.Extension.GetObjectByPersistReference3(token,out state) as SketchSegment;
+                    if(state!=0||resolved==null||SegmentObjectId(resolved)!=SegmentObjectId(segment)||!Same(_app,resolved,line))continue;
+                    if(best==null||minSep>best.Item5)best=Tuple.Create(segment,hit,localHit,id,minSep);
+                }
+            }
+            if(best==null)return null;
+            var context=r.PeerComponent.GetCorresponding(best.Item1);
+            Need(context is SketchSegment,"R75 owned plane basis height occurrence segment unavailable");
+            Trace.WriteLine("[AFJ-R75] OWNED_PLANE_BASIS_HEIGHT_SOURCE guide="+best.Item4+" full3=True finite_original_segment=True"+
+                " min_endpoint_sep_m="+best.Item5.ToString("R",CultureInfo.InvariantCulture)+" tilted_own_plane_pierce=True");
+            return new Datum{Component=r.PeerComponent,Native=best.Item1,Context=context,OwnerFeatureId=best.Item4,
+                Role="R75_OWNED_PLANE_BASIS_HEIGHT_PIERCE",Kind="R75_NATIVE_FULL3_OWNED_PLANE_BASIS_HEIGHT_SEGMENT",
+                SeedWorld=best.Item2,SeedOnFiniteTrim=true,HeightPierceRequired=true,HeightPiercePointWorld=best.Item2,
+                HeightPierceSeedSketch=best.Item3,HeightSheetThickness=0,HeightSourceSeedSketch=(double[])seedSketch.Clone()};
+        }
         private Datum R59FindMeasuredHeightDatum(WallSheetSliceRecipe r,Sketch sketch,double[] seedSketch,bool axisX,double[] measuredWorld,bool onOwnComponent,double[] measuredPlaneNormalWorld,int adjacentStripIndex)
         {
             var midpoint=R72OwnedMidpointHeightDatum(r,sketch,seedSketch,axisX);
             if(midpoint!=null) {
                 Need(measuredWorld==null&&!onOwnComponent&&measuredPlaneNormalWorld==null&&adjacentStripIndex<0,"Midpoint cannot replace a conflicting physical skin authority");
                 return midpoint;
+            }
+            var miterSplit=R71OwnedMiterSplitHeightDatum(r,sketch,seedSketch,axisX);
+            if(miterSplit!=null) {
+                Need(measuredWorld==null&&!onOwnComponent&&measuredPlaneNormalWorld==null&&adjacentStripIndex<0,"Miter split cannot replace a conflicting physical skin authority");
+                return miterSplit;
             }
 
             if(measuredWorld==null)
@@ -9497,6 +10270,11 @@ namespace ADDIN.Commands.AutoFrameJoint
                 Need(Math.Abs(seed[2])<1e-8&&Math.Abs(seed[axisX?1:0]-seedSketch[axisX?1:0])<1e-8,
                     "R71 actual transverse/entry plane intersection does not define the independently solved datum height");
                 return R59StableProfileHeightDatum(r,sketch,seedSketch,axisX,component,face,measuredWorld);
+            }
+            if(!onOwnComponent)
+            {
+                var pierced=R75OwnedPlaneBasisHeightDatum(r,sketch,seedSketch,axisX,measuredWorld,measuredPlaneNormalWorld);
+                if(pierced!=null)return pierced;
             }
             throw new InvalidOperationException("UNVERIFIED_RULE: transverse bound lacks its authoritative native finite skin and actual Vertex; no incidental matching ordinate or guessed offset");
         }
@@ -9549,6 +10327,11 @@ namespace ADDIN.Commands.AutoFrameJoint
                         return R59Datum(component,vertex,face,world,"NATIVE_CONTACT_HEIGHT_VERTEX");
                     }
                 }
+            }
+            if(r.MeasuredFiniteCell)
+            {
+                var piercedHeight=R75OwnedPlaneBasisHeightDatum(r,sketch,seedSketch,axisX,null,null);
+                if(piercedHeight!=null)return piercedHeight;
             }
             if(r.MeasuredMiterGuideFeatureId>=0&&r.MeasuredFiniteCell)
             {
@@ -9652,9 +10435,17 @@ namespace ADDIN.Commands.AutoFrameJoint
                 var inverse=r.OwnComponent.GetTotalTransform(false).Inverse() as MathTransform;Func<double[],double[]> local=w=>Point(_app,Point(_app,w,inverse),sketch.ModelToSketchTransform);
                 var q=p.Select(local).ToArray();var ga=local(r.GapGuideStartWorld);var gb=local(r.GapGuideEndWorld);
                 bool withMatingThickness=mate.MatingSheetOffsetDistance>1e-10;
+                bool coincidentPierceThickness=mate.MatingSingleProfilePierce&&withMatingThickness&&
+                    mate.MatingSheetOffsetEndWorld!=null&&mate.MatingPiercePointWorld!=null&&
+                    Norm(Sub(mate.MatingSheetOffsetEndWorld,mate.MatingPiercePointWorld))<=1e-7;
                 var pierceStart=mate.MatingPierceRequired?local(mate.MatingPiercePointWorld):null;
-                var pierceEnd=mate.MatingSingleProfilePierce?local(R71DrawingGap(r)>1e-10?r.GapGuideEndWorld:r.ProfileWorld[1]):
-                    mate.MatingPierceRequired&&mate.MatingSecondPierce!=null?local(mate.MatingSecondPierce.MatingPiercePointWorld):null;
+                var pierceEnd=mate.MatingSingleProfilePierce
+                    ? local(withMatingThickness
+                        ? (coincidentPierceThickness
+                            ? Add(mate.MatingSheetOffsetEndWorld,Sub(r.ProfileWorld[2],r.GapGuideStartWorld))
+                            : mate.MatingSheetOffsetEndWorld)
+                        : (R71DrawingGap(r)>1e-10?r.GapGuideEndWorld:r.ProfileWorld[1]))
+                    : mate.MatingPierceRequired&&mate.MatingSecondPierce!=null?local(mate.MatingSecondPierce.MatingPiercePointWorld):null;
                 double[] projectedEntryPoint=null;double projectedEntryOffset=0;
                 if(mate.MatingSourceLineExtended)
                 {
@@ -9670,7 +10461,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                 }
                 bool withEntryOffset=mate.MatingSourceLineExtended&&projectedEntryOffset>1e-10;
                 row.ProjectedEntrySkinOffsetParameters=withEntryOffset?1:0;
-                Need(!mate.MatingPierceRequired||(r.RequireCoupledNormalPierce&&!withMatingThickness&&pierceStart!=null&&pierceEnd!=null&&
+                Need(!mate.MatingPierceRequired||(r.RequireCoupledNormalPierce&&(!withMatingThickness||mate.MatingSingleProfilePierce&&mate.MatingProjectedThickness)&&pierceStart!=null&&pierceEnd!=null&&
                     Math.Abs(pierceStart[2])+Math.Abs(pierceEnd[2])<1e-8&&Norm(Sub(pierceEnd,pierceStart))>1e-7),
                     "R71 finite Pierce native plane intersection is missing, degenerate, or incompatible with copied sheet-offset references");
                 var matingPlaneForThickness=R71WallMatingPlane(r);
@@ -9742,11 +10533,13 @@ namespace ADDIN.Commands.AutoFrameJoint
                 // native point identity is mandatory after line reacquisition.
                 var terminalCapHeightIndices=terminalCapTopologyIndices.Where(index=>heightDatumsForThickness[index].HeightSheetThickness>1e-10).ToArray();
                 var heightThicknessIndices=Enumerable.Range(0,2).Where(index=>heightDatumsForThickness[index].HeightSheetThickness>1e-10&&!terminalCapHeightIndices.Contains(index)).ToArray();
+                var heightPierceIndices=Enumerable.Range(0,2).Where(index=>heightDatumsForThickness[index].HeightPierceRequired&&!terminalCapTopologyIndices.Contains(index)).ToArray();
                 double drawingGap=R71DrawingGap(r);bool withGap=drawingGap>1e-10;Need(heightOffsetIndices.Length==0||withGap||r.RequireCoupledNormalPierce,"UNVERIFIED_RULE: transverse height padding requires a qualified manufacturing gap construction");
                 int capIndex=withGap?5:4;int thicknessIndex=capIndex+1+heightOffsetIndices.Length;int heightThicknessStart=thicknessIndex+(withMatingThickness?1:0);
                 int pierceIndex=heightThicknessStart+heightThicknessIndices.Length;
                 int projectedEntryIndex=pierceIndex+(mate.MatingPierceRequired?1:0);
-                var lines=new SketchSegment[projectedEntryIndex+(withEntryOffset?1:0)];bool oldAdd=_model.SketchManager.AddToDB;
+                int heightPierceStart=projectedEntryIndex+(withEntryOffset?1:0);
+                var lines=new SketchSegment[heightPierceStart+heightPierceIndices.Length];bool oldAdd=_model.SketchManager.AddToDB;
                 try
                 {
                     _model.SketchManager.AddToDB=true;for(int i=0;i<4;i++){var a=q[i];var b=q[(i+1)%4];lines[i]=_model.SketchManager.CreateLine(a[0],a[1],0,b[0],b[1],0);Need(lines[i]!=null,"R59 slice contour line returned null");}
@@ -9761,11 +10554,12 @@ namespace ADDIN.Commands.AutoFrameJoint
                     for(int gi=0;gi<heightThicknessIndices.Length;gi++){int hi=heightThicknessIndices[gi];var a=datumSeeds[hi];var b=heightDatumsForThickness[hi].HeightSourceSeedSketch;var line=_model.SketchManager.CreateLine(a[0],a[1],0,b[0],b[1],0);Need(line!=null,"R59 stable contact-thickness construction returned null");line.ConstructionGeometry=true;lines[heightThicknessStart+gi]=line;}
                     if(mate.MatingPierceRequired){var line=_model.SketchManager.CreateLine(pierceStart[0],pierceStart[1],0,pierceEnd[0],pierceEnd[1],0);Need(line!=null,"R71 coupled native two-Pierce intersection line creation failed");line.ConstructionGeometry=true;lines[pierceIndex]=line;}
                     if(withEntryOffset){var line=_model.SketchManager.CreateLine(pierceStart[0],pierceStart[1],0,projectedEntryPoint[0],projectedEntryPoint[1],0);Need(line!=null,"R71 projected entry offset construction returned null");line.ConstructionGeometry=true;lines[projectedEntryIndex]=line;}
+                    for(int gi=0;gi<heightPierceIndices.Length;gi++){int hi=heightPierceIndices[gi];var a=heightThicknessIndices.Contains(hi)?heightDatumsForThickness[hi].HeightSourceSeedSketch:datumSeeds[hi];var b=heightDatumsForThickness[hi].HeightPierceSeedSketch;var line=_model.SketchManager.CreateLine(a[0],a[1],0,b[0],b[1],0);Need(line!=null,"R75 peer height pierce construction line returned null");line.ConstructionGeometry=true;lines[heightPierceStart+gi]=line;}
                 }
                 finally{_model.SketchManager.AddToDB=oldAdd;}
-                var starts=q.Concat(withGap?new[]{ga,capLocal0}:new[]{capLocal0}).Concat(heightOffsetIndices.Select(index=>heightSeeds[index])).Concat(withMatingThickness?new[]{gb}:new double[0][]).Concat(heightThicknessIndices.Select(index=>datumSeeds[index])).Concat(mate.MatingPierceRequired?new[]{pierceStart}:new double[0][]).Concat(withEntryOffset?new[]{pierceStart}:new double[0][]).ToArray();
-                var ends=q.Skip(1).Concat(new[]{q[0]}).Concat(withGap?new[]{gb,capLocal1}:new[]{capLocal1}).Concat(heightOffsetIndices.Select(index=>datumSeeds[index])).Concat(withMatingThickness?new[]{thicknessEnd}:new double[0][]).Concat(heightThicknessIndices.Select(index=>heightDatumsForThickness[index].HeightSourceSeedSketch)).Concat(mate.MatingPierceRequired?new[]{pierceEnd}:new double[0][]).Concat(withEntryOffset?new[]{projectedEntryPoint}:new double[0][]).ToArray();
-                var construction=Enumerable.Repeat(false,4).Concat(Enumerable.Repeat(true,(withGap?2:1)+heightOffsetIndices.Length+(withMatingThickness?1:0)+heightThicknessIndices.Length+(mate.MatingPierceRequired?1:0)+(withEntryOffset?1:0))).ToArray();
+                var starts=q.Concat(withGap?new[]{ga,capLocal0}:new[]{capLocal0}).Concat(heightOffsetIndices.Select(index=>heightSeeds[index])).Concat(withMatingThickness?new[]{gb}:new double[0][]).Concat(heightThicknessIndices.Select(index=>datumSeeds[index])).Concat(mate.MatingPierceRequired?new[]{pierceStart}:new double[0][]).Concat(withEntryOffset?new[]{pierceStart}:new double[0][]).Concat(heightPierceIndices.Select(index=>heightThicknessIndices.Contains(index)?heightDatumsForThickness[index].HeightSourceSeedSketch:datumSeeds[index])).ToArray();
+                var ends=q.Skip(1).Concat(new[]{q[0]}).Concat(withGap?new[]{gb,capLocal1}:new[]{capLocal1}).Concat(heightOffsetIndices.Select(index=>datumSeeds[index])).Concat(withMatingThickness?new[]{thicknessEnd}:new double[0][]).Concat(heightThicknessIndices.Select(index=>heightDatumsForThickness[index].HeightSourceSeedSketch)).Concat(mate.MatingPierceRequired?new[]{pierceEnd}:new double[0][]).Concat(withEntryOffset?new[]{projectedEntryPoint}:new double[0][]).Concat(heightPierceIndices.Select(index=>heightDatumsForThickness[index].HeightPierceSeedSketch)).ToArray();
+                var construction=Enumerable.Repeat(false,4).Concat(Enumerable.Repeat(true,(withGap?2:1)+heightOffsetIndices.Length+(withMatingThickness?1:0)+heightThicknessIndices.Length+(mate.MatingPierceRequired?1:0)+(withEntryOffset?1:0)+heightPierceIndices.Length)).ToArray();
                 var batch=Reacquire(feature,lines,starts,ends,construction,row);
                 sketch=batch.Sketch;var profile=batch.Lines.Take(4).ToArray();var guide=withGap?batch.Lines[4]:null;var finiteCapLine=batch.Lines[capIndex];
                 for(int i=0;i<4;i++)if(!Same(_app,LineEnd(profile[i]),LineStart(profile[(i+1)%4])))AddRelation(sketch,(int)swConstraintType_e.swConstraintType_COINCIDENT,LineEnd(profile[i]),LineStart(profile[(i+1)%4]));
@@ -9820,6 +10614,25 @@ namespace ADDIN.Commands.AutoFrameJoint
                     }
                     Trace.WriteLine("[AFJ-R61] TERMINAL_HEIGHT_NATIVE_CAP_POINT height="+index+" actual_point_identity_merged=true cap_reference_definition="+(r.NativeProjectedCap?"FOUR_NATIVE_VERTEX_COORDINATE_RELATIONS":"TWO_NATIVE_VERTEX_COINCIDENT_RELATIONS")+" signed_fit_gap_m="+signedGap.ToString("R",CultureInfo.InvariantCulture)+" redundant_gap_and_thickness_constraints_omitted=true");
                 }
+                Action<SketchPoint,int> bindHeightDatum=(targetPoint,hi)=>
+                {
+                    if(!heightDatums[hi].HeightPierceRequired)
+                    {
+                        R59External(sketch,heightRelation,targetPoint,heightDatums[hi],row,_app);
+                        return;
+                    }
+                    int pi=Array.IndexOf(heightPierceIndices,hi);
+                    Need(pi>=0,"R75 peer height pierce construction line missing");
+                    var pierceGuide=batch.Lines[heightPierceStart+pi];
+                    if(!Same(_app,LineStart(pierceGuide),targetPoint))
+                        AddRelation(sketch,(int)swConstraintType_e.swConstraintType_COINCIDENT,LineStart(pierceGuide),targetPoint);
+                    R59External(sketch,(int)swConstraintType_e.swConstraintType_ATPIERCE,LineEnd(pierceGuide),heightDatums[hi],row,_app);
+                    AddRelation(sketch,heightRelation,LineStart(pierceGuide),LineEnd(pierceGuide));
+                    Need(Norm(Sub(new[]{LineEnd(pierceGuide).X,LineEnd(pierceGuide).Y,LineEnd(pierceGuide).Z},heightDatums[hi].HeightPierceSeedSketch))<1e-8,
+                        "R75 peer height pierce endpoint moved away from exact owned plane-basis intersection");
+                    Trace.WriteLine("[AFJ-R75] OWNED_PLANE_BASIS_HEIGHT_PIERCE_BOUND hi="+hi+" guide="+heightDatums[hi].OwnerFeatureId+
+                        " relation="+(axisX?"HORIZPOINTS":"VERTPOINTS")+" native_ATPIERCE_verified=True dimensions_added=0");
+                };
                 for(int hi=0;hi<2;hi++)
                 {
                     int gi=Array.IndexOf(heightOffsetIndices,hi);
@@ -9831,7 +10644,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                         bool datumMerged=Same(_app,LineEnd(heightGuide),LineStart(finiteCapLine))||Same(_app,LineEnd(heightGuide),LineEnd(finiteCapLine));
                         Need(!datumMerged,"UNVERIFIED_RULE: transverse offset datum merged with a finite cap endpoint; retain explicit native skin reference");
                         AddRelation(sketch,(int)swConstraintType_e.swConstraintType_COINCIDENT,LineEnd(heightGuide),finiteCapLine);
-                        if(heightDatums[hi].HeightSheetThickness<1e-10)R59External(sketch,heightRelation,LineEnd(heightGuide),heightDatums[hi],row,_app);
+                        if(heightDatums[hi].HeightSheetThickness<1e-10)bindHeightDatum(LineEnd(heightGuide),hi);
                         AddRelation(sketch,(int)swConstraintType_e.swConstraintType_PARALLEL,heightGuide,finiteCapLine);
                         if(r.RequireCoupledNormalPierce)
                         {
@@ -9844,7 +10657,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                     {
                         if(!r.NativeVertexCap||!Same(_app,capPoints[hi],LineStart(finiteCapLine))&&!Same(_app,capPoints[hi],LineEnd(finiteCapLine)))
                             AddRelation(sketch,(int)swConstraintType_e.swConstraintType_COINCIDENT,capPoints[hi],finiteCapLine);
-                        if(heightDatums[hi].HeightSheetThickness<1e-10)R59External(sketch,heightRelation,capPoints[hi],heightDatums[hi],row,_app);
+                        if(heightDatums[hi].HeightSheetThickness<1e-10)bindHeightDatum(capPoints[hi],hi);
                         independentHeightRelations++;
                     }
                 }
@@ -9898,9 +10711,23 @@ namespace ADDIN.Commands.AutoFrameJoint
                         Need(mate.MatingSecondPierce==null&&mate.MatingPierceAxisDatum!=null&&(r.MeasuredTerminalInherited||r.MeasuredTerminalFreeEnd||r.MeasuredTerminalEntryVerified),
                             "R71 inherited terminal single Pierce lost its actual mating axis definition");
                         R59External(sketch,(int)swConstraintType_e.swConstraintType_PARALLEL,intersection,mate.MatingPierceAxisDatum,row,_app);
-                        var foot=withGap?LineEnd(guide):LineStart(profile[1]);
-                        if(!Same(_app,LineEnd(intersection),foot))
-                            AddRelation(sketch,(int)swConstraintType_e.swConstraintType_COINCIDENT,LineEnd(intersection),foot);
+                        if(withMatingThickness)
+                        {
+                            if(coincidentPierceThickness)
+                            {
+                                if(!Same(_app,LineStart(intersection),LineEnd(thicknessGuide)))
+                                    AddRelation(sketch,(int)swConstraintType_e.swConstraintType_COINCIDENT,LineStart(intersection),LineEnd(thicknessGuide));
+                                AddRelation(sketch,heightRelation,LineEnd(intersection),LineStart(profile[2]));
+                            }
+                            else if(!Same(_app,LineEnd(intersection),LineEnd(thicknessGuide)))
+                                AddRelation(sketch,(int)swConstraintType_e.swConstraintType_COINCIDENT,LineEnd(intersection),LineEnd(thicknessGuide));
+                        }
+                        else
+                        {
+                            var foot=withGap?LineEnd(guide):LineStart(profile[1]);
+                            if(!Same(_app,LineEnd(intersection),foot))
+                                AddRelation(sketch,(int)swConstraintType_e.swConstraintType_COINCIDENT,LineEnd(intersection),foot);
+                        }
                     }
                     else
                     {
@@ -9912,7 +10739,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                         Norm(Sub(new[]{LineEnd(intersection).X,LineEnd(intersection).Y,LineEnd(intersection).Z},pierceEnd))<1e-8,
                         "R71 native two-Pierce intersection moved away from the measured actual finite edges/own-plane intersections");
                     Trace.WriteLine(mate.MatingSingleProfilePierce?
-                        "[AFJ-R71] NATIVE_TERMINAL_SINGLE_PROFILE_PIERCE_BOUND actual_original_segment_pierce_verified=True actual_axis_edge_parallel_verified=True finite_source_parameter_proved=True":
+                        "[AFJ-R71] NATIVE_TERMINAL_SINGLE_PROFILE_PIERCE_BOUND actual_original_segment_pierce_verified=True actual_axis_edge_parallel_verified=True finite_source_parameter_proved=True paired_thickness_offset="+withMatingThickness:
                         mate.MatingOwnedPlaneBasis?
                         "[AFJ-R75] NATIVE_COUPLED_OWNED_PLANE_BASIS_BOUND actual_sketch_segment_definitions_verified=2 intersection_parallel_actual_seam=True":
                         "[AFJ-R71] NATIVE_COUPLED_TWO_PIERCE_BOUND actual_edge_definitions_verified=2 intersection_parallel_actual_seam=True");
@@ -9921,7 +10748,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                 {
                     if(withGap){if(!Same(_app,LineStart(thicknessGuide),LineEnd(guide)))AddRelation(sketch,(int)swConstraintType_e.swConstraintType_COINCIDENT,LineStart(thicknessGuide),LineEnd(guide));}
                     else AddRelation(sketch,(int)swConstraintType_e.swConstraintType_ATMIDDLE,LineStart(thicknessGuide),profile[1]);
-                    R59External(sketch,matingRelation,LineEnd(thicknessGuide),mate,row,_app);
+                    if(!mate.MatingPierceRequired)R59External(sketch,matingRelation,LineEnd(thicknessGuide),mate,row,_app);
                     AddRelation(sketch,(int)swConstraintType_e.swConstraintType_PERPENDICULAR,thicknessGuide,profile[1]);
                 }
                 var heightThicknessDimensions=new List<int>();var thicknessMasters=new List<SketchSegment>();var thicknessValues=new List<double>();
@@ -9934,7 +10761,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                     if(!Same(_app,LineStart(heightThicknessGuide),datumPoint))AddRelation(sketch,(int)swConstraintType_e.swConstraintType_COINCIDENT,LineStart(heightThicknessGuide),datumPoint);
                     bool endMerged=Same(_app,LineEnd(heightThicknessGuide),LineStart(finiteCapLine))||Same(_app,LineEnd(heightThicknessGuide),LineEnd(finiteCapLine));
                     if(!endMerged)AddRelation(sketch,(int)swConstraintType_e.swConstraintType_COINCIDENT,LineEnd(heightThicknessGuide),finiteCapLine);
-                    R59External(sketch,heightRelation,LineEnd(heightThicknessGuide),heightDatums[hi],row,_app);
+                    bindHeightDatum(LineEnd(heightThicknessGuide),hi);
                     AddRelation(sketch,(int)swConstraintType_e.swConstraintType_PARALLEL,heightThicknessGuide,finiteCapLine);
                     double derivedProjectedHeightThickness=heightDatums[hi].HeightSheetThickness/(r.NativeObliqueCap?nativeCapProjection:1);int master=thicknessValues.FindIndex(value=>Math.Abs(value-derivedProjectedHeightThickness)<1e-8);
                     if(master>=0)AddRelation(sketch,(int)swConstraintType_e.swConstraintType_SAMELENGTH,heightThicknessGuide,thicknessMasters[master]);
@@ -10048,6 +10875,7 @@ namespace ADDIN.Commands.AutoFrameJoint
         internal sealed class MeasuredMiterGuideRecipe
         {
             internal bool MidpointOnly;
+            internal bool UnequalWidthMiter;
             internal string EvidenceId;
             internal Component2 OwnComponent,PeerComponent;
             internal Face2 OwnSupportFace,PeerSupportFace;
@@ -10492,6 +11320,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                 var a=Unit(r.OwnAxisWorld);var b=Unit(r.MateAxisWorld);double cosine=Dot(a,b);bool oblique=Math.Abs(cosine)>1e-7;
                 Need(1-cosine*cosine>1e-8,"Measured miter requires well-conditioned nonparallel frame axes");
                 if(oblique){Need(r.MateNearTangencyWorld!=null&&r.MateNearProfileWorld!=null,"Oblique miter requires the fourth actual near-side source");row.Scope="R72_NATIVE_FOUR_PROFILE_BOUNDARY_INTERSECTIONS_FACE2_ZERO_DIM_ZERO_PLANE";}
+                else if(r.UnequalWidthMiter){Need(r.MateNearTangencyWorld!=null&&r.MateNearProfileWorld!=null,"Unequal-width miter requires actual peer near-side profile and tangency source");row.Scope="R71_NATIVE_UNEQUAL_WIDTH_ZERO_SKIN_BISECTOR_EQUAL_LEGS_FACE2_ZERO_DIM_ZERO_PLANE";}
                 var ownPlane=R59Plane(_app,r.OwnComponent,r.OwnSupportFace);var peerPlane=R59Plane(_app,r.PeerComponent,r.PeerSupportFace);var normal=Unit(ownPlane.Take(3).ToArray());
                 Need(Math.Abs(Math.Abs(Dot(normal,Unit(peerPlane.Take(3).ToArray())))-1)<1e-8&&
                     Math.Abs(Dot(Sub(ownPlane.Skip(3).ToArray(),peerPlane.Skip(3).ToArray()),normal))<1e-8&&
@@ -10518,12 +11347,23 @@ namespace ADDIN.Commands.AutoFrameJoint
                 var nearAxis=R59Datum(r.OwnComponent,ownNear,r.OwnSupportFace,r.OwnNearTangencyWorld,"R71_FINITE_OWN_NEAR_AXIS");
                 var farOwn=R59Datum(r.OwnComponent,ownFar,r.OwnSupportFace,r.OwnFarTangencyWorld,"R71_FINITE_OWN_FAR_AXIS");
                 var farMate=R59Datum(r.PeerComponent,mateFar,r.PeerSupportFace,r.MateFarTangencyWorld,"R71_FINITE_MATE_FAR_AXIS");
-                Datum peerNearAxis=null,peerNearSource=null;
-                if(oblique)
+                Datum peerNearAxis=null,peerNearSource=null;double[] peerNearAnchorWorld=null;
+                if(oblique||r.UnequalWidthMiter)
                 {
                     var peerNearEdge=R71FiniteAxisEdge(r.PeerComponent,r.PeerSupportFace,r.MateNearTangencyWorld,b,"MATE_NEAR");
-                    peerNearAxis=R59Datum(r.PeerComponent,peerNearEdge,r.PeerSupportFace,r.MateNearTangencyWorld,"R72_FINITE_MATE_NEAR_AXIS");
-                    peerNearSource=R71OriginalProfileCorner(r.PeerComponent,r.MateNearProfileWorld,ownPlane,"R72_NATIVE_MATE_NEAR_ZERO_SKIN_PROFILE_POINT");
+                    peerNearAxis=R59Datum(r.PeerComponent,peerNearEdge,r.PeerSupportFace,r.MateNearTangencyWorld,oblique?"R72_FINITE_MATE_NEAR_AXIS":"R71_FINITE_MATE_NEAR_AXIS");
+                    if(oblique)
+                        peerNearSource=R71OriginalProfileCorner(r.PeerComponent,r.MateNearProfileWorld,ownPlane,"R72_NATIVE_MATE_NEAR_ZERO_SKIN_PROFILE_POINT");
+                    else
+                    {
+                        var v0=peerNearEdge.GetStartVertex() as Vertex;var v1=peerNearEdge.GetEndVertex() as Vertex;
+                        Need(v0!=null&&v1!=null,"R71 peer near tangency edge has missing native endpoints");
+                        var w0=R59VertexWorld(_app,r.PeerComponent,v0);var w1=R59VertexWorld(_app,r.PeerComponent,v1);
+                        bool pick0=Norm(Sub(w0,r.NearWorld))>=Norm(Sub(w1,r.NearWorld));
+                        var anchorVertex=pick0?v0:v1;peerNearAnchorWorld=pick0?w0:w1;
+                        Need(Norm(Sub(peerNearAnchorWorld,r.NearWorld))>1e-6,"R71 peer near tangency vertex coincides with unequal-width miter corner");
+                        peerNearSource=R59Datum(r.PeerComponent,anchorVertex,r.PeerSupportFace,peerNearAnchorWorld,"R71_FINITE_MATE_NEAR_TANGENCY_VERTEX");
+                    }
                 }
                 var near=R71OriginalProfileCorner(r.OwnComponent,r.OwnNearProfileWorld,ownPlane,"R71_NATIVE_OWN_NEAR_ZERO_SKIN_PROFILE_POINT");
                 var ownSource=R71OriginalProfileCorner(r.OwnComponent,r.OwnFarProfileWorld,ownPlane,"R71_NATIVE_OWN_FAR_ZERO_SKIN_PROFILE_POINT");
@@ -10540,7 +11380,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                 row.OwnSupportVerified=reference is Face2&&(Same(_app,reference,support.Native)||Same(_app,reference,support.Context));Need(row.OwnSupportVerified,"R71 guide is not attached to actual existing Face2");
                 var inverse=r.OwnComponent.GetTotalTransform(false).Inverse() as MathTransform;Func<double[],double[]> local=w=>Point(_app,Point(_app,w,inverse),sketch.ModelToSketchTransform);
                 var n=local(r.NearWorld);var f=local(r.FarWorld);var k=local(r.CornerWorld);
-                var nearSource=local(r.OwnNearProfileWorld);var farSource=local(r.OwnFarProfileWorld);var peerSource=local(r.MateFarProfileWorld);
+                var nearSource=local(r.UnequalWidthMiter&&!oblique?peerNearAnchorWorld:r.OwnNearProfileWorld);var farSource=local(r.OwnFarProfileWorld);var peerSource=local(r.MateFarProfileWorld);
                 Need(new[]{n,f,k,nearSource,farSource,peerSource}.All(v=>Math.Abs(v[2])<1e-8),"R71 virtual zero-skin guide seeds lie outside actual own Face2 plane");
                 var peerNearSeed=oblique?local(r.MateNearProfileWorld):null;
                 var starts=oblique?new[]{n,nearSource,peerNearSeed,farSource,peerSource}:new[]{n,n,k,nearSource,farSource,peerSource};
@@ -10566,10 +11406,10 @@ namespace ADDIN.Commands.AutoFrameJoint
                 merge(SegmentStart(lines[0]),SegmentStart(lines[1]));merge(SegmentEnd(lines[1]),SegmentStart(lines[2]));
                 merge(SegmentEnd(lines[2]),SegmentEnd(lines[0]));merge(SegmentEnd(lines[3]),SegmentStart(lines[0]));
                 merge(SegmentEnd(lines[4]),SegmentEnd(lines[0]));merge(SegmentEnd(lines[5]),SegmentEnd(lines[0]));
-                R59External(sketch,(int)swConstraintType_e.swConstraintType_COINCIDENT,SegmentStart(lines[3]),near,row,_app);
+                R59External(sketch,(int)swConstraintType_e.swConstraintType_COINCIDENT,SegmentStart(lines[3]),r.UnequalWidthMiter?peerNearSource:near,row,_app);
                 R59External(sketch,(int)swConstraintType_e.swConstraintType_COINCIDENT,SegmentStart(lines[4]),ownSource,row,_app);
                 R59External(sketch,(int)swConstraintType_e.swConstraintType_COINCIDENT,SegmentStart(lines[5]),mateSource,row,_app);
-                R59External(sketch,(int)swConstraintType_e.swConstraintType_PARALLEL,lines[3],nearAxis,row,_app);
+                R59External(sketch,(int)swConstraintType_e.swConstraintType_PARALLEL,lines[3],r.UnequalWidthMiter?peerNearAxis:nearAxis,row,_app);
                 R59External(sketch,(int)swConstraintType_e.swConstraintType_PARALLEL,lines[4],farOwn,row,_app);
                 R59External(sketch,(int)swConstraintType_e.swConstraintType_PARALLEL,lines[5],farMate,row,_app);
                 AddRelation(sketch,(int)swConstraintType_e.swConstraintType_PARALLEL,lines[1],lines[4]);
@@ -11450,6 +12290,8 @@ namespace ADDIN.Commands.AutoFrameJoint
             internal readonly Dictionary<int,PassiveReferenceAlias> PassiveReferenceAliases=new Dictionary<int,PassiveReferenceAlias>();
             internal readonly HashSet<string> PrivateMetadataTokenObservations=new HashSet<string>(StringComparer.Ordinal);
             internal int PendingLogicalFixedFaceFactoryCutId=-1;
+            internal int PendingLogicalFixedFaceOwnedDeleteId=-1;
+            internal Snapshot PendingLogicalFixedFaceDeleteBefore,PendingLogicalFixedFaceDeleteAfter;
             internal readonly Dictionary<int,BaselineFoldedProfileGuard> PrivateFoldedProfileGuards=new Dictionary<int,BaselineFoldedProfileGuard>();
             internal readonly Dictionary<int,PassiveFlatPatternGuard> PrivateFlatPatternGuards=new Dictionary<int,PassiveFlatPatternGuard>();
             // Observational native metadata only. These rows are deliberately
@@ -11457,12 +12299,14 @@ namespace ADDIN.Commands.AutoFrameJoint
             internal readonly Dictionary<int,GeneratedGuideFlatProfileObservation> GuideFlatProfiles=new Dictionary<int,GeneratedGuideFlatProfileObservation>();
             internal readonly Dictionary<int,GuideFlatSystemFolderGuard> GuideFlatFolders=new Dictionary<int,GuideFlatSystemFolderGuard>();
             internal readonly Dictionary<int,BaselineGuideFlatSourceGuard> BaselineGuideFlatSources=new Dictionary<int,BaselineGuideFlatSourceGuard>();
+            internal readonly Dictionary<int,BaselineGuideFlatSourceGuard> OwnedGeneralGuideFlatSources=new Dictionary<int,BaselineGuideFlatSourceGuard>();
             // Exact native definition forms are private observations only. A native
             // endpoint/Vertex can become endpoint/External10 when a later corner
             // removes that physical Vertex; the immutable logical graph below
             // still requires the same four exact owned endpoints/target positions.
             internal readonly Dictionary<int,string> GuideFlatSourceNativeDefinitionObservations=new Dictionary<int,string>();
             internal readonly HashSet<int> GuideFlatSourceFingerprintDiagnosticIds=new HashSet<int>();
+            internal readonly HashSet<int> GuideFlatSourceNumericDriftLoggedIds=new HashSet<int>();
             internal readonly HashSet<string> GuideFlatEffectiveSuppressionObservations=new HashSet<string>(StringComparer.Ordinal);
             internal ModelDoc2 Document;
             internal string Label, PrivatePath;
@@ -11480,6 +12324,9 @@ namespace ADDIN.Commands.AutoFrameJoint
             internal bool Removed, ClosedIdentityConfirmed;
             internal bool ContextMetadata, SheetMetalCompanion, DeleteFactoryFlatProfile;
             internal int DerivedSourceSketchId=-1,DerivedFlatPatternId=-1,DerivedDeletedCutId=-1;
+            internal byte[] DeleteFactoryObservationToken;
+            internal string DeleteFactoryGeometry;
+            internal int DeleteFactoryFolderId=-1;
             internal int CompanionFactoryCutId=-1,CompanionTemplateParentId=-1;
             internal double CompanionThickness,CompanionBendRadius;
             internal int[] CompanionObservedChildIds;
@@ -11915,7 +12762,7 @@ namespace ADDIN.Commands.AutoFrameJoint
             // system ancestors retain RowSame including their suppression flag.
             return a.Id==b.Id&&a.Type==b.Type&&a.Kind==b.Kind&&a.Name==b.Name&&a.ParentPath==b.ParentPath;
         }
-        private void CheckProtected(Scope scope, Snapshot now, bool exactFinal)
+        private void CheckProtected(Scope scope, Snapshot now, bool exactFinal, bool deferBaselineGuideValidation = false)
         {
             var validatedFoldedProfileOwners=new HashSet<long>();
             foreach (var original in scope.Baseline.Nodes.Values)
@@ -11927,14 +12774,14 @@ namespace ADDIN.Commands.AutoFrameJoint
                     if(generatedOriginal.Retired)
                     {
                         Need(!now.Nodes.ContainsKey(original.Id),"Retired original native guide metadata ID reappeared outside explicit boundary reconciliation");
-                        ValidateGuideFlatOwnedSource(scope,now,generatedOriginal.SourceGuideId);
+                        if(!deferBaselineGuideValidation)ValidateGuideFlatOwnedSource(scope,now,generatedOriginal.SourceGuideId,exactFinal);
                         ValidateGuideFlatSystemAuthority(scope,now,generatedOriginal.FolderId,generatedOriginal.FlatPatternId);
                     }
                     else
                     {
                         Need(now.Nodes.TryGetValue(original.Id,out live)&&R75GeneratedGuideMetadataRowSameExceptOwnSuppression(original,live),
                             "Protected baseline R75 guide metadata changed outside its own effective-suppression flag");
-                        ValidateGeneratedGuideFlatProfile(scope,now,generatedOriginal);
+                        if(!deferBaselineGuideValidation)ValidateGeneratedGuideFlatProfile(scope,now,generatedOriginal,exactFinal);
                     }
                     continue; // its source Sketch remains an immutable protected original
                 }
@@ -11966,7 +12813,7 @@ namespace ADDIN.Commands.AutoFrameJoint
             }
             if (exactFinal)
             {
-                ValidateGeneratedGuideFlatProfiles(scope,now);
+                ValidateGeneratedGuideFlatProfiles(scope,now,true);
                 var metadataIds=new HashSet<int>(scope.GuideFlatProfiles.Keys);
                 var originalGeneratedIds=new HashSet<int>(scope.GuideFlatProfiles.Values.Where(row=>row.BaselineGeneratedMetadata).Select(row=>row.Id));
                 Need(now.Nodes.Keys.Count(id=>!metadataIds.Contains(id))==scope.Baseline.Nodes.Keys.Count(id=>!originalGeneratedIds.Contains(id)),
@@ -12053,7 +12900,9 @@ namespace ADDIN.Commands.AutoFrameJoint
             // A confirmed token may never be replaced after losing identity.
             if (entry.ClosedIdentityConfirmed) RefreshToken(entry, feature);
             else { entry.PrivateToken = token; entry.ClosedIdentityConfirmed = true; }
-            entry.Name = feature.Name; Mark("CONFIRMED_CLOSED_" + scope.Label + "_" + id);
+            entry.Name = feature.Name;
+            if(IsGeneralGuideRole(entry.Role))CaptureOwnedGeneralGuideFlatSource(scope,feature,entry);
+            Mark("CONFIRMED_CLOSED_" + scope.Label + "_" + id);
             return Public(entry);
 
             }
@@ -12757,16 +13606,51 @@ namespace ADDIN.Commands.AutoFrameJoint
             internal int RetiredByFactoryCutId=-1,RetiredByOwnedDeleteId=-1;
             internal bool Retired;
             internal bool BaselineGeneratedMetadata;
+            internal bool SourceCongruent;
+            internal string NativeLineShapeFingerprint,OriginalBaselineLineShapeFingerprint,OriginalStaleLineShapeFingerprint,NativeParentFingerprint;
+        }
+        internal sealed class BaselineSketchChangeReport
+        {
+            internal bool HasRealChange;
+            internal double MaxNumericDelta;
+            internal string[] ChangedKeys=new string[0];
+            internal string[] Reasons=new string[0];
+            internal string Summary;
         }
         private sealed class BaselineGuideFlatSourceGuard
         {
             internal int Id;
             internal byte[] Token;
+            internal string SketchName;
             internal string DefinitionFingerprint;
+            internal string AuthoredLayerSnapshot;
+            internal bool GeneralDefinition,PassiveOriginalMetadataOnly;
+            internal bool AffectedByCut;
+            internal string LatestAffectedSummary,LastLoggedAffectedSignature;
+            internal readonly NativeDatumEdgeOracle.Store OriginalEdges=new NativeDatumEdgeOracle.Store();
+            internal readonly Dictionary<string,ProjectedCutRelation> ProjectedCutRelations =
+                new Dictionary<string,ProjectedCutRelation>(StringComparer.Ordinal);
             internal byte[] OriginalSupportToken,AcceptedSupportToken,OriginalSupportOwnerToken;
             internal double[] OriginalSupportPlane;
             internal int OriginalSupportOwnerId=-1,AcceptedSupportFactoryCutId=-1;
             internal int LastAliasReverifiedFactoryCutId=-1;
+        }
+        internal void CopyBaselineSketchWarningsTo(List<string> destination)
+        {
+            if(destination==null)return;
+            var seen=new HashSet<string>(destination,StringComparer.Ordinal);
+            for(int i=0;i<2&&i<Scopes.Length;i++)
+            {
+                var scope=Scopes[i];
+                string partName=String.IsNullOrWhiteSpace(scope.PrivatePath)?scope.Label:Path.GetFileNameWithoutExtension(scope.PrivatePath);
+                foreach(var guard in scope.BaselineGuideFlatSources.Values.OrderBy(item=>item.Id))
+                {
+                    if(!guard.AffectedByCut||String.IsNullOrWhiteSpace(guard.LatestAffectedSummary))continue;
+                    string sketchName=String.IsNullOrWhiteSpace(guard.SketchName)?("Sketch#"+guard.Id):guard.SketchName;
+                    string entry="["+partName+"] "+sketchName+" ("+guard.LatestAffectedSummary+")";
+                    if(seen.Add(entry))destination.Add(entry);
+                }
+            }
         }
         private sealed class GuideFlatSystemFolderGuard
         {
@@ -12780,7 +13664,8 @@ namespace ADDIN.Commands.AutoFrameJoint
             return source!=null&&!source.Removed&&source.Scope!=Scopes[2]&&source.Kind=="ProfileFeature"&&
                 source.ClosedIdentityConfirmed&&source.PrivateToken!=null&&!source.ContextMetadata&&
                 !source.SheetMetalCompanion&&!source.DeleteFactoryFlatProfile&&source.Role!=null&&
-                source.Role.StartsWith("MEASURED_PLANE_BASIS:",StringComparison.Ordinal)&&
+                (source.Role.StartsWith("MEASURED_PLANE_BASIS:",StringComparison.Ordinal)||
+                    (IsGeneralGuideRole(source.Role)&&source.Scope.OwnedGeneralGuideFlatSources.ContainsKey(source.Id)))&&
                 !source.Scope.Baseline.Nodes.ContainsKey(source.Id);
         }
         private void CaptureGuideFlatSystemFolderGuards(Scope scope)
@@ -12845,15 +13730,15 @@ namespace ADDIN.Commands.AutoFrameJoint
             ResolveExactSystemMetadataToken(scope,container,flatGuard.PrivateObservationToken,flatId,"FlatPattern");
             ValidateFlatDefinitionWithLogicalFixedFace(scope,snapshot,flat.Feature,flatGuard);
         }
-        private Feature ValidateGuideFlatOwnedSource(Scope scope,Snapshot snapshot,int sourceId)
+        private Feature ValidateGuideFlatOwnedSource(Scope scope,Snapshot snapshot,int sourceId,bool strictBaselineUnchanged=false)
         {
             Entry source=EntryFor(scope,sourceId);Node live=null;
             BaselineGuideFlatSourceGuard baselineSource;
             bool baseline=scope.BaselineGuideFlatSources.TryGetValue(sourceId,out baselineSource);
             Need((baseline||IsConfirmedPlaneBasisGuide(source))&&snapshot.Nodes.TryGetValue(sourceId,out live)&&
                 live.Type=="ProfileFeature"&&live.Kind=="ProfileFeature"&&!live.Suppressed&&!live.Feature.IsRolledBack()&&
-                live.ParentPath.EndsWith("/OWNER=NONE",StringComparison.Ordinal),
-                "Generated guide flat-profile has no exact unabsorbed confirmed owned plane-basis guide source");
+                (baseline||live.ParentPath.EndsWith("/OWNER=NONE",StringComparison.Ordinal)),
+                "Generated guide flat-profile has no exact protected original or confirmed owned source");
             Feature feature;
             if(baseline)
             {
@@ -12865,13 +13750,50 @@ namespace ADDIN.Commands.AutoFrameJoint
                 Need(state==0&&feature!=null&&feature.GetID()==sourceId&&Same(feature,live.Feature)&&current!=null&&returned!=null&&
                     current.SequenceEqual(baselineSource.Token)&&returned.SequenceEqual(baselineSource.Token),
                     "Protected baseline guide source exact native persistent identity changed");
-                string currentDefinitionFingerprint=GuideFlatSourceDefinitionFingerprint(scope,feature);
-                if(currentDefinitionFingerprint!=baselineSource.DefinitionFingerprint)
-                    TraceBaselineGuideSourceFingerprintMismatch(scope,feature,baselineSource.DefinitionFingerprint,currentDefinitionFingerprint);
-                Need(currentDefinitionFingerprint==baselineSource.DefinitionFingerprint,
-                    "Protected baseline guide source geometry/support/relation-definition history changed");
+                string currentAuthored=CaptureBaselineAuthoredLayerSnapshot(scope,feature);
+                var change=CompareBaselineSketchSnapshots(baselineSource.AuthoredLayerSnapshot,currentAuthored);
+                if(!change.HasRealChange)
+                {
+                    baselineSource.AffectedByCut=false;
+                    baselineSource.LatestAffectedSummary=null;
+                    if(currentAuthored!=baselineSource.AuthoredLayerSnapshot&&scope.GuideFlatSourceNumericDriftLoggedIds.Add(sourceId))
+                        Trace.WriteLine("[AFJ-R77] BASELINE_GUIDE_NUMERIC_DRIFT_ACCEPTED scope="+scope.Label+" source_id="+sourceId+
+                            " max_delta="+change.MaxNumericDelta.ToString("G6",CultureInfo.InvariantCulture)+
+                            " tolerance="+GuideFingerprintNumericTolerance.ToString("G2",CultureInfo.InvariantCulture));
+                    return feature;
+                }
+                baselineSource.AffectedByCut=true;
+                baselineSource.LatestAffectedSummary=change.Summary;
+                if(strictBaselineUnchanged)
+                {
+                    TraceBaselineGuideSourceFingerprintMismatch(scope,feature,baselineSource.AuthoredLayerSnapshot,currentAuthored);
+                    Need(false,"Protected baseline guide source was not restored to baseline: "+change.Summary);
+                }
+                string sig=String.Join(",",change.ChangedKeys)+"|"+change.Summary;
+                if(!String.Equals(baselineSource.LastLoggedAffectedSignature,sig,StringComparison.Ordinal))
+                {
+                    baselineSource.LastLoggedAffectedSignature=sig;
+                    Trace.WriteLine("[AFJ-R77] BASELINE_SKETCH_AFFECTED_WARNING scope="+scope.Label+" source_id="+sourceId+
+                        " sketch="+baselineSource.SketchName+" changed_keys="+String.Join(",",change.ChangedKeys)+
+                        " reasons="+change.Summary+" policy=CONTINUE_AND_WARN");
+                }
+                return feature;
             }
             else feature=Resolve(source,snapshot);
+            BaselineGuideFlatSourceGuard ownedGeneral;
+            if(!baseline&&scope.OwnedGeneralGuideFlatSources.TryGetValue(sourceId,out ownedGeneral))
+            {
+                string definition=GeneralGuideFlatSourceDefinitionFingerprint(scope,feature,ownedGeneral,true);
+                double ownedDriftDelta;
+                bool ownedEquivalent=AreGuideFingerprintsEquivalent(ownedGeneral.DefinitionFingerprint,definition,out ownedDriftDelta);
+                if(!ownedEquivalent)TraceBaselineGuideSourceFingerprintMismatch(scope,feature,ownedGeneral.DefinitionFingerprint,definition);
+                else if(definition!=ownedGeneral.DefinitionFingerprint&&scope.GuideFlatSourceNumericDriftLoggedIds.Add(sourceId))
+                    Trace.WriteLine("[AFJ-R77] OWNED_GUIDE_NUMERIC_DRIFT_ACCEPTED scope="+scope.Label+" source_id="+sourceId+
+                        " max_delta="+ownedDriftDelta.ToString("G6",CultureInfo.InvariantCulture)+
+                        " tolerance="+GuideFingerprintNumericTolerance.ToString("G2",CultureInfo.InvariantCulture));
+                Need(ownedEquivalent,"Confirmed native guide full geometry/relation/support fingerprint changed");
+                return feature;
+            }
             var sketch=feature==null?null:feature.GetSpecificFeature2() as Sketch;
             Need(sketch!=null&&!sketch.Is3D()&&sketch.GetConstrainedStatus()==(int)swConstrainedStatus_e.swFullyConstrained&&
                 sketch.RelationManager.GetRelationsCount((int)swSketchRelationFilterType_e.swDangling)==0&&
@@ -12885,8 +13807,688 @@ namespace ADDIN.Commands.AutoFrameJoint
             Need(referenceType==2&&reference is Face2,"Generated guide flat-profile source lost its actual Face2 support");
             return feature;
         }
+        private string CaptureBaselineAuthoredLayerSnapshot(Scope scope,Feature feature)
+        {
+            var sketch=feature==null?null:feature.GetSpecificFeature2() as Sketch;
+            Need(sketch!=null&&!feature.IsSuppressed()&&!feature.IsRolledBack(),
+                "Protected baseline guide source is not an active closed native Sketch");
+            int featureId=feature.GetID();
+            bool is3D=sketch.Is3D();
+            int constraintStatus=sketch.GetConstrainedStatus();
+            int dangling=sketch.RelationManager.GetRelationsCount((int)swSketchRelationFilterType_e.swDangling);
+            int overdefining=sketch.RelationManager.GetRelationsCount((int)swSketchRelationFilterType_e.swOverDefining);
+            Func<double[],string> coords=values=>values==null||values.Length==0||!values.All(AfjTemporaryBoolean.Finite)
+                ?"NONFINITE"
+                :String.Join(",",values.Select(value=>value.ToString("R",CultureInfo.InvariantCulture)));
+            Func<SketchPoint,string> pointCoords=pt=>pt==null?"NULL_PT":coords(new[]{pt.X,pt.Y,pt.Z});
+            Func<Array,string> idKey=ids=>ids!=null&&ids.Length==2
+                ?(Convert.ToInt32(ids.GetValue(0),CultureInfo.InvariantCulture)+","+Convert.ToInt32(ids.GetValue(1),CultureInfo.InvariantCulture))
+                :"NO_ID";
+            var authoredSegmentIds=new HashSet<string>(StringComparer.Ordinal);
+            var authoredPointIds=new HashSet<string>(StringComparer.Ordinal);
+            var segmentRows=new List<string>();
+            var rawSegments=sketch.GetSketchSegments() as Array;
+            if(rawSegments!=null)
+            {
+                foreach(var seg in rawSegments.Cast<object>().OfType<SketchSegment>())
+                {
+                    var owner=seg.GetSketch() as Feature;
+                    if(owner==null||owner.GetID()!=featureId)continue;
+                    string key=idKey(seg.GetID() as Array);
+                    authoredSegmentIds.Add(key);
+                    string construction=seg.ConstructionGeometry?"1":"0";
+                    var line=seg as SketchLine;
+                    var arc=seg as SketchArc;
+                    if(line!=null)
+                    {
+                        segmentRows.Add("LINE|"+key+"|c="+construction+"|"+
+                            pointCoords(line.GetStartPoint2() as SketchPoint)+"|"+
+                            pointCoords(line.GetEndPoint2() as SketchPoint));
+                    }
+                    else if(arc!=null)
+                    {
+                        double radius=arc.GetRadius();
+                        string radiusText=AfjTemporaryBoolean.Finite(radius)?radius.ToString("R",CultureInfo.InvariantCulture):"NONFINITE";
+                        segmentRows.Add("ARC|"+key+"|c="+construction+"|circle="+arc.IsCircle()+
+                            "|r="+radiusText+"|ctr="+pointCoords(arc.GetCenterPoint2() as SketchPoint)+
+                            "|s="+pointCoords(arc.GetStartPoint2() as SketchPoint)+
+                            "|e="+pointCoords(arc.GetEndPoint2() as SketchPoint));
+                    }
+                    else
+                    {
+                        double len=seg.GetLength();
+                        string lenText=AfjTemporaryBoolean.Finite(len)?len.ToString("R",CultureInfo.InvariantCulture):"NONFINITE";
+                        segmentRows.Add("SEG|"+seg.GetType()+"|"+key+"|c="+construction+"|len="+lenText);
+                    }
+                }
+            }
+            var pointRows=new List<string>();
+            var rawPoints=sketch.GetSketchPoints2() as Array;
+            if(rawPoints!=null)
+            {
+                foreach(var pt in rawPoints.Cast<object>().OfType<SketchPoint>())
+                {
+                    var owner=pt.GetSketch() as Feature;
+                    if(owner==null||owner.GetID()!=featureId)continue;
+                    if(pt.Type==-1||pt.Type==(int)swSketchPointType_e.swSketchPointType_External)continue;
+                    string key=idKey(pt.GetID() as Array);
+                    authoredPointIds.Add(key);
+                    pointRows.Add("POINT|"+key+"|type="+pt.Type+"|status="+pt.Status+"|"+pointCoords(pt));
+                }
+            }
+            // Layer-2 filter: external geometry (Edges, Vertices, Faces, Features,
+            // peer-sketch entities, and SOLIDWORKS-generated external proxy segments/points)
+            // is normalized to "EXT_REF" so shortening/splitting an external edge or
+            // flipping Vertex<->External10 does not trigger false positives, while a
+            // lost/dangling reference flips "EXT_REF" -> "NULL" / "NULL_ARR".
+            Func<object,string> classifyEntity=value=>{
+                if(value==null)return "NULL";
+                var pt=value as SketchPoint;
+                if(pt!=null)
+                {
+                    var owner=pt.GetSketch() as Feature;
+                    if(owner!=null&&owner.GetID()==featureId&&
+                        pt.Type!=-1&&pt.Type!=(int)swSketchPointType_e.swSketchPointType_External)
+                    {
+                        string key=idKey(pt.GetID() as Array);
+                        if(authoredPointIds.Contains(key))return "AUTH_PT|"+key;
+                    }
+                    return "EXT_REF";
+                }
+                var seg=value as SketchSegment;
+                if(seg!=null)
+                {
+                    var owner=seg.GetSketch() as Feature;
+                    if(owner!=null&&owner.GetID()==featureId)
+                    {
+                        string key=idKey(seg.GetID() as Array);
+                        if(authoredSegmentIds.Contains(key))return "AUTH_SEG|"+key;
+                    }
+                    return "EXT_REF";
+                }
+                return "EXT_REF";
+            };
+            Func<Array,string> formatSlots=arr=>{
+                if(arr==null)return "NULL_ARR";
+                var parts=new string[arr.Length];
+                for(int i=0;i<arr.Length;i++)parts[i]=i+":"+classifyEntity(arr.GetValue(i));
+                return "["+String.Join(";",parts)+"]";
+            };
+            Func<SketchRelation,string> formatRelation=rel=>{
+                if(rel==null)return "NULL_REL";
+                int relType=rel.GetRelationType();
+                bool suppressed=rel.Suppressed;
+                int entityCount=rel.GetEntitiesCount();
+                Array entitiesArr=null,defsArr=null;
+                try{entitiesArr=rel.GetEntities() as Array;}catch{entitiesArr=null;}
+                try{defsArr=rel.GetDefinitionEntities2() as Array;}catch{defsArr=null;}
+                return "type="+relType+"|sup="+(suppressed?1:0)+"|cnt="+entityCount+
+                    "|ent="+formatSlots(entitiesArr)+"|def="+formatSlots(defsArr);
+            };
+            var relationRows=new List<string>();
+            var rawRelations=sketch.RelationManager.GetRelations((int)swSketchRelationFilterType_e.swAll) as Array;
+            if(rawRelations!=null)
+                foreach(var rel in rawRelations.Cast<object>().OfType<SketchRelation>())relationRows.Add(formatRelation(rel));
+            var danglingRows=new List<string>();
+            var rawDangling=sketch.RelationManager.GetRelations((int)swSketchRelationFilterType_e.swDangling) as Array;
+            if(rawDangling!=null)
+                foreach(var rel in rawDangling.Cast<object>().OfType<SketchRelation>())danglingRows.Add(formatRelation(rel));
+            var dimensionRows=new List<string>();
+            for(DisplayDimension display=feature.GetFirstDisplayDimension() as DisplayDimension;
+                display!=null&&dimensionRows.Count<256;
+                display=feature.GetNextDisplayDimension(display) as DisplayDimension)
+            {
+                var dim=display.GetDimension2(0) as Dimension;
+                if(dim==null)continue;
+                double val=dim.SystemValue;
+                string valText=AfjTemporaryBoolean.Finite(val)?val.ToString("R",CultureInfo.InvariantCulture):"NONFINITE";
+                dimensionRows.Add(dim.FullName+"|driven="+dim.DrivenState+"|"+valText);
+            }
+            var parents=FoldedProfileParents(feature);
+            var parentRows=parents.Select(p=>p.GetID().ToString(CultureInfo.InvariantCulture)+"|"+p.GetTypeName2()+"|"+p.Name)
+                .OrderBy(v=>v,StringComparer.Ordinal).ToArray();
+            int referenceType=0;object reference=null;
+            try{reference=sketch.GetReferenceEntity(ref referenceType);}catch{referenceType=-1;reference=null;}
+            var supportFace=reference as Face2;
+            var supportFeature=reference as Feature;
+            string supportOwner="NONE";
+            double[] supportPlane=null;
+            if(referenceType==2&&supportFace!=null)
+            {
+                var faceOwner=supportFace.GetFeature() as Feature;
+                supportOwner=faceOwner==null?"NULL_FACE_OWNER"
+                    :(faceOwner.GetID().ToString(CultureInfo.InvariantCulture)+"|"+faceOwner.GetTypeName2()+"|"+faceOwner.Name);
+                try{supportPlane=LogicalFixedFacePlane(supportFace);}catch{supportPlane=null;}
+            }
+            else if(referenceType==4&&supportFeature!=null)
+            {
+                supportOwner=supportFeature.GetID().ToString(CultureInfo.InvariantCulture)+"|"+supportFeature.GetTypeName2()+"|"+supportFeature.Name;
+            }
+            else if(reference!=null)
+            {
+                supportOwner="REF_TYPE_"+referenceType;
+            }
+            var transform=sketch.ModelToSketchTransform;
+            var matrix=transform==null?null:transform.ArrayData as double[];
+            var payload=new Dictionary<string,object>{
+                {"is_3d",is3D},
+                {"constraint_status",constraintStatus},
+                {"dangling",dangling},
+                {"overdefining",overdefining},
+                {"support_type",referenceType},
+                {"support_owner",supportOwner},
+                {"support_plane",supportPlane},
+                {"protected_parents",parentRows},
+                {"segments",segmentRows.OrderBy(v=>v,StringComparer.Ordinal).ToArray()},
+                {"points",pointRows.OrderBy(v=>v,StringComparer.Ordinal).ToArray()},
+                {"relations",relationRows.OrderBy(v=>v,StringComparer.Ordinal).ToArray()},
+                {"dangling_relations",danglingRows.OrderBy(v=>v,StringComparer.Ordinal).ToArray()},
+                {"dimensions",dimensionRows.OrderBy(v=>v,StringComparer.Ordinal).ToArray()},
+                {"model_to_sketch",matrix}
+            };
+            return new JavaScriptSerializer{MaxJsonLength=Int32.MaxValue}.Serialize(payload);
+        }
+        private static int CountTokenOccurrences(string[] rows,string token)
+        {
+            if(rows==null||String.IsNullOrEmpty(token))return 0;
+            int count=0;
+            foreach(string row in rows)
+            {
+                if(String.IsNullOrEmpty(row))continue;
+                int pos=0;
+                while((pos=row.IndexOf(token,pos,StringComparison.Ordinal))>=0){count++;pos+=token.Length;}
+            }
+            return count;
+        }
+        private static bool TryGetIntValue(IDictionary<string,object> dict,string key,out int value)
+        {
+            value=0;object raw;
+            if(dict==null||!dict.TryGetValue(key,out raw)||raw==null)return false;
+            try{value=Convert.ToInt32(raw,CultureInfo.InvariantCulture);return true;}catch{return false;}
+        }
+        internal static BaselineSketchChangeReport CompareBaselineSketchSnapshots(string baselineJson,string currentJson,
+            double tolerance=GuideFingerprintNumericTolerance)
+        {
+            var report=new BaselineSketchChangeReport();
+            if(String.Equals(baselineJson,currentJson,StringComparison.Ordinal))return report;
+            if(baselineJson==null||currentJson==null)
+            {
+                report.HasRealChange=true;
+                report.ChangedKeys=new[]{"snapshot"};
+                report.Reasons=new[]{"không đọc được cấu trúc sketch"};
+                report.Summary=report.Reasons[0];
+                return report;
+            }
+            var serializer=new JavaScriptSerializer{MaxJsonLength=Int32.MaxValue,RecursionLimit=64};
+            var oldFields=serializer.DeserializeObject(baselineJson) as IDictionary<string,object>;
+            var newFields=serializer.DeserializeObject(currentJson) as IDictionary<string,object>;
+            if(oldFields==null||newFields==null)
+            {
+                report.HasRealChange=true;
+                report.ChangedKeys=new[]{"snapshot"};
+                report.Reasons=new[]{"không giải mã được snapshot sketch"};
+                report.Summary=report.Reasons[0];
+                return report;
+            }
+            var changed=new List<string>();
+            double maxDelta=0.0;
+            var allKeys=oldFields.Keys.Union(newFields.Keys).OrderBy(k=>k,StringComparer.Ordinal).ToArray();
+            foreach(string key in allKeys)
+            {
+                object oldVal=null,newVal=null;
+                bool hasOld=oldFields.TryGetValue(key,out oldVal),hasNew=newFields.TryGetValue(key,out newVal);
+                double localDelta=0.0;
+                if(hasOld!=hasNew||!AreJsonValuesEquivalent(oldVal,newVal,tolerance,null,ref localDelta))
+                    changed.Add(key);
+                else if(localDelta>maxDelta)maxDelta=localDelta;
+            }
+            report.MaxNumericDelta=maxDelta;
+            if(changed.Count==0)return report;
+            report.HasRealChange=true;
+            report.ChangedKeys=changed.ToArray();
+            var changedSet=new HashSet<string>(changed,StringComparer.Ordinal);
+            var reasons=new List<string>();
+            if(changedSet.Contains("segments")||changedSet.Contains("points"))
+                reasons.Add("dịch chuyển hình học");
+            if(changedSet.Contains("dimensions"))
+                reasons.Add("đổi kích thước");
+            bool danglingReasonAdded=false;
+            if(changedSet.Contains("dangling")||changedSet.Contains("dangling_relations"))
+            {
+                int oldD,newD;
+                if(TryGetIntValue(oldFields,"dangling",out oldD)&&TryGetIntValue(newFields,"dangling",out newD)&&oldD!=newD)
+                {
+                    reasons.Add(newD>oldD
+                        ?String.Format(CultureInfo.InvariantCulture,"tăng lỗi dangling ({0}→{1})",oldD,newD)
+                        :String.Format(CultureInfo.InvariantCulture,"thay đổi lỗi dangling ({0}→{1})",oldD,newD));
+                }
+                else reasons.Add("thay đổi ràng buộc dangling");
+                danglingReasonAdded=true;
+            }
+            bool overReasonAdded=false;
+            if(changedSet.Contains("overdefining"))
+            {
+                int oldO,newO;
+                if(TryGetIntValue(oldFields,"overdefining",out oldO)&&TryGetIntValue(newFields,"overdefining",out newO)&&oldO!=newO)
+                    reasons.Add(String.Format(CultureInfo.InvariantCulture,"lỗi ràng buộc quá mức ({0}→{1})",oldO,newO));
+                else reasons.Add("lỗi ràng buộc quá mức");
+                overReasonAdded=true;
+            }
+            if(changedSet.Contains("relations"))
+            {
+                string[] oldRels=null,newRels=null;
+                object oldRelObj,newRelObj;
+                if(oldFields.TryGetValue("relations",out oldRelObj)&&oldRelObj is System.Collections.IList)
+                    TryExtractStringArray((System.Collections.IList)oldRelObj,out oldRels);
+                if(newFields.TryGetValue("relations",out newRelObj)&&newRelObj is System.Collections.IList)
+                    TryExtractStringArray((System.Collections.IList)newRelObj,out newRels);
+                int oldNulls=CountTokenOccurrences(oldRels,":NULL")+CountTokenOccurrences(oldRels,"NULL_ARR");
+                int newNulls=CountTokenOccurrences(newRels,":NULL")+CountTokenOccurrences(newRels,"NULL_ARR");
+                if(newNulls>oldNulls)reasons.Add("mất tham chiếu ngoài");
+                else if(!danglingReasonAdded)reasons.Add("thay đổi ràng buộc");
+            }
+            if(changedSet.Contains("constraint_status")&&!danglingReasonAdded&&!overReasonAdded)
+                reasons.Add("thay đổi trạng thái ràng buộc");
+            if(changedSet.Contains("support_type")||changedSet.Contains("support_owner")||
+                changedSet.Contains("support_plane")||changedSet.Contains("model_to_sketch"))
+                reasons.Add("thay đổi mặt tham chiếu");
+            if(changedSet.Contains("protected_parents"))
+                reasons.Add("thay đổi feature cha");
+            if(reasons.Count==0)reasons.Add("thay đổi cấu trúc sketch");
+            report.Reasons=reasons.ToArray();
+            report.Summary=String.Join(", ",reasons);
+            return report;
+        }
         private bool IsQualifiedGuideFlatSource(Scope scope,int id)
         {return scope.BaselineGuideFlatSources.ContainsKey(id)||IsConfirmedPlaneBasisGuide(EntryFor(scope,id));}
+        internal const double GuideFingerprintNumericTolerance=1e-8;
+        private static bool IsFingerprintTokenDelimiter(char ch)
+        {return ch=='|'||ch==';'||ch==','||ch=='='||ch==':'||ch=='['||ch==']'||ch=='{'||ch=='}'||ch=='"';}
+        private static bool TryParseStrictFiniteDouble(string token,out double value)
+        {
+            value=0.0;
+            if(String.IsNullOrEmpty(token)||token.Length>32)return false;
+            char first=token[0];
+            if(first==' '||first=='\t'||token[token.Length-1]==' '||token[token.Length-1]=='\t')return false;
+            int digitsStart=(first=='-'||first=='+')?1:0;
+            if(digitsStart>=token.Length)return false;
+            if(token[digitsStart]=='0'&&digitsStart+1<token.Length&&
+                token[digitsStart+1]!='.'&&token[digitsStart+1]!='e'&&token[digitsStart+1]!='E')
+                return false;
+            if(!Double.TryParse(token,
+                NumberStyles.AllowLeadingSign|NumberStyles.AllowDecimalPoint|NumberStyles.AllowExponent,
+                CultureInfo.InvariantCulture,out value))
+                return false;
+            return AfjTemporaryBoolean.Finite(value)&&Math.Abs(value)<=1e9;
+        }
+        internal static bool AreNumericTokenStringsEquivalent(string baseline,string current,double tolerance,ref double maxNumericDelta)
+        {
+            if(String.Equals(baseline,current,StringComparison.Ordinal))return true;
+            if(baseline==null||current==null)return false;
+            int ia=0,ib=0,na=baseline.Length,nb=current.Length;
+            while(ia<na&&ib<nb)
+            {
+                bool da=IsFingerprintTokenDelimiter(baseline[ia]),db=IsFingerprintTokenDelimiter(current[ib]);
+                if(da||db)
+                {
+                    if(!da||!db||baseline[ia]!=current[ib])return false;
+                    ia++;ib++;
+                    continue;
+                }
+                int ja=ia,jb=ib;
+                while(ja<na&&!IsFingerprintTokenDelimiter(baseline[ja]))ja++;
+                while(jb<nb&&!IsFingerprintTokenDelimiter(current[jb]))jb++;
+                int la=ja-ia,lb=jb-ib;
+                if(la!=lb||String.CompareOrdinal(baseline,ia,current,ib,la)!=0)
+                {
+                    string ta=baseline.Substring(ia,la),tb=current.Substring(ib,lb);
+                    bool signedZero=(ta=="0"&&tb=="-0")||(ta=="-0"&&tb=="0");
+                    if(!signedZero)
+                    {
+                        bool hasFloatSyntax=ta.IndexOf('.')>=0||ta.IndexOf('e')>=0||ta.IndexOf('E')>=0||
+                            tb.IndexOf('.')>=0||tb.IndexOf('e')>=0||tb.IndexOf('E')>=0;
+                        if(!hasFloatSyntax)return false;
+                        double va,vb;
+                        if(!TryParseStrictFiniteDouble(ta,out va)||!TryParseStrictFiniteDouble(tb,out vb))return false;
+                        double delta=Math.Abs(va-vb);
+                        if(delta>tolerance)return false;
+                        if(delta>maxNumericDelta)maxNumericDelta=delta;
+                    }
+                }
+                ia=ja;ib=jb;
+            }
+            return ia==na&&ib==nb;
+        }
+        internal static bool AreNumericTokenStringsEquivalent(string baseline,string current,double tolerance=GuideFingerprintNumericTolerance)
+        {double delta=0.0;return AreNumericTokenStringsEquivalent(baseline,current,tolerance,ref delta);}
+        private static bool AreStringArraysEquivalent(string[] a,string[] b,double tolerance,ref double maxNumericDelta)
+        {
+            if(a.Length!=b.Length)return false;
+            var unmatchedA=new List<int>();var unmatchedB=new List<int>();
+            for(int i=0;i<a.Length;i++)
+            {
+                double localDelta=0.0;
+                if(AreNumericTokenStringsEquivalent(a[i],b[i],tolerance,ref localDelta))
+                {if(localDelta>maxNumericDelta)maxNumericDelta=localDelta;}
+                else {unmatchedA.Add(i);unmatchedB.Add(i);}
+            }
+            if(unmatchedA.Count==0)return true;
+            if(unmatchedA.Count>128)return false;
+            int m=unmatchedA.Count;
+            var adj=new List<Tuple<int,double>>[m];
+            for(int u=0;u<m;u++)
+            {
+                adj[u]=new List<Tuple<int,double>>();
+                string sa=a[unmatchedA[u]];
+                for(int v=0;v<m;v++)
+                {
+                    double d=0.0;
+                    if(AreNumericTokenStringsEquivalent(sa,b[unmatchedB[v]],tolerance,ref d))
+                        adj[u].Add(Tuple.Create(v,d));
+                }
+                if(adj[u].Count==0)return false;
+            }
+            var matchB=new int[m];var matchDelta=new double[m];
+            for(int v=0;v<m;v++)matchB[v]=-1;
+            Func<int,bool[],bool> dfs=null;
+            dfs=(u,seen)=>{
+                foreach(var edge in adj[u])
+                {
+                    int v=edge.Item1;
+                    if(seen[v])continue;
+                    seen[v]=true;
+                    if(matchB[v]<0||dfs(matchB[v],seen))
+                    {matchB[v]=u;matchDelta[v]=edge.Item2;return true;}
+                }
+                return false;
+            };
+            for(int u=0;u<m;u++)if(!dfs(u,new bool[m]))return false;
+            for(int v=0;v<m;v++)if(matchDelta[v]>maxNumericDelta)maxNumericDelta=matchDelta[v];
+            return true;
+        }
+        private static bool IsJsonInteger(object value)
+        {return value is sbyte||value is byte||value is short||value is ushort||value is int||value is uint||value is long||value is ulong;}
+        private static bool IsJsonNumber(object value)
+        {return IsJsonInteger(value)||value is float||value is double||value is decimal;}
+        private static bool TryExtractStringArray(System.Collections.IList list,out string[] strings)
+        {
+            strings=null;
+            var typed=list as string[];
+            if(typed!=null){strings=typed;return true;}
+            var result=new string[list.Count];
+            for(int i=0;i<list.Count;i++)
+            {
+                var item=list[i] as string;
+                if(item==null)return false;
+                result[i]=item;
+            }
+            strings=result;return true;
+        }
+        internal static bool AreJsonValuesEquivalent(object a,object b,double tolerance,string ignoreKey,ref double maxNumericDelta)
+        {
+            if(ReferenceEquals(a,b))return true;
+            if(a==null||b==null)return false;
+            var sa=a as string;var sb=b as string;
+            if(sa!=null&&sb!=null)return AreNumericTokenStringsEquivalent(sa,sb,tolerance,ref maxNumericDelta);
+            if(a is bool&&b is bool)return (bool)a==(bool)b;
+            if(IsJsonNumber(a)&&IsJsonNumber(b))
+            {
+                if(IsJsonInteger(a)&&IsJsonInteger(b))
+                    return Convert.ToDecimal(a,CultureInfo.InvariantCulture)==Convert.ToDecimal(b,CultureInfo.InvariantCulture);
+                double da=Convert.ToDouble(a,CultureInfo.InvariantCulture),db=Convert.ToDouble(b,CultureInfo.InvariantCulture);
+                if(!AfjTemporaryBoolean.Finite(da)||!AfjTemporaryBoolean.Finite(db))return false;
+                double delta=Math.Abs(da-db);
+                if(delta>tolerance)return false;
+                if(delta>maxNumericDelta)maxNumericDelta=delta;
+                return true;
+            }
+            var dictA=a as IDictionary<string,object>;var dictB=b as IDictionary<string,object>;
+            if(dictA!=null&&dictB!=null)
+            {
+                if(dictA.Count!=dictB.Count)return false;
+                foreach(var pair in dictA)
+                {
+                    object valueB;
+                    if(!dictB.TryGetValue(pair.Key,out valueB))return false;
+                    if(ignoreKey!=null&&pair.Key==ignoreKey)continue;
+                    if(!AreJsonValuesEquivalent(pair.Value,valueB,tolerance,null,ref maxNumericDelta))return false;
+                }
+                return true;
+            }
+            var listA=a as System.Collections.IList;var listB=b as System.Collections.IList;
+            if(listA!=null&&listB!=null)
+            {
+                if(listA.Count!=listB.Count)return false;
+                string[] strA,strB;
+                if(TryExtractStringArray(listA,out strA)&&TryExtractStringArray(listB,out strB))
+                    return AreStringArraysEquivalent(strA,strB,tolerance,ref maxNumericDelta);
+                for(int i=0;i<listA.Count;i++)
+                    if(!AreJsonValuesEquivalent(listA[i],listB[i],tolerance,null,ref maxNumericDelta))return false;
+                return true;
+            }
+            return false;
+        }
+        internal static bool AreJsonDictionariesEquivalent(IDictionary<string,object> a,IDictionary<string,object> b,
+            double tolerance,string ignoreKey,out double maxNumericDelta)
+        {
+            maxNumericDelta=0.0;
+            return AreJsonValuesEquivalent(a,b,tolerance,ignoreKey,ref maxNumericDelta);
+        }
+        internal static bool AreJsonDictionariesEquivalent(IDictionary<string,object> a,IDictionary<string,object> b,
+            double tolerance,string ignoreKey)
+        {double delta;return AreJsonDictionariesEquivalent(a,b,tolerance,ignoreKey,out delta);}
+        internal static bool AreGuideFingerprintsEquivalent(string baselineJson,string currentJson,out double maxNumericDelta,
+            double tolerance=GuideFingerprintNumericTolerance)
+        {
+            maxNumericDelta=0.0;
+            if(String.Equals(baselineJson,currentJson,StringComparison.Ordinal))return true;
+            if(baselineJson==null||currentJson==null)return false;
+            try
+            {
+                var serializer=new JavaScriptSerializer{MaxJsonLength=Int32.MaxValue,RecursionLimit=64};
+                object a=serializer.DeserializeObject(baselineJson);
+                object b=serializer.DeserializeObject(currentJson);
+                return AreJsonValuesEquivalent(a,b,tolerance,null,ref maxNumericDelta);
+            }
+            catch{return false;}
+        }
+        internal static bool AreGuideFingerprintsEquivalent(string baselineJson,string currentJson,
+            double tolerance=GuideFingerprintNumericTolerance)
+        {double delta;return AreGuideFingerprintsEquivalent(baselineJson,currentJson,out delta,tolerance);}
+        private void TracePassiveOriginalChangedEdgeIdentity(Scope scope,Feature source,string baseline,string current)
+        {
+            // Failure-path observations only. This method never canonicalizes a
+            // token, modifies a guard, accepts an alias or edits native geometry.
+            try
+            {
+                BaselineGuideFlatSourceGuard guard;
+                if(source==null||!scope.BaselineGuideFlatSources.TryGetValue(source.GetID(),out guard)||
+                    !guard.PassiveOriginalMetadataOnly||baseline==null||current==null||baseline.Length>32768||current.Length>32768)return;
+                var serializer=new JavaScriptSerializer{MaxJsonLength=1048576,RecursionLimit=48};
+                Func<byte[],string> digest=bytes=>{if(bytes==null)return null;using(var sha=SHA256.Create())return BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-","").ToLowerInvariant();};
+                Func<string,List<Tuple<string,string>>> definitions=text=>{
+                    var matches=System.Text.RegularExpressions.Regex.Matches(text,@"EDGE\|(?<token>[A-Za-z0-9+/=]+)\|(?<geometry>[-+0-9Ee.,]+)");
+                    Need(matches.Count<=128,"Passive edge diagnostic definition observation bound exceeded");
+                    var found=new List<Tuple<string,string>>();
+                    foreach(System.Text.RegularExpressions.Match match in matches)
+                    {
+                        string token=match.Groups["token"].Value,geometry=match.Groups["geometry"].Value;
+                        if(!found.Any(entry=>entry.Item1==token&&entry.Item2==geometry))found.Add(Tuple.Create(token,geometry));
+                    }
+                    return found;
+                };
+                var oldDefinitions=definitions(baseline);var currentDefinitions=definitions(current);
+                var liveEdges=new Dictionary<string,List<Edge>>(StringComparer.Ordinal);var sketch=source.GetSpecificFeature2() as Sketch;
+                var allRelations=sketch==null?null:sketch.RelationManager.GetRelations((int)swSketchRelationFilterType_e.swAll) as Array;
+                if(allRelations!=null&&allRelations.Length<=MaxRelations)foreach(var relation in allRelations.Cast<object>().OfType<SketchRelation>())
+                {
+                    var entities=relation.GetDefinitionEntities2() as Array;if(entities==null||entities.Length>32)continue;
+                    foreach(var edge in entities.Cast<object>().OfType<Edge>())
+                    {
+                        var token=scope.Document.Extension.GetPersistReference3(edge) as byte[];
+                        var curve=edge.GetCurve() as Curve;var line=curve==null||!curve.IsLine()?null:curve.LineParams as double[];
+                        if(token!=null&&token.Length>0&&token.Length<=4096&&line!=null&&line.All(AfjTemporaryBoolean.Finite))
+                        {
+                            string key=Convert.ToBase64String(token)+"|LINE="+String.Join(",",line.Select(value=>value.ToString("R",CultureInfo.InvariantCulture)));
+                            List<Edge> matches;if(!liveEdges.TryGetValue(key,out matches))liveEdges[key]=matches=new List<Edge>();
+                            if(matches.Count<8)matches.Add(edge);
+                        }
+                    }
+                }
+                Body2 currentBody=null;string currentBodyError=null;var bodyEdgeTokenCounts=new Dictionary<string,int>(StringComparer.Ordinal);
+                try
+                {
+                    currentBody=AfjNativeCutCommit.CurrentBody(scope.Document);
+                    var edges=currentBody==null?null:currentBody.GetEdges() as Array;
+                    if(edges!=null&&edges.Length<=20000)foreach(var edge in edges.Cast<object>().OfType<Edge>())
+                    {
+                        var bytes=scope.Document.Extension.GetPersistReference3(edge) as byte[];if(bytes==null)continue;
+                        string key=Convert.ToBase64String(bytes);int count;bodyEdgeTokenCounts.TryGetValue(key,out count);bodyEdgeTokenCounts[key]=count+1;
+                    }
+                }
+                catch(Exception error){currentBodyError=DiagnosticError(error);}
+                Func<object,object> finiteArray=value=>{
+                    var values=value as double[];return values==null?(object)null:values.All(AfjTemporaryBoolean.Finite)?(object)values:"NONFINITE_NATIVE_ARRAY_NOT_CLAIMED";
+                };
+                Func<Feature,object> featureView=feature=>feature==null?null:new Dictionary<string,object>{
+                    {"id",feature.GetID()},{"type",feature.GetTypeName2()},{"name",feature.Name},{"suppressed",feature.IsSuppressed()},
+                    {"rolled_back",feature.IsRolledBack()},{"original_native_id",scope.Baseline.Nodes.ContainsKey(feature.GetID())},
+                    {"registered_owned_id",EntryFor(scope,feature.GetID())!=null}};
+                Func<ModelDoc2,object,object> scopedTokenView=(document,entity)=>{
+                    if(document==null||entity==null)return null;
+                    var bytes=document.Extension.GetPersistReference3(entity) as byte[];
+                    return new Dictionary<string,object>{{"document_path",document.GetPathName()},{"token_available",bytes!=null},
+                        {"token_length",bytes==null?0:bytes.Length},{"token_sha256",digest(bytes)},{"raw_token_serialized",false}};
+                };
+                Func<Component2,object> componentView=component=>{
+                    if(component==null)return null;
+                    var view=new Dictionary<string,object>();Action<string,Func<object>> read=(key,probe)=>{try{view[key]=probe();}catch(Exception error){view[key+"_error"]=DiagnosticError(error);}};
+                    read("name2",()=>component.Name2);read("component_path",()=>component.GetPathName());
+                    read("referenced_configuration",()=>component.ReferencedConfiguration);read("suppression",()=>component.GetSuppression2());
+                    read("transform2",()=>{var transform=component.Transform2;return transform==null?null:finiteArray(transform.ArrayData);});
+                    read("total_transform",()=>{var transform=component.GetTotalTransform(false);return transform==null?null:finiteArray(transform.ArrayData);});
+                    read("already_loaded_model_path",()=>{var model=component.GetModelDoc2() as ModelDoc2;return model==null?null:model.GetPathName();});
+                    read("assembly_extension_component_token",()=>scopedTokenView(Assembly,component));
+                    return view;
+                };
+                Func<object,object> resolvedObjectView=value=>new Dictionary<string,object>{{"nonnull",value!=null},
+                    {"is_edge",value is Edge},{"is_component2",value is Component2},{"is_face2",value is Face2},{"is_feature",value is Feature},
+                    {"component",value is Component2?componentView((Component2)value):null}};
+                Func<Edge,string,object> edgeView=(edge,label)=>{
+                    var view=new Dictionary<string,object>{{"label",label},{"edge_nonnull",edge!=null}};
+                    if(edge==null)return view;
+                    Action<string,Func<object>> read=(key,probe)=>{try{view[key]=probe();}catch(Exception error){view[key+"_error"]=DiagnosticError(error);}};
+                    byte[] edgeBytes=null;Body2 body=null;Curve curve=null;CurveParamData parameters=null;Entity entity=null;Component2 ownerComponent=null;ModelDoc2 ownerModel=null;
+                    read("current_native_token_sha256",()=>{edgeBytes=scope.Document.Extension.GetPersistReference3(edge) as byte[];return digest(edgeBytes);});
+                    read("current_native_token_length",()=>edgeBytes==null?0:edgeBytes.Length);
+                    read("exact_current_part_body_edge_token_matches",()=>{int count;return edgeBytes!=null&&bodyEdgeTokenCounts.TryGetValue(Convert.ToBase64String(edgeBytes),out count)?count:0;});
+                    read("native_entity_available",()=>{entity=edge as Entity;return entity!=null;});
+                    read("native_entity_component2_available",()=>{ownerComponent=entity==null?null:entity.IGetComponent2();return ownerComponent!=null;});
+                    read("native_entity_get_component_available",()=>{if(ownerComponent==null)ownerComponent=entity==null?null:entity.GetComponent() as Component2;return ownerComponent!=null;});
+                    read("native_entity_component",()=>componentView(ownerComponent));
+                    read("component_already_loaded_model_available",()=>{ownerModel=ownerComponent==null?null:ownerComponent.GetModelDoc2() as ModelDoc2;return ownerModel!=null;});
+                    read("assembly_extension_token_for_same_native_edge",()=>scopedTokenView(Assembly,edge));
+                    read("scope_part_extension_token_for_same_native_edge",()=>scopedTokenView(scope.Document,edge));
+                    if(ownerModel!=null)
+                    {
+                        bool contained=String.Equals(Path.GetDirectoryName(ownerModel.GetPathName()),Path.GetDirectoryName(scope.PrivatePath),StringComparison.OrdinalIgnoreCase);
+                        view["owner_component_model_in_copy_directory"]=contained;
+                        if(contained)read("owner_component_part_extension_token_for_same_native_edge",()=>scopedTokenView(ownerModel,edge));
+                        else view["owner_component_part_extension_probe"]="SKIPPED_OUTSIDE_OWNED_COPY_DIRECTORY_NO_ORIGINAL_OPEN";
+                    }
+                    view["get_corresponding_entity_or_original_open_attempted"]=false;
+                    read("curve_available",()=>{curve=edge.GetCurve() as Curve;return curve!=null;});
+                    read("curve_is_line",()=>curve!=null&&curve.IsLine());read("line_params",()=>curve==null||!curve.IsLine()?null:finiteArray(curve.LineParams));
+                    read("start_vertex_point",()=>{var vertex=edge.GetStartVertex() as Vertex;return vertex==null?null:finiteArray(vertex.GetPoint());});
+                    read("end_vertex_point",()=>{var vertex=edge.GetEndVertex() as Vertex;return vertex==null?null:finiteArray(vertex.GetPoint());});
+                    read("curve_params3_available",()=>{parameters=edge.GetCurveParams3();return parameters!=null;});
+                    if(parameters!=null)
+                    {
+                        read("curve_params3_start",()=>finiteArray(parameters.StartPoint));read("curve_params3_end",()=>finiteArray(parameters.EndPoint));
+                        read("curve_params3_umin",()=>AfjTemporaryBoolean.Finite(parameters.UMinValue)?(object)parameters.UMinValue:"NONFINITE");
+                        read("curve_params3_umax",()=>AfjTemporaryBoolean.Finite(parameters.UMaxValue)?(object)parameters.UMaxValue:"NONFINITE");
+                        read("curve_params3_type",()=>parameters.CurveType);read("curve_params3_tag",()=>parameters.CurveTag);read("curve_params3_sense",()=>parameters.Sense);
+                    }
+                    read("body_available",()=>{body=edge.GetBody();return body!=null;});
+                    if(body!=null){read("body_is_temporary",()=>body.IsTemporaryBody());read("body_same_as_current_part_body",()=>currentBody==null?(object)null:App.IsSame(body,currentBody));}
+                    read("adjacent_face_owners",()=>{
+                        var faces=edge.GetTwoAdjacentFaces2() as Array;if(faces==null)return null;
+                        Need(faces.Length<=8,"Passive edge diagnostic adjacent-face bound exceeded");
+                        return faces.Cast<object>().Select(value=>{
+                            var face=value as Face2;if(face==null)return (object)new Dictionary<string,object>{{"face_nonnull",false}};
+                            var surface=face.GetSurface() as Surface;
+                            return (object)new Dictionary<string,object>{{"face_nonnull",true},{"owner",featureView(face.GetFeature() as Feature)},
+                                {"surface_is_plane",surface!=null&&surface.IsPlane()},{"surface_is_cylinder",surface!=null&&surface.IsCylinder()},
+                                {"plane_params",surface==null||!surface.IsPlane()?null:finiteArray(surface.PlaneParams)},
+                                {"cylinder_params",surface==null||!surface.IsCylinder()?null:finiteArray(surface.CylinderParams)}};
+                        }).ToArray();
+                    });
+                    return view;
+                };
+                var pairs=new List<object>();int candidatePairCount=0;
+                foreach(var old in oldDefinitions.Where(entry=>!currentDefinitions.Any(currentEntry=>currentEntry.Item1==entry.Item1&&currentEntry.Item2==entry.Item2)))
+                {
+                    var matches=currentDefinitions.Where(entry=>entry.Item2==old.Item2&&entry.Item1!=old.Item1).ToArray();
+                    candidatePairCount+=matches.Length;
+                    foreach(var candidate in matches)
+                    {
+                        if(pairs.Count>=8)continue; // Diagnostic sampling only; all candidate/ambiguity counts remain recorded.
+                        var oldToken=Convert.FromBase64String(old.Item1);var newToken=Convert.FromBase64String(candidate.Item1);
+                        Need(oldToken.Length<=4096&&newToken.Length<=4096,"Passive edge diagnostic native token bound exceeded");
+                        var row=new Dictionary<string,object>{{"old_token_sha256",digest(oldToken)},{"current_token_sha256",digest(newToken)},
+                            {"old_token_length",oldToken.Length},{"current_token_length",newToken.Length},{"line_params_text_before",old.Item2},
+                            {"line_params_text_current",candidate.Item2},{"same_line_geometry_candidate_count",matches.Length},
+                            {"old_token_distinct_line_definition_count",oldDefinitions.Count(entry=>entry.Item1==old.Item1)},
+                            {"current_token_distinct_line_definition_count",currentDefinitions.Count(entry=>entry.Item1==candidate.Item1)},
+                            {"baseline_finite_edge_geometry","NOT_AVAILABLE_BEFORE_CUT_IN_EXISTING_BASELINE"},
+                            {"alias_accepted",false},{"raw_persistent_tokens_serialized",false}};
+                        Action<string,Func<object>> read=(key,probe)=>{try{row[key]=probe();}catch(Exception error){row[key+"_error"]=DiagnosticError(error);}};
+                        Edge oldResolved=null,newResolved=null,currentLive=null;object oldResolvedRaw=null,newResolvedRaw=null;int oldState=-999,newState=-999;
+                        read("old_token_state",()=>{oldResolvedRaw=scope.Document.Extension.GetObjectByPersistReference3(oldToken,out oldState);oldResolved=oldResolvedRaw as Edge;return oldState;});
+                        read("current_token_state",()=>{newResolvedRaw=scope.Document.Extension.GetObjectByPersistReference3(newToken,out newState);newResolved=newResolvedRaw as Edge;return newState;});
+                        read("old_token_resolved_native_kind",()=>resolvedObjectView(oldResolvedRaw));
+                        read("current_token_resolved_native_kind",()=>resolvedObjectView(newResolvedRaw));
+                        List<Edge> liveMatches;
+                        liveEdges.TryGetValue(candidate.Item1+"|LINE="+candidate.Item2,out liveMatches);
+                        row["current_live_same_token_and_line_occurrence_count"]=liveMatches==null?0:liveMatches.Count;
+                        currentLive=liveMatches==null||liveMatches.Count==0?null:liveMatches[0];
+                        row["current_live_occurrence_views"]=liveMatches==null?null:liveMatches.Take(2).Select((edge,index)=>edgeView(edge,"CURRENT_LIVE_TOKEN_PLUS_LINE_MATCH_"+index)).ToArray();
+                        read("same_persistent_id_old_current",()=>scope.Document.Extension.IsSamePersistentID(oldToken,newToken));
+                        read("native_same_old_resolved_current_resolved",()=>oldResolved==null||newResolved==null?(object)null:App.IsSame(oldResolved,newResolved));
+                        read("native_same_old_resolved_current_live",()=>oldResolved==null||currentLive==null?(object)null:App.IsSame(oldResolved,currentLive));
+                        read("native_same_current_resolved_live",()=>newResolved==null||currentLive==null?(object)null:App.IsSame(newResolved,currentLive));
+                        read("old_resolved_roundtrip_matches_current_token",()=>{var bytes=oldResolved==null?null:scope.Document.Extension.GetPersistReference3(oldResolved) as byte[];return bytes!=null&&bytes.SequenceEqual(newToken);});
+                        read("old_resolved_roundtrip_matches_old_token",()=>{var bytes=oldResolved==null?null:scope.Document.Extension.GetPersistReference3(oldResolved) as byte[];return bytes!=null&&bytes.SequenceEqual(oldToken);});
+                        read("current_resolved_roundtrip_matches_current_token",()=>{var bytes=newResolved==null?null:scope.Document.Extension.GetPersistReference3(newResolved) as byte[];return bytes!=null&&bytes.SequenceEqual(newToken);});
+                        row["old_resolved_edge_after_cut"]=edgeView(oldResolved,"OLD_TOKEN_RESOLVED_AFTER_CUT_NOT_BASELINE_GEOMETRY");
+                        row["current_resolved_edge"]=edgeView(newResolved,"CURRENT_TOKEN_RESOLVED");row["current_live_definition_edge"]=edgeView(currentLive,"CURRENT_LIVE_RELATION_DEFINITION");pairs.Add(row);
+                    }
+                }
+                var payload=new Dictionary<string,object>{{"scope",scope.Label},{"source_id",source.GetID()},{"utc",DateTime.UtcNow.ToString("o")},
+                    {"diagnostic_only",true},{"acceptance_changed",false},{"normalization_applied",false},{"pairs",pairs},
+                    {"candidate_pair_count",candidatePairCount},{"probed_pair_count",pairs.Count},{"diagnostic_probes_truncated",candidatePairCount>pairs.Count},
+                    {"current_part_body_available",currentBody!=null},{"current_part_body_probe_error",currentBodyError},
+                    {"pending_native_factory_cut_id",scope.PendingLogicalFixedFaceFactoryCutId},{"pending_owned_delete_id",scope.PendingLogicalFixedFaceOwnedDeleteId},
+                    {"baseline_distinct_token_line_pair_count",oldDefinitions.Count},{"current_distinct_token_line_pair_count",currentDefinitions.Count},
+                    {"baseline_distinct_token_count",oldDefinitions.Select(entry=>entry.Item1).Distinct().Count()},
+                    {"current_distinct_token_count",currentDefinitions.Select(entry=>entry.Item1).Distinct().Count()},{"raw_persistent_tokens_serialized",false}};
+                var summary=new Dictionary<string,object>{{"scope",scope.Label},{"source_id",source.GetID()},{"candidate_pair_count",candidatePairCount},
+                    {"probed_pair_count",pairs.Count},{"acceptance_changed",false},{"pairs",pairs.Cast<Dictionary<string,object>>().Select(pair=>
+                        pair.Where(field=>!field.Key.Contains("edge")&&!field.Key.Contains("occurrence_views")&&!field.Key.Contains("native_kind"))
+                        .ToDictionary(field=>field.Key,field=>field.Value)).ToArray()}};
+                Trace.WriteLine("[AFJ-R77] PASSIVE_ORIGINAL_EDGE_IDENTITY_SUMMARY "+serializer.Serialize(summary));
+                string diagnosticPayload=serializer.Serialize(payload);
+                if(diagnosticPayload.Length>130900)
+                {
+                    foreach(var pair in pairs.Cast<Dictionary<string,object>>())pair.Remove("current_live_occurrence_views");
+                    payload["full_occurrence_views_truncated"]=true;diagnosticPayload=serializer.Serialize(payload);
+                }
+                if(diagnosticPayload.Length>130900){payload["pairs"]=pairs.Take(2).ToArray();payload["full_pair_views_truncated"]=true;diagnosticPayload=serializer.Serialize(payload);}
+                if(diagnosticPayload.Length<=130900)Trace.WriteLine("[AFJ-R77] PASSIVE_ORIGINAL_EDGE_IDENTITY_DIAGNOSTIC "+diagnosticPayload);
+                else Trace.WriteLine("[AFJ-R77] PASSIVE_ORIGINAL_EDGE_IDENTITY_DIAGNOSTIC_UNAVAILABLE full_payload_bound_exceeded_summary_already_written;acceptance_changed=false");
+            }
+            catch(Exception error){Trace.WriteLine("[AFJ-R77] PASSIVE_ORIGINAL_EDGE_IDENTITY_DIAGNOSTIC_UNAVAILABLE "+DiagnosticError(error)+";acceptance_changed=false");}
+        }
         private void TraceBaselineGuideSourceFingerprintMismatch(Scope scope,Feature feature,string baseline,string current)
         {
             // Failure-path read-only diagnostic. The exact comparison above still
@@ -12897,6 +14499,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                 int id=feature.GetID();
                 if(scope.GuideFlatSourceFingerprintDiagnosticIds.Contains(id)||scope.GuideFlatSourceFingerprintDiagnosticIds.Count>=MaxNodes)return;
                 scope.GuideFlatSourceFingerprintDiagnosticIds.Add(id);
+                TracePassiveOriginalChangedEdgeIdentity(scope,feature,baseline,current);
                 var serializer=new JavaScriptSerializer{MaxJsonLength=1048576,RecursionLimit=32};
                 var row=new Dictionary<string,object>{
                     {"scope",scope.Label},{"source_id",id},{"utc",DateTime.UtcNow.ToString("o")},
@@ -13185,7 +14788,8 @@ namespace ADDIN.Commands.AutoFrameJoint
             string previousNativeObservation;
             Need(scope.GuideFlatSourceNativeDefinitionObservations.ContainsKey(feature.GetID())||
                 scope.GuideFlatSourceNativeDefinitionObservations.Count<MaxNodes,"Baseline guide native definition observation bound exceeded");
-            if(scope.GuideFlatSourceNativeDefinitionObservations.TryGetValue(feature.GetID(),out previousNativeObservation)&&previousNativeObservation!=nativeObservation)
+            if(scope.GuideFlatSourceNativeDefinitionObservations.TryGetValue(feature.GetID(),out previousNativeObservation)&&
+                !AreNumericTokenStringsEquivalent(previousNativeObservation,nativeObservation))
                 Mark("BASELINE_GUIDE_SOURCE_NATIVE_FORM_CHANGED scope="+scope.Label+";source="+feature.GetID()+
                     ";direct_vertex="+directCount+";external10="+externalCount+";exact_endpoint_target_bijection_reverified=true;"+
                     "raw_native_tokens_observation_only=true;logical_fingerprint_still_required=true;source_delete_authority=false");
@@ -13199,8 +14803,7 @@ namespace ADDIN.Commands.AutoFrameJoint
             if(scope.BaselineGuideFlatSources.TryGetValue(feature.GetID(),out originalSupport))
             {
                 var originalDefinition=serializer.Deserialize<Dictionary<string,object>>(originalSupport.DefinitionFingerprint);
-                bool otherFieldsExact=originalDefinition.Count==definition.Count&&originalDefinition.Keys.All(definition.ContainsKey)&&
-                    originalDefinition.Where(pair=>pair.Key!="support").All(pair=>serializer.Serialize(pair.Value)==serializer.Serialize(definition[pair.Key]));
+                bool otherFieldsExact=AreJsonDictionariesEquivalent(originalDefinition,definition,GuideFingerprintNumericTolerance,"support");
                 // A changed parent, owner, geometry, relation or matrix gets no
                 // support alias normalization; the unchanged outer guard reports
                 // the complete exact mismatch through the retained diagnostic.
@@ -13208,24 +14811,840 @@ namespace ADDIN.Commands.AutoFrameJoint
             }
             return serializer.Serialize(definition);
         }
+        // R77 general source authority: freeze the actual full native line graph,
+        // not a Part name, a line-count whitelist or the derivative's name.
+        private static bool IsGeneralGuideRole(string role)
+        {return role!=null&&(role.StartsWith("MEASURED_MITER:",StringComparison.Ordinal)||
+            role.StartsWith("MEASURED_MIDPOINT:",StringComparison.Ordinal));}
+        private void CaptureOwnedGeneralGuideFlatSource(Scope scope,Feature feature,Entry entry)
+        {
+            Need(IsGeneralGuideRole(entry.Role)&&entry.ClosedIdentityConfirmed&&entry.PrivateToken!=null&&
+                entry.Kind=="ProfileFeature"&&!scope.Baseline.Nodes.ContainsKey(entry.Id),
+                "General native guide authority requires its exact confirmed authored creation");
+            BaselineGuideFlatSourceGuard existing;
+            if(scope.OwnedGeneralGuideFlatSources.TryGetValue(entry.Id,out existing))
+            {
+                Need(AreGuideFingerprintsEquivalent(existing.DefinitionFingerprint,GeneralGuideFlatSourceDefinitionFingerprint(scope,feature,existing,true)),
+                    "Confirmed source guide changed before its native factory boundary");return;
+            }
+            Need(scope.OwnedGeneralGuideFlatSources.Count<MaxNodes,"General guide authority bound exceeded");
+            var guard=new BaselineGuideFlatSourceGuard{Id=entry.Id,Token=(byte[])entry.PrivateToken.Clone(),GeneralDefinition=true};
+            string definition=GeneralGuideFlatSourceDefinitionFingerprint(scope,feature,guard,true);
+            guard.DefinitionFingerprint=definition;
+            CaptureBaselineGuideSupportFace(scope,feature,guard);
+            Need(AreGuideFingerprintsEquivalent(definition,GeneralGuideFlatSourceDefinitionFingerprint(scope,feature,guard,true)),
+                "General source graph changed within exact pre-Cut freeze");
+            scope.OwnedGeneralGuideFlatSources.Add(entry.Id,guard);
+            Mark("R77_CONFIRMED_NATIVE_GUIDE_GRAPH_FROZEN scope="+scope.Label+";id="+entry.Id+
+                ";role="+entry.Role+";native_full3_zero_dimensions_zero_dangling=true;before_native_cut=true");
+        }
+        private static class NativeDatumEdgeOracle
+        {
+            internal sealed class Record
+            {
+                internal byte[] OriginalToken,AcceptedToken;
+                internal string LineText,AcceptedBoundary;
+                internal double[] Line;
+                internal double OriginalLow,OriginalHigh;
+                internal string[] OwnerKeys;
+                internal int[] OwnerIds;
+                internal int NativeRevalidations;
+            }
+            internal sealed class Store
+            {
+                internal readonly Dictionary<string,Record> Records=new Dictionary<string,Record>(StringComparer.Ordinal);
+                internal readonly HashSet<string> UnqualifiedOriginalKeys=new HashSet<string>(StringComparer.Ordinal);
+            }
+            internal sealed class Context
+            {
+                internal ISldWorks App;internal ModelDoc2 Part;internal Body2 Body;
+                internal Func<Feature,bool> OriginalOwner;
+                internal string Boundary;
+                internal readonly Dictionary<string,int> BodyEdgeTokens=new Dictionary<string,int>(StringComparer.Ordinal);
+                internal readonly Dictionary<string,string> CanonicalByCurrentPair=new Dictionary<string,string>(StringComparer.Ordinal);
+                internal Action<Dictionary<string,object>> Audit;
+            }
+            private sealed class Observation
+            {
+                internal string LineText;internal double[] Line;internal double Low,High;
+                internal string[] OwnerKeys;internal int[] OwnerIds;
+            }
+            private static void Require(bool ok,string message)
+            {if(!ok)throw new InvalidOperationException("NATIVE_DATUM_EDGE_IDENTITY_UNVERIFIED: "+message);}
+            private static string Hash(byte[] bytes)
+            {using(var sha=System.Security.Cryptography.SHA256.Create())return BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-","").ToLowerInvariant();}
+            private static string Text(double[] values)
+            {return String.Join(",",values.Select(value=>value.ToString("R",System.Globalization.CultureInfo.InvariantCulture)));}
+            private static bool LinesClose(double[] a,double[] b)
+            {
+                if(a==null||b==null||a.Length!=6||b.Length!=6)return false;
+                for(int i=0;i<6;i++)if(Math.Abs(a[i]-b[i])>GuideFingerprintNumericTolerance)return false;
+                return true;
+            }
+            private static bool LineTextMatches(double[] line,string expectedLine)
+            {return line!=null&&line.Length==6&&AreNumericTokenStringsEquivalent(Text(line),expectedLine,GuideFingerprintNumericTolerance);}
+            internal static Context Create(ISldWorks app,ModelDoc2 part,Func<Feature,bool> originalOwner,string boundary,Action<Dictionary<string,object>> audit)
+            {
+                Require(app!=null&&part is PartDoc&&originalOwner!=null,"exact current native Part required");
+                var bodies=((PartDoc)part).GetBodies2((int)swBodyType_e.swSolidBody,false) as Array;
+                Require(bodies!=null&&bodies.Length==1&&bodies.GetValue(0) is Body2,"one current native solid required");
+                var body=(Body2)bodies.GetValue(0);Require(!body.IsTemporaryBody()&&body.Check2()==0&&(body.Check3==null||body.Check3.Count==0),"current native solid is unhealthy");
+                var context=new Context{App=app,Part=part,Body=body,OriginalOwner=originalOwner,Boundary=boundary,Audit=audit};
+                var edges=body.GetEdges() as Array;Require(edges!=null&&edges.Length>0&&edges.Length<=20000,"bounded complete native body Edge inventory required");
+                foreach(var value in edges)
+                {
+                    var edge=value as Edge;Require(edge!=null,"native body Edge unavailable");
+                    var token=part.Extension.GetPersistReference3(edge) as byte[];if(token==null||token.Length==0)continue;
+                    string key=Convert.ToBase64String(token);int count;context.BodyEdgeTokens.TryGetValue(key,out count);context.BodyEdgeTokens[key]=count+1;
+                }
+                return context;
+            }
+            private static Observation Read(Context context,Edge edge,byte[] expectedToken,string expectedLine)
+            {
+                Require(edge!=null,"resolved native Edge unavailable");
+                var token=context.Part.Extension.GetPersistReference3(edge) as byte[];
+                Require(token!=null&&token.SequenceEqual(expectedToken),"native Edge does not roundtrip exact current token");
+                int matches;Require(context.BodyEdgeTokens.TryGetValue(Convert.ToBase64String(token),out matches)&&matches==1,"Edge token is not uniquely in current Part body");
+                var body=edge.GetBody();Require(body!=null&&!body.IsTemporaryBody()&&context.App.IsSame(body,context.Body)==1,"Edge is outside exact current non-temporary Part body");
+                var curve=edge.GetCurve() as Curve;var line=curve==null||!curve.IsLine()?null:curve.LineParams as double[];
+                Require(line!=null&&line.Length==6&&line.All(ADDIN.Commands.AutoFrameJoint.AfjTemporaryBoolean.Finite)&&LineTextMatches(line,expectedLine),"full line parameters changed");
+                double norm2=line.Skip(3).Sum(value=>value*value);Require(Math.Abs(norm2-1)<=1e-8,"native line direction is not unit");
+                var start=edge.GetStartVertex() as Vertex;var end=edge.GetEndVertex() as Vertex;
+                var a=start==null?null:start.GetPoint() as double[];var b=end==null?null:end.GetPoint() as double[];
+                var parameters=edge.GetCurveParams3();var ca=parameters==null?null:parameters.StartPoint as double[];var cb=parameters==null?null:parameters.EndPoint as double[];
+                Require(a!=null&&b!=null&&ca!=null&&cb!=null&&new[]{a,b,ca,cb}.All(point=>point.Length==3&&point.All(ADDIN.Commands.AutoFrameJoint.AfjTemporaryBoolean.Finite)),"native finite Edge endpoints unavailable");
+                Func<double[],double[],double> distance=(left,right)=>Math.Sqrt(left.Select((value,index)=>Math.Pow(value-right[index],2)).Sum());
+                Require((distance(a,ca)<=1e-8&&distance(b,cb)<=1e-8)||(distance(a,cb)<=1e-8&&distance(b,ca)<=1e-8),"Vertex and CurveParams3 finite endpoints differ");
+                Func<double[],double> parameter=point=>{
+                    double scalar=Enumerable.Range(0,3).Sum(index=>(point[index]-line[index])*line[index+3]);
+                    double residual=Math.Sqrt(Enumerable.Range(0,3).Sum(index=>Math.Pow(point[index]-line[index]-scalar*line[index+3],2)));
+                    Require(residual<=1e-8,"finite Edge endpoint is not collinear with frozen line");return scalar;
+                };
+                double low=Math.Min(parameter(a),parameter(b)),high=Math.Max(parameter(a),parameter(b));Require(high-low>1e-9,"native finite Edge is degenerate");
+                var faces=edge.GetTwoAdjacentFaces2() as Array;Require(faces!=null&&faces.Length==2&&faces.Cast<object>().All(value=>value is Face2),"two actual adjacent native faces required");
+                var owners=new List<Tuple<string,int>>();
+                foreach(var face in faces.Cast<object>().Cast<Face2>())
+                {
+                    var owner=face.GetFeature() as Feature;Require(owner!=null&&context.OriginalOwner(owner)&&!owner.IsRolledBack(),"adjacent owner is outside frozen original history");
+                    var ownerToken=context.Part.Extension.GetPersistReference3(owner) as byte[];Require(ownerToken!=null&&ownerToken.Length>0,"original adjacent owner native token unavailable");
+                    owners.Add(Tuple.Create(owner.GetID()+"|"+owner.GetTypeName2()+"|"+owner.Name+"|"+owner.IsSuppressed()+"|"+Convert.ToBase64String(ownerToken),owner.GetID()));
+                }
+                var ordered=owners.OrderBy(owner=>owner.Item1,StringComparer.Ordinal).ToArray();
+                return new Observation{LineText=expectedLine,Line=(double[])line.Clone(),Low=low,High=high,OwnerKeys=ordered.Select(owner=>owner.Item1).ToArray(),OwnerIds=ordered.Select(owner=>owner.Item2).ToArray()};
+            }
+            private static void Match(Record original,Observation current)
+            {
+                Require(LinesClose(current.Line,original.Line)&&current.OwnerKeys.SequenceEqual(original.OwnerKeys),"original line or exact adjacent owner identity changed");
+                Require(current.Low>=original.OriginalLow-1e-8&&current.High<=original.OriginalHigh+1e-8,"current finite Edge extends outside original interval");
+            }
+            private static Observation Prove(Context context,Record original,Edge live,byte[] currentToken,bool newEncoding)
+            {
+                int oldState,currentState;
+                var oldResolved=context.Part.Extension.GetObjectByPersistReference3(original.OriginalToken,out oldState) as Edge;
+                var currentResolved=context.Part.Extension.GetObjectByPersistReference3(currentToken,out currentState) as Edge;
+                Require(oldState==0&&currentState==0&&oldResolved!=null&&currentResolved!=null,"both native Edge tokens must resolve with state0");
+                Require(context.Part.Extension.IsSamePersistentID(original.OriginalToken,currentToken)==1&&
+                    context.App.IsSame(oldResolved,currentResolved)==1&&context.App.IsSame(oldResolved,live)==1&&context.App.IsSame(currentResolved,live)==1,
+                    "native persistent/object identity does not establish one exact current Edge");
+                var actual=Read(context,live,currentToken,original.LineText);var oldView=Read(context,oldResolved,currentToken,original.LineText);var currentView=Read(context,currentResolved,currentToken,original.LineText);
+                Match(original,actual);Match(original,oldView);Match(original,currentView);
+                Require(Math.Abs(actual.Low-oldView.Low)<=1e-8&&Math.Abs(actual.High-oldView.High)<=1e-8&&
+                    Math.Abs(actual.Low-currentView.Low)<=1e-8&&Math.Abs(actual.High-currentView.High)<=1e-8,"resolved and live finite Edge intervals differ");
+                if(newEncoding)Require(!String.IsNullOrEmpty(context.Boundary),"fresh native Edge encoding is outside exact owned Cut/deletion boundary");
+                return actual;
+            }
+            internal static string Canonical(Store store,bool captureOriginal,Context context,Edge live,string currentLine)
+            {
+                var currentToken=context.Part.Extension.GetPersistReference3(live) as byte[];
+                Require(currentToken!=null&&currentToken.Length>0&&currentToken.Length<=4096,"current native definition Edge token unavailable");
+                string raw=Convert.ToBase64String(currentToken),key=raw+"|LINE="+currentLine,cached;
+                if(context.CanonicalByCurrentPair.TryGetValue(key,out cached))return cached;
+                Record direct;
+                if(store.Records.TryGetValue(key,out direct)||
+                    store.Records.Values.Any(record=>record.OriginalToken.SequenceEqual(currentToken)&&LineTextMatches(record.Line,currentLine)))
+                {context.CanonicalByCurrentPair.Add(key,raw);return raw;} // unchanged original encoding retains strict outer fingerprint
+                if(captureOriginal&&!store.UnqualifiedOriginalKeys.Contains(key))
+                {
+                    try
+                    {
+                        var observed=Read(context,live,currentToken,currentLine);var record=new Record{OriginalToken=(byte[])currentToken.Clone(),AcceptedToken=(byte[])currentToken.Clone(),
+                            LineText=currentLine,Line=observed.Line,OriginalLow=observed.Low,OriginalHigh=observed.High,OwnerKeys=observed.OwnerKeys,OwnerIds=observed.OwnerIds,AcceptedBoundary="ORIGINAL_PRE_CUT_CAPTURE"};
+                        Prove(context,record,live,currentToken,false);Require(store.Records.Count<128,"original native Edge authority bound exceeded");store.Records.Add(key,record);
+                        if(context.Audit!=null)context.Audit(new Dictionary<string,object>{{"status","API_VERIFIED_NATIVE_DATUM_FINITE_EDGE_CAPTURE"},{"original_token_sha256",Hash(currentToken)},
+                            {"line_params",observed.Line},{"original_interval_m",new[]{observed.Low,observed.High}},{"original_adjacent_owner_ids",observed.OwnerIds},
+                            {"unique_current_part_body_membership",true},{"source_overall_graph_verification_pending",true},{"raw_tokens_serialized",false}});
+                    }
+                    catch(Exception error)
+                    {
+                        store.UnqualifiedOriginalKeys.Add(key);
+                        if(context.Audit!=null)context.Audit(new Dictionary<string,object>{{"status","RAW_NATIVE_REFERENCE_ONLY_NO_EDGE_ALIAS_AUTHORITY"},{"token_sha256",Hash(currentToken)},
+                            {"line_params_text",currentLine},{"reason",error.Message},{"alias_accepted",false},{"raw_tokens_serialized",false}});
+                    }
+                    context.CanonicalByCurrentPair.Add(key,raw);return raw;
+                }
+                var approved=new List<Tuple<Record,Observation,bool>>();
+                foreach(var original in store.Records.Values.Where(record=>LineTextMatches(record.Line,currentLine)))
+                {
+                    bool fresh=original.AcceptedToken==null||!original.AcceptedToken.SequenceEqual(currentToken);
+                    try{var observed=Prove(context,original,live,currentToken,fresh);approved.Add(Tuple.Create(original,observed,fresh));}
+                    catch(InvalidOperationException){}catch(System.Runtime.InteropServices.COMException){}
+                }
+                Require(approved.Count<=1,"multiple original Edges match one changed encoding; no line-only selection");
+                if(approved.Count==0){context.CanonicalByCurrentPair.Add(key,raw);return raw;} // strict outer fingerprint still rejects changed unproven tokens
+                var accepted=approved[0];accepted.Item1.NativeRevalidations++;
+                if(accepted.Item3){accepted.Item1.AcceptedToken=(byte[])currentToken.Clone();accepted.Item1.AcceptedBoundary=context.Boundary;}
+                if(context.Audit!=null&&(accepted.Item3||accepted.Item1.NativeRevalidations==1))context.Audit(new Dictionary<string,object>{
+                    {"status","API_VERIFIED_NATIVE_DATUM_EDGE_CANONICAL_IDENTITY"},{"original_token_sha256",Hash(accepted.Item1.OriginalToken)},{"current_token_sha256",Hash(currentToken)},
+                    {"binding_boundary",accepted.Item1.AcceptedBoundary},{"fresh_encoding_bound_now",accepted.Item3},{"native_revalidations",accepted.Item1.NativeRevalidations},
+                    {"old_and_current_resolve_state",0},{"same_persistent_id",1},{"all_three_native_is_same_checks",1},{"all_resolved_roundtrips_match_current_token",true},
+                    {"unique_current_part_body_edge_matches",1},{"body_temporary",false},{"original_adjacent_owner_ids",accepted.Item1.OwnerIds},
+                    {"line_params",accepted.Item2.Line},{"original_interval_m",new[]{accepted.Item1.OriginalLow,accepted.Item1.OriginalHigh}},
+                    {"current_interval_m",new[]{accepted.Item2.Low,accepted.Item2.High}},{"finite_interval_collinear_subset",true},{"source_overall_graph_verification_pending",true},{"raw_tokens_serialized",false}});
+                string canonical=Convert.ToBase64String(accepted.Item1.OriginalToken);context.CanonicalByCurrentPair.Add(key,canonical);return canonical;
+            }
+        }
+        private string ExactOriginalEdgeAliasBoundary(Scope scope)
+        {
+            var factory=scope.PendingLogicalFixedFaceFactoryCutId<0?null:EntryFor(scope,scope.PendingLogicalFixedFaceFactoryCutId);
+            if(factory!=null&&factory.Scope==scope&&factory.Kind=="Cut"&&!factory.Removed&&factory.PrivateToken!=null&&
+                !scope.Baseline.Nodes.ContainsKey(factory.Id)&&factory.Role!=null&&factory.Role.StartsWith("SHEET_SLICE:",StringComparison.Ordinal)&&factory.Role.EndsWith(":CUT",StringComparison.Ordinal))
+            {
+                int state;var native=scope.Document.Extension.GetObjectByPersistReference3(factory.PrivateToken,out state) as Feature;
+                var returned=native==null?null:scope.Document.Extension.GetPersistReference3(native) as byte[];
+                Need(state==0&&native!=null&&native.GetID()==factory.Id&&native.GetTypeName2()=="Cut"&&!native.IsSuppressed()&&
+                    returned!=null&&returned.SequenceEqual(factory.PrivateToken),"Fresh original Edge encoding lacks exact returned owned native Cut identity");
+                return "EXACT_OWNED_NATIVE_CUT:"+factory.Id;
+            }
+            int deleteId=scope.PendingLogicalFixedFaceOwnedDeleteId;
+            var deleting=deleteId<0?null:Entries.SingleOrDefault(entry=>entry.Scope==scope&&entry.Id==deleteId&&entry.Kind=="Cut"&&entry.PrivateToken!=null);
+            if(deleting!=null&&deleting.Role!=null&&deleting.Role.StartsWith("SHEET_SLICE:",StringComparison.Ordinal)&&deleting.Role.EndsWith(":CUT",StringComparison.Ordinal)&&
+                !scope.Baseline.Nodes.ContainsKey(deleteId)&&scope.PendingLogicalFixedFaceDeleteBefore!=null&&scope.PendingLogicalFixedFaceDeleteAfter!=null&&
+                scope.PendingLogicalFixedFaceDeleteBefore.Nodes.ContainsKey(deleteId)&&!scope.PendingLogicalFixedFaceDeleteAfter.Nodes.ContainsKey(deleteId))
+                return "EXACT_OWNED_NATIVE_CUT_DELETE:"+deleteId;
+            return null;
+        }
+        private string CanonicalOriginalSourceEdgeToken(Scope scope,Feature source,BaselineGuideFlatSourceGuard guard,Edge edge,string line,
+            ref NativeDatumEdgeOracle.Context context)
+        {
+            var created=EntryFor(scope,source.GetID());
+            bool sourceOriginal=scope.Baseline.Nodes.ContainsKey(source.GetID())&&created==null;
+            bool confirmedOwned=created!=null&&created.Scope==scope&&created.Kind=="ProfileFeature"&&created.ClosedIdentityConfirmed&&
+                created.PrivateToken!=null&&guard!=null&&guard.Token!=null&&created.PrivateToken.SequenceEqual(guard.Token)&&
+                IsGeneralGuideRole(created.Role)&&!created.Removed&&!scope.Baseline.Nodes.ContainsKey(source.GetID());
+            Need(guard!=null&&guard.Id==source.GetID()&&(sourceOriginal||confirmedOwned),
+                "Native datum Edge identity requires a frozen original or an exact confirmed closed healthy General guide");
+            if(context==null)
+            {
+                context=NativeDatumEdgeOracle.Create(App,scope.Document,owner=>{
+                    Node original;return scope.Baseline.Nodes.TryGetValue(owner.GetID(),out original)&&owner.GetTypeName2()==original.Type&&
+                        owner.Name==original.Name&&owner.IsSuppressed()==original.Suppressed;
+                },ExactOriginalEdgeAliasBoundary(scope),row=>{
+                    row["scope"]=scope.Label;row["source_id"]=source.GetID();row["health_policy_changed"]=false;
+                    row["source_original"]=sourceOriginal;row["source_confirmed_owned_guide"]=confirmedOwned;
+                    row["capture_phase"]=sourceOriginal?"ORIGINAL_SOURCE_BASELINE":"CONFIRMED_CLOSED_FULL3_GUIDE_BEFORE_SUBSEQUENT_NATIVE_CUT";
+                    Trace.WriteLine("[AFJ-R77] NATIVE_DATUM_EDGE_IDENTITY_PROOF "+new JavaScriptSerializer{MaxJsonLength=65536}.Serialize(row));
+                });
+            }
+            return NativeDatumEdgeOracle.Canonical(guard.OriginalEdges,guard.DefinitionFingerprint==null,context,edge,line);
+        }
+        private static void RequireHealthyNativeSketchDatum(Feature owner)
+        {
+            Need(owner!=null&&!owner.IsRolledBack()&&!owner.IsSuppressed(),
+                "New AFJ geometric datum has no active native owner");
+            // Origin/other supported definition entities keep their separate
+            // existing identity guards. A ProfileFeature may be passive baseline
+            // metadata despite a stale relation, but may never become a new
+            // geometric Sketch datum until its own native health is qualified.
+            if(owner.GetTypeName2()!="ProfileFeature")return;
+            var datumSketch=owner.GetSpecificFeature2() as Sketch;
+            Need(datumSketch!=null&&!datumSketch.Is3D(),
+                "New AFJ datum is not a native 2D Sketch");
+            int status=datumSketch.GetConstrainedStatus();
+            Need((status==(int)swConstrainedStatus_e.swFullyConstrained||
+                  status==(int)swConstrainedStatus_e.swUnderConstrained)&&
+                datumSketch.RelationManager.GetRelationsCount((int)swSketchRelationFilterType_e.swDangling)==0&&
+                datumSketch.RelationManager.GetRelationsCount((int)swSketchRelationFilterType_e.swOverDefining)==0,
+                "New AFJ geometric datum references an unhealthy native Sketch; passive baseline metadata is not cutting authority");
+        }
+
+        private sealed class ProjectedCutRelation
+        {
+            internal string OriginalRow, AcceptedRow;
+            internal byte[] Token;
+            internal int ProjectionSlot;
+            internal bool IsVertex;
+        }
+
+        private bool IsPassiveFoldedProfileSource(Scope scope,Feature source)
+        {
+            Node original;
+            if(!scope.Baseline.Nodes.TryGetValue(source.GetID(),out original)||source.GetOwnerFeature() is Feature||
+                !original.ParentPath.EndsWith("/OWNER=NONE",StringComparison.Ordinal))return false;
+
+            var children=source.GetChildren() as Array;
+            if(children==null||children.Length==0||children.Length>MaxParents)return false;
+            foreach(object item in children)
+            {
+                var flatPattern=item as Feature;
+                Node originalFlatPattern;
+                if(flatPattern==null||flatPattern.GetTypeName2()!="FlatPattern"||
+                    !flatPattern.IsSuppressed()||flatPattern.IsRolledBack()||
+                    !scope.Baseline.Nodes.TryGetValue(flatPattern.GetID(),out originalFlatPattern)||
+                    originalFlatPattern.Type!="FlatPattern"||!originalFlatPattern.Suppressed||
+                    originalFlatPattern.Name!=flatPattern.Name||
+                    FoldedProfileParents(flatPattern).Count(parent=>parent.GetID()==source.GetID()&&Same(parent,source))!=1)
+                    return false;
+            }
+            return true;
+        }
+
+        private string FrozenPassiveSketchRelation(Scope scope,Feature source,Sketch sketch,
+            BaselineGuideFlatSourceGuard guard,SketchRelation relation,object[] definitions,
+            HashSet<string> sketchSegments,HashSet<string> sketchPoints,HashSet<string> observedRows,
+            Func<object,string> describe,string row)
+        {
+            int type=relation.GetRelationType();
+            bool parallel=type==(int)swConstraintType_e.swConstraintType_PARALLEL;
+            bool pointRelation=type==(int)swConstraintType_e.swConstraintType_COINCIDENT||
+                type==(int)swConstraintType_e.swConstraintType_HORIZPOINTS;
+            if((!parallel&&!pointRelation)||relation.Suppressed||definitions.Length!=2)return row;
+
+            var effective=(relation.GetEntities() as Array)?.Cast<object>().ToArray();
+            var types=(relation.GetEntitiesType() as Array)?.Cast<object>().Select(Convert.ToInt32).ToArray();
+            if(effective==null||types==null||effective.Length!=2||types.Length!=2||
+                effective.Any(value=>value==null))return row;
+            int external=Array.FindIndex(definitions,value=>pointRelation?value is Vertex:value is Edge);
+            if(external<0)external=Array.FindIndex(definitions,value=>
+                IsRelationProjection(value,pointRelation,source,sketchSegments,sketchPoints,describe));
+            if(external<0)return row;
+            int authored=1-external;
+            string authoredDefinition=describe(definitions[authored]);
+            if(!(pointRelation?sketchPoints.Contains(authoredDefinition):sketchSegments.Contains(authoredDefinition))||
+                !AreNumericTokenStringsEquivalent(describe(effective[authored]),authoredDefinition)||
+                !IsRelationProjection(effective[external],pointRelation,source,sketchSegments,sketchPoints,describe))return row;
+
+            string signature=type+"|"+external+"|"+String.Join(",",types)+"|"+
+                String.Join(";",effective.Select(describe));
+            Need(observedRows.Add(signature),"Original passive Sketch relation has ambiguous ordered projection members");
+            ProjectedCutRelation frozen;
+            if(guard.DefinitionFingerprint==null)
+            {
+                var externalEntity=definitions[external] as Entity;
+                if(externalEntity==null||externalEntity.GetComponent() is Component2||
+                    !DescribePhysicalProjection(sketch,definitions[external],effective[external]))return row;
+                var token=scope.Document.Extension.GetPersistReference3(externalEntity) as byte[];
+                if(token==null||token.Length==0)return row;
+                int state;
+                var resolved=scope.Document.Extension.GetObjectByPersistReference3(token,out state);
+                var resolvedToken=resolved==null?null:scope.Document.Extension.GetPersistReference3(resolved) as byte[];
+                if(state!=(int)swPersistReferencedObjectStates_e.swPersistReferencedObject_Ok||
+                    resolvedToken==null||!resolvedToken.SequenceEqual(token)||
+                    !DescribePhysicalProjection(sketch,resolved,effective[external]))return row;
+                if(guard.ProjectedCutRelations.TryGetValue(signature,out frozen))
+                {
+                    Need(AreNumericTokenStringsEquivalent(frozen.OriginalRow,row)&&frozen.Token.SequenceEqual(token),
+                        "Original passive Sketch definition changed during preflight");
+                }
+                else if(guard.ProjectedCutRelations.Count<128)
+                {
+                    guard.ProjectedCutRelations.Add(signature,new ProjectedCutRelation {
+                        Token=(byte[])token.Clone(),OriginalRow=row,
+                        ProjectionSlot=external,IsVertex=pointRelation
+                    });
+                }
+                return row;
+            }
+
+            bool foundFrozen=guard.ProjectedCutRelations.TryGetValue(signature,out frozen);
+            if(!foundFrozen)
+            {
+                var matched=guard.ProjectedCutRelations.Where(pair=>AreNumericTokenStringsEquivalent(pair.Key,signature)).ToArray();
+                if(matched.Length==1){frozen=matched[0].Value;foundFrozen=true;}
+            }
+            if(!foundFrozen||AreNumericTokenStringsEquivalent(frozen.OriginalRow,row)||
+                frozen.ProjectionSlot!=external||frozen.IsVertex!=pointRelation||
+                !IsRelationProjection(definitions[external],pointRelation,source,sketchSegments,sketchPoints,describe)||
+                !AreNumericTokenStringsEquivalent(describe(definitions[external]),describe(effective[external])))return row;
+
+            // Accept a representation already present in the original relation.
+            // A new association is valid only beside the exact returned native Cut.
+            if(frozen.AcceptedRow==null||!AreNumericTokenStringsEquivalent(frozen.AcceptedRow,row))
+            {
+                if(String.IsNullOrEmpty(ExactOriginalEdgeAliasBoundary(scope)))return row;
+                int state;
+                var old=scope.Document.Extension.GetObjectByPersistReference3(frozen.Token,out state);
+                if(old!=null||state!=(int)swPersistReferencedObjectStates_e.swPersistReferencedObject_Invalid)return row;
+                frozen.AcceptedRow=row;
+                Mark("PASSIVE_SKETCH_PROJECTION_VERIFIED scope="+scope.Label+";source="+source.GetID()+
+                    ";type="+type+";previous_effective_graph_exact=True;original_reference_state="+state);
+            }
+            return frozen.OriginalRow;
+        }
+
+        private static bool IsRelationProjection(object value,bool point,Feature source,HashSet<string> segments,HashSet<string> points,
+            Func<object,string> describe)
+        {
+            if(point)
+            {
+                var projected=value as SketchPoint;
+                var pointOwner=projected?.GetSketch() as Feature;
+                if(projected==null||projected.Type!=(int)swSketchPointType_e.swSketchPointType_External||
+                    pointOwner==null||pointOwner.GetID()!=source.GetID())return false;
+                string key=describe(projected);
+                return !points.Contains(key);
+            }
+
+            var line=value as SketchLine;
+            var lineOwner=(value as SketchSegment)?.GetSketch() as Feature;
+            if(line==null||lineOwner==null||lineOwner.GetID()!=source.GetID())return false;
+            string lineKey=describe(line);
+            var start=line.GetStartPoint2() as SketchPoint;
+            var end=line.GetEndPoint2() as SketchPoint;
+            if(start==null||end==null||segments.Contains(lineKey))return false;
+            string startKey=describe(start),endKey=describe(end);
+            return !points.Contains(startKey)&&!points.Contains(endKey);
+        }
+
+        private static bool DescribePhysicalProjection(Sketch sketch,object native,object projection)
+        {
+            const double tolerance=1e-8;
+            var transform=sketch.ModelToSketchTransform?.ArrayData as double[];
+            if(transform==null||transform.Length!=16)return false;
+            Func<Vertex,SketchPoint,bool> match=(vertex,point)=>{
+                var xyz=vertex?.GetPoint() as double[];
+                if(xyz==null||xyz.Length!=3||point==null)return false;
+                var projected=AfjProfileAnalyzer.Transform(xyz,transform);
+                return Math.Abs(projected[0]-point.X)<=tolerance&&Math.Abs(projected[1]-point.Y)<=tolerance;
+            };
+            var endPoint=native as Vertex;
+            if(endPoint!=null)return match(endPoint,projection as SketchPoint);
+            var edge=native as Edge;
+            var line=projection as SketchLine;
+            if(edge==null||line==null||!((edge.GetCurve() as Curve)?.IsLine()??false))return false;
+            var a=edge.GetStartVertex() as Vertex;
+            var b=edge.GetEndVertex() as Vertex;
+            var start=line.GetStartPoint2() as SketchPoint;
+            var end=line.GetEndPoint2() as SketchPoint;
+            return match(a,start)&&match(b,end)||match(a,end)&&match(b,start);
+        }
+
+        private string GeneralGuideFlatSourceDefinitionFingerprint(Scope scope,Feature feature,
+            BaselineGuideFlatSourceGuard guard,bool owned)
+        {
+            bool passiveOriginal=guard!=null&&guard.PassiveOriginalMetadataOnly;
+            Need(!passiveOriginal||(!owned&&feature!=null&&scope.Baseline.Nodes.ContainsKey(feature.GetID())&&EntryFor(scope,feature.GetID())==null),
+                "Passive original source identity authority cannot become an owned geometry guide");
+            var sketch=feature==null?null:feature.GetSpecificFeature2() as Sketch;
+            Need(sketch!=null&&!feature.IsSuppressed()&&!feature.IsRolledBack(),
+                "General source is not a closed active native Sketch");
+            bool sourceIs3D=sketch.Is3D();int constraintStatus=sketch.GetConstrainedStatus();
+            int dangling=sketch.RelationManager.GetRelationsCount((int)swSketchRelationFilterType_e.swDangling);
+            int overdefining=sketch.RelationManager.GetRelationsCount((int)swSketchRelationFilterType_e.swOverDefining);
+            Need(!sourceIs3D&&overdefining==0&&dangling>=0&&dangling<=MaxRelations&&
+                (passiveOriginal?(constraintStatus==(int)swConstrainedStatus_e.swUnderConstrained&&dangling>0):
+                 (dangling==0&&(constraintStatus==(int)swConstrainedStatus_e.swFullyConstrained||
+                  (!owned&&constraintStatus==(int)swConstrainedStatus_e.swUnderConstrained)))) ,
+                "General source invalid native 2D health: id="+feature.GetID()+";status="+constraintStatus+
+                ";dangling="+dangling+";overdefining="+overdefining+";is3D="+sourceIs3D+";owned="+owned);
+            Func<object,string> token=value=>{
+                Need(value!=null,"General source definition entity unavailable");
+                var bytes=scope.Document.Extension.GetPersistReference3(value) as byte[];
+                Need(bytes!=null&&bytes.Length>0&&bytes.Length<=4096,"General source definition entity native persistent identity unavailable");
+                return Convert.ToBase64String(bytes);
+            };
+            Func<double[],string> coords=values=>{
+                Need(values!=null&&values.Length>0&&values.All(AfjTemporaryBoolean.Finite),"General source geometry is not finite");
+                return String.Join(",",values.Select(value=>value.ToString("R",CultureInfo.InvariantCulture)));
+            };
+            Func<Feature,string> knownFeature=live=>{
+                Need(live!=null&&!live.IsRolledBack(),"General source native owner/parent unavailable or rolled back");
+                int id=live.GetID();Node original;Entry created=EntryFor(scope,id);
+                if(scope.Baseline.Nodes.TryGetValue(id,out original))
+                    Need(live.GetTypeName2()==original.Type&&live.Name==original.Name&&live.IsSuppressed()==original.Suppressed,
+                        "General source parent changed from protected native history");
+                else Need(created!=null&&!created.Removed&&created.ClosedIdentityConfirmed&&created.PrivateToken!=null&&
+                    !created.ContextMetadata&&!created.SheetMetalCompanion&&!created.DeleteFactoryFlatProfile&&
+                    live.GetTypeName2()==created.Kind&&token(live)==Convert.ToBase64String(created.PrivateToken),
+                    "General source parent is neither protected original history nor exact confirmed owned Feature");
+                return id.ToString(CultureInfo.InvariantCulture)+"|"+live.GetTypeName2()+"|"+live.Name+"|"+
+                    live.IsSuppressed()+"|"+FoldedProfileOwnerKey(live)+"|"+token(live);
+            };
+            string guide=knownFeature(feature),guideToken=token(feature);
+            Func<SketchPoint,string> point=pt=>{
+                Need(pt!=null,"General source native point unavailable");var owner=pt.GetSketch() as Feature;
+                Need(owner!=null,"General source point lacks native Sketch owner");
+                if(owned)RequireHealthyNativeSketchDatum(owner);
+                var ids=pt.GetID() as Array;
+                Need(ids!=null&&ids.Length==2,"General source point lacks ordered owner-scoped native ID");
+                // External definition owners may be in a peer Part. Their exact
+                // persistent owner token and coordinates remain frozen; they do
+                // not establish a deletion or protected-history authority here.
+                string ownerToken=token(owner);
+                if(owner.GetID()==feature.GetID()&&ownerToken==guideToken)
+                    Need(owner.GetTypeName2()=="ProfileFeature","General source point owner native kind changed");
+                return "POINT|"+owner.GetID()+"|"+ownerToken+"|"+String.Join(",",ids.Cast<object>().Select(Convert.ToInt32))+
+                    "|type="+pt.Type+"|status="+pt.Status+"|"+coords(new[]{pt.X,pt.Y,pt.Z});
+            };
+            Func<SketchSegment,string> line=segment=>{
+                var native=segment as SketchLine;var owner=segment==null?null:segment.GetSketch() as Feature;
+                Need(native!=null&&owner!=null,"General source has unsupported non-line native geometry");
+                if(owned)RequireHealthyNativeSketchDatum(owner);
+                var ids=segment.GetID() as Array;Need(ids!=null&&ids.Length==2,"General source line lacks ordered native ID");
+                var a=native.GetStartPoint2() as SketchPoint;var b=native.GetEndPoint2() as SketchPoint;
+                return "LINE|"+owner.GetID()+"|"+token(owner)+"|"+String.Join(",",ids.Cast<object>().Select(Convert.ToInt32))+
+                    "|construction="+segment.ConstructionGeometry+"|"+point(a)+"|"+point(b);
+            };
+            var raw=sketch.GetSketchSegments() as Array;
+            Need(raw!=null&&raw.Length>0&&raw.Length<=128&&raw.Cast<object>().OfType<SketchSegment>().Count()==raw.Length,
+                "General source complete native segment inventory unavailable or exceeds bound");
+            var segments=raw.Cast<object>().OfType<SketchSegment>().ToArray();
+            var segmentKeys=new List<string>();
+            foreach(var segment in segments)
+            {
+                var owner=segment.GetSketch() as Feature;
+                Need(owner!=null&&owner.GetID()==feature.GetID()&&token(owner)==guideToken&&
+                    (!owned||segment.ConstructionGeometry),"General source segment is outside its exact guide or an authored guide is not construction-only");
+                segmentKeys.Add(line(segment));
+            }
+            Need(segmentKeys.Distinct(StringComparer.Ordinal).Count()==segments.Length,"General source native segment identities are not bijective");
+            var rawPoints=sketch.GetSketchPoints2() as Array;
+            Need(rawPoints!=null&&rawPoints.Length>0&&rawPoints.Length<=512&&rawPoints.Cast<object>().OfType<SketchPoint>().Count()==rawPoints.Length,
+                "General source complete native point inventory unavailable or exceeds bound");
+            var pointKeys=rawPoints.Cast<object>().OfType<SketchPoint>().Select(point).OrderBy(value=>value,StringComparer.Ordinal).ToArray();
+            Need(pointKeys.Distinct(StringComparer.Ordinal).Count()==pointKeys.Length,"General source complete point inventory has duplicate native definitions");
+            NativeDatumEdgeOracle.Context originalEdgeContext=null;
+            Func<object,string> entity=value=>{
+                if(value is SketchPoint)return point((SketchPoint)value);
+                if(value is SketchSegment)return line((SketchSegment)value);
+                if(value is Vertex)return "VERTEX|"+token(value)+"|"+coords(((Vertex)value).GetPoint() as double[]);
+                if(value is Edge)
+                {
+                    var curve=((Edge)value).GetCurve() as Curve;
+                    Need(curve!=null&&curve.IsLine(),"General source references unsupported non-line native Edge");
+                    string lineDefinition=coords(curve.LineParams as double[]),referenceToken=token(value);
+                    if(guard!=null)referenceToken=CanonicalOriginalSourceEdgeToken(scope,feature,guard,(Edge)value,lineDefinition,ref originalEdgeContext);
+                    return "EDGE|"+referenceToken+"|"+lineDefinition;
+                }
+                if(value is Face2)return "FACE|"+token(value);
+                if(value is Feature)return "FEATURE|"+knownFeature((Feature)value);
+                Need(false,"General source relation contains an unsupported native definition entity");return null;
+            };
+            var rawRelations=sketch.RelationManager.GetRelations((int)swSketchRelationFilterType_e.swAll) as Array??new object[0];
+            Need((!owned||rawRelations.Length>0)&&rawRelations.Length<=MaxRelations&&
+                rawRelations.Cast<object>().OfType<SketchRelation>().Count()==rawRelations.Length&&
+                sketch.RelationManager.GetRelationsCount((int)swSketchRelationFilterType_e.swAll)==rawRelations.Length,
+                "General source complete relation inventory unavailable or exceeds bound");
+            var relations=new List<string>();
+            var passiveDanglingIndices=new HashSet<int>();
+            var passiveNativeRelationProofs=new List<Tuple<string,bool>>();
+            if(passiveOriginal)
+            {
+                // SketchRelation has no native persistent relation-ID API. Native filter
+                // wrappers need not share IUnknown identity. Match complete observable
+                // native graphs uniquely; never infer dangling from a null definition.
+                var passiveSerializer=new System.Web.Script.Serialization.JavaScriptSerializer{MaxJsonLength=Int32.MaxValue};
+                Func<SketchRelation,Tuple<string,bool>> readPassiveRelation=observed=>{
+                    Need(observed!=null,"General source passive original native relation unavailable");
+                    int observedType=observed.GetRelationType(),entityCount=observed.GetEntitiesCount();
+                    Need(entityCount>=0&&entityCount<=32,"General source passive original native relation entity count is unbounded");
+                    var entities=observed.GetEntities() as Array;var types=observed.GetEntitiesType() as Array;
+                    var definitions=observed.GetDefinitionEntities2() as Array;
+                    Func<Array,bool,string> slots=(array,typeSlots)=>{
+                        if(array==null)return "RAW_NATIVE_NULL_ARRAY";
+                        Need(array.Length<=32,"General source passive original relation slot count is unbounded");
+                        return "["+String.Join(";",array.Cast<object>().Select((value,index)=>value==null?index+":RAW_NATIVE_NULL_SLOT":
+                            index+":"+(typeSlots?Convert.ToInt32(value).ToString(System.Globalization.CultureInfo.InvariantCulture):entity(value))))+"]";
+                    };
+                    bool complete=entities!=null&&entities.Length==entityCount&&types!=null&&types.Length==entityCount&&
+                        definitions!=null&&definitions.Length>0&&entities.Cast<object>().All(value=>value!=null)&&
+                        types.Cast<object>().All(value=>value!=null)&&definitions.Cast<object>().All(value=>value!=null);
+                    var row=new Dictionary<string,object>{{"type",observedType},{"suppressed",observed.Suppressed},{"entity_count",entityCount},
+                        {"entity_types",slots(types,true)},{"entities",slots(entities,false)},{"definition_entities",slots(definitions,false)}};
+                    return Tuple.Create(passiveSerializer.Serialize(row),complete);
+                };
+                var allNativeRelations=rawRelations.Cast<object>().OfType<SketchRelation>().ToArray();
+                foreach(var nativeRelation in allNativeRelations)passiveNativeRelationProofs.Add(readPassiveRelation(nativeRelation));
+                var rawDangling=sketch.RelationManager.GetRelations((int)swSketchRelationFilterType_e.swDangling) as Array;
+                Need(rawDangling!=null&&rawDangling.Length==dangling&&rawDangling.Cast<object>().OfType<SketchRelation>().Count()==rawDangling.Length,
+                    "General source passive original actual native dangling relation inventory changed");
+                foreach(var danglingRelation in rawDangling.Cast<object>().OfType<SketchRelation>())
+                {
+                    var filtered=readPassiveRelation(danglingRelation);
+                    var matches=Enumerable.Range(0,passiveNativeRelationProofs.Count).Where(index=>
+                        passiveNativeRelationProofs[index].Item1==filtered.Item1&&passiveNativeRelationProofs[index].Item2==filtered.Item2).ToArray();
+                    
+                    Need(matches.Length==1&&passiveDanglingIndices.Add(matches[0]),
+                        "General source passive original native dangling filter lacks unique complete graph bijection into all relations; matches="+matches.Length);
+                }
+                Need(passiveDanglingIndices.Count==dangling&&Enumerable.Range(0,passiveNativeRelationProofs.Count).All(index=>
+                    passiveDanglingIndices.Contains(index)||passiveNativeRelationProofs[index].Item2),
+                    "General source incomplete/null original relation is outside exact native dangling filter membership");
+            }
+            bool verifyPassiveProjections=!owned&&!passiveOriginal&&guard!=null&&
+                constraintStatus==(int)swConstrainedStatus_e.swFullyConstrained&&IsPassiveFoldedProfileSource(scope,feature);
+            var authoredSegments=verifyPassiveProjections?new HashSet<string>(segmentKeys,StringComparer.Ordinal):null;
+            var authoredPoints=verifyPassiveProjections?new HashSet<string>(pointKeys,StringComparer.Ordinal):null;
+            var observedProjections=verifyPassiveProjections?new HashSet<string>(StringComparer.Ordinal):null;
+            int passiveRelationIndex=-1;
+            foreach(var relation in rawRelations.Cast<object>().OfType<SketchRelation>())
+            {
+                ++passiveRelationIndex;
+                int type=relation.GetRelationType();
+                if(owned)Need(new[]{(int)swConstraintType_e.swConstraintType_COINCIDENT,(int)swConstraintType_e.swConstraintType_PARALLEL,
+                    (int)swConstraintType_e.swConstraintType_SAMELENGTH,(int)swConstraintType_e.swConstraintType_ATMIDDLE}.Contains(type),
+                    "Confirmed guide relation is outside actual measured Coincident/Parallel/Equal/Midpoint graph; no FIX/Convert fallback");
+                if(passiveOriginal)
+                {
+                    Need(passiveRelationIndex>=0&&passiveRelationIndex<passiveNativeRelationProofs.Count,
+                        "General source passive native relation row index changed");
+                    bool nativeDangling=passiveDanglingIndices.Contains(passiveRelationIndex);
+                    string passiveKey="passive_original=true|native_dangling="+nativeDangling+"|"+passiveNativeRelationProofs[passiveRelationIndex].Item1;
+                    relations.Add(passiveKey);
+                    continue;
+                }
+                var definitions=relation.GetDefinitionEntities2() as Array;
+                Need(definitions!=null&&definitions.Length>0&&definitions.Length<=32,"General source relation definition inventory unavailable or exceeds bound");
+                var definitionEntities=definitions.Cast<object>().ToArray();
+                string definitionRow=type+"|"+String.Join(";",definitionEntities.Select(entity));
+                if(verifyPassiveProjections)
+                {
+                    definitionRow=FrozenPassiveSketchRelation(scope,feature,sketch,guard,relation,definitionEntities,
+                        authoredSegments,authoredPoints,observedProjections,entity,definitionRow);
+                }
+                relations.Add(definitionRow);
+            }
+            var dimensions=new List<string>();
+            for(DisplayDimension display=feature.GetFirstDisplayDimension() as DisplayDimension;display!=null;display=feature.GetNextDisplayDimension(display) as DisplayDimension)
+            {
+                Need(dimensions.Count<64,"General source native dimension bound exceeded");var dimension=display.GetDimension2(0) as Dimension;
+                Need(dimension!=null&&AfjTemporaryBoolean.Finite(dimension.SystemValue),"General source native dimension unavailable or nonfinite");
+                dimensions.Add(dimension.FullName+"|"+dimension.DrivenState+"|"+dimension.SystemValue.ToString("R",CultureInfo.InvariantCulture));
+            }
+            Need(!owned||dimensions.Count==0,"Confirmed measured guide must retain zero dimensions");
+            var parents=FoldedProfileParents(feature);
+            Need(parents.Length>0&&parents.Length<=MaxParents,"General source exact native parent lineage unavailable");
+            var parentKeys=parents.Select(knownFeature).OrderBy(value=>value,StringComparer.Ordinal).ToArray();
+            Need(parentKeys.Distinct(StringComparer.Ordinal).Count()==parentKeys.Length,"General source native parent lineage contains duplicate identities");
+            int referenceType=0;var reference=sketch.GetReferenceEntity(ref referenceType);var supportFace=reference as Face2;
+            string supportOwner;
+            if(referenceType==2&&supportFace!=null)supportOwner=knownFeature(supportFace.GetFeature() as Feature);
+            else
+            {
+                var supportFeature=reference as Feature;
+                Need(!owned&&referenceType==4&&supportFeature!=null&&supportFeature.GetTypeName2()=="RefPlane"&&
+                    scope.Baseline.Nodes.ContainsKey(supportFeature.GetID()),"General source support is neither actual original Face2 nor frozen original RefPlane");
+                supportOwner=knownFeature(supportFeature);
+            }
+            var transform=sketch.ModelToSketchTransform;var matrix=transform==null?null:transform.ArrayData as double[];
+            Need(matrix!=null&&matrix.Length==16&&matrix.All(AfjTemporaryBoolean.Finite),"General source native model-to-sketch transform unavailable");
+            var definition=new Dictionary<string,object>{{"guide",guide},{"passive_original_metadata_only",passiveOriginal},
+                {"constraint_status",constraintStatus},{"is_3d",sourceIs3D},
+                {"dangling",dangling},{"overdefining",overdefining},{"support",token(reference)},{"support_type",referenceType},
+                {"support_owner",supportOwner},{"protected_parents",parentKeys},{"segments",segmentKeys.OrderBy(value=>value,StringComparer.Ordinal).ToArray()},
+                {"points",pointKeys},{"relations",relations.OrderBy(value=>value,StringComparer.Ordinal).ToArray()},
+                {"dimensions",dimensions.OrderBy(value=>value,StringComparer.Ordinal).ToArray()},{"model_to_sketch",matrix}};
+            var serializer=new JavaScriptSerializer{MaxJsonLength=Int32.MaxValue};
+            if(guard!=null&&supportFace!=null&&guard.OriginalSupportToken!=null)
+            {
+                var original=serializer.Deserialize<Dictionary<string,object>>(guard.DefinitionFingerprint);
+                bool otherFieldsExact=AreJsonDictionariesEquivalent(original,definition,GuideFingerprintNumericTolerance,"support");
+                if(otherFieldsExact)definition["support"]=BaselineGuideSupportToken(scope,feature,supportFace,guard);
+            }
+            return serializer.Serialize(definition);
+        }
+        private double[][] GeneralGuideFlatLineGeometry(Sketch sketch)
+        {
+            var raw=sketch==null?null:sketch.GetSketchSegments() as Array;
+            Need(raw!=null&&raw.Length>0&&raw.Length<=128&&raw.Cast<object>().OfType<SketchSegment>().Count()==raw.Length,
+                "General flat metadata complete segment graph unavailable or exceeds bound");
+            var segments=raw.Cast<object>().OfType<SketchSegment>().ToArray();
+            var rows=new List<double[]>();
+            bool anyNullEndpoint=false;
+            foreach(var segment in segments)
+            {
+                var line=segment as SketchLine;Need(line!=null,"General flat metadata contains unsupported non-line geometry");
+                var a=line.GetStartPoint2() as SketchPoint;var b=line.GetEndPoint2() as SketchPoint;
+                if(a==null||b==null){anyNullEndpoint=true;break;}
+                var row=new[]{a.X,a.Y,a.Z,b.X,b.Y,b.Z,segment.ConstructionGeometry?1d:0d};
+                Need(row.All(AfjTemporaryBoolean.Finite)&&Math.Abs(a.Z)<1e-8&&Math.Abs(b.Z)<1e-8&&
+                    Math.Pow(b.X-a.X,2)+Math.Pow(b.Y-a.Y,2)>1e-14,"General flat metadata line is nonfinite, nonplanar or degenerate");
+                rows.Add(row);
+            }
+            if(anyNullEndpoint)
+            {
+                // SOLIDWORKS leaves SketchLine.GetStartPoint2/GetEndPoint2 null on suppressed
+                // FoldUpDownSketchFolder derivatives after an in-context rebuild while keeping
+                // complete finite line geometry in Sketch.GetLines2(1 /* swCrossHatchExclude */).
+                rows.Clear();
+                var lines2=sketch.GetLines2(1) as double[];
+                Need(lines2!=null&&lines2.Length==segments.Length*12,"General flat metadata line endpoints unavailable");
+                int segConstructionCount=segments.Count(segment=>segment.ConstructionGeometry);
+                int lines2ConstructionCount=0;
+                for(int i=0;i<segments.Length;i++)
+                {
+                    int offset=i*12;
+                    bool isConstruction=Math.Abs(lines2[offset+1]-6.0)<1e-6;
+                    if(isConstruction)lines2ConstructionCount++;
+                    var row=new[]{lines2[offset+6],lines2[offset+7],lines2[offset+8],
+                        lines2[offset+9],lines2[offset+10],lines2[offset+11],isConstruction?1d:0d};
+                    Need(row.All(AfjTemporaryBoolean.Finite)&&Math.Abs(row[2])<1e-8&&Math.Abs(row[5])<1e-8&&
+                        Math.Pow(row[3]-row[0],2)+Math.Pow(row[4]-row[1],2)>1e-14,"General flat metadata line is nonfinite, nonplanar or degenerate");
+                    rows.Add(row);
+                }
+                Need(lines2ConstructionCount==segConstructionCount,
+                    "General flat metadata GetLines2 construction count differs from SketchSegments");
+            }
+            return rows.ToArray();
+        }
+        private string VerifyGeneralGuideFlatNativeShape(Feature source,Sketch generated,bool allowBaselineNonRigid=false)
+        {
+            bool congruent;
+            return VerifyGeneralGuideFlatNativeShape(source,generated,allowBaselineNonRigid,out congruent);
+        }
+        private static string GeneralGuideFlatFallbackShapeFingerprint(Sketch generated)
+        {
+            var raw=generated==null?null:generated.GetSketchSegments() as Array;
+            if(raw==null||raw.Length==0)return "EMPTY";
+            var rows=new List<string>();
+            foreach(var seg in raw.Cast<object>().OfType<SketchSegment>())
+            {
+                double len=seg.GetLength();
+                string lenText=AfjTemporaryBoolean.Finite(len)?len.ToString("R",CultureInfo.InvariantCulture):"NONFINITE";
+                var arc=seg as SketchArc;
+                if(arc!=null)
+                {
+                    double r=arc.GetRadius();
+                    string rText=AfjTemporaryBoolean.Finite(r)?r.ToString("R",CultureInfo.InvariantCulture):"NONFINITE";
+                    rows.Add("ARC|c="+(seg.ConstructionGeometry?1:0)+"|circle="+arc.IsCircle()+"|r="+rText+"|len="+lenText);
+                }
+                else rows.Add("SEG|"+seg.GetType()+"|c="+(seg.ConstructionGeometry?1:0)+"|len="+lenText);
+            }
+            return new JavaScriptSerializer{MaxJsonLength=131072}.Serialize(rows.OrderBy(v=>v,StringComparer.Ordinal).ToArray());
+        }
+        private string VerifyGeneralGuideFlatNativeShape(Feature source,Sketch generated,bool allowBaselineNonRigid,out bool congruent)
+        {
+            var original=source.GetSpecificFeature2() as Sketch;
+            double[][] b;
+            try { b=GeneralGuideFlatLineGeometry(generated); }
+            catch(InvalidOperationException)
+            {
+                if(!allowBaselineNonRigid)throw;
+                congruent=false;
+                return GeneralGuideFlatFallbackShapeFingerprint(generated);
+            }
+            congruent=false;
+            try
+            {
+                var a=GeneralGuideFlatLineGeometry(original);
+                if(a.Length==b.Length)
+                {
+                    Func<double[],double> length=row=>Math.Sqrt(Math.Pow(row[3]-row[0],2)+Math.Pow(row[4]-row[1],2));
+                    var anchor=a.OrderByDescending(length).First();double len=length(anchor);
+                    foreach(var candidate in b.Where(row=>row[6]==anchor[6]&&Math.Abs(length(row)-len)<=1e-8))
+                    foreach(bool reverse in new[]{false,true})foreach(double mirror in new[]{1d,-1d})
+                    {
+                        var origin=reverse?new[]{candidate[3],candidate[4]}:new[]{candidate[0],candidate[1]};
+                        var end=reverse?new[]{candidate[0],candidate[1]}:new[]{candidate[3],candidate[4]};
+                        double ax=(anchor[3]-anchor[0])/len,ay=(anchor[4]-anchor[1])/len;
+                        double bx=(end[0]-origin[0])/len,by=(end[1]-origin[1])/len;
+                        Func<double,double,double[]> map=(x,y)=>{
+                            double u=(x-anchor[0])*ax+(y-anchor[1])*ay,v=(-(x-anchor[0])*ay+(y-anchor[1])*ax)*mirror;
+                            return new[]{origin[0]+u*bx-v*by,origin[1]+u*by+v*bx};
+                        };
+                        var used=new HashSet<int>();bool exact=true;
+                        foreach(var row in a)
+                        {
+                            var start=map(row[0],row[1]);var finish=map(row[3],row[4]);
+                            var matches=Enumerable.Range(0,b.Length).Where(i=>!used.Contains(i)&&row[6]==b[i][6]&&
+                                ((Math.Abs(start[0]-b[i][0])<=1e-8&&Math.Abs(start[1]-b[i][1])<=1e-8&&Math.Abs(finish[0]-b[i][3])<=1e-8&&Math.Abs(finish[1]-b[i][4])<=1e-8)||
+                                 (Math.Abs(start[0]-b[i][3])<=1e-8&&Math.Abs(start[1]-b[i][4])<=1e-8&&Math.Abs(finish[0]-b[i][0])<=1e-8&&Math.Abs(finish[1]-b[i][1])<=1e-8))).ToArray();
+                            if(matches.Length==0){exact=false;break;}used.Add(matches[0]);
+                        }
+                        if(exact&&used.Count==b.Length)congruent=true;
+                    }
+                }
+                else if(!allowBaselineNonRigid)
+                {
+                    Need(false,"Generated flat profile segment count differs from exact immutable native source");
+                }
+            }
+            catch(InvalidOperationException)
+            {
+                if(!allowBaselineNonRigid)throw;
+            }
+            if(!congruent)
+            {
+                Need(allowBaselineNonRigid,"Generated flat metadata is not a complete rigid 2D native-source segment bijection; no count/name-only exception");
+                Trace.WriteLine("[AFJ-R77] BASELINE_FLAT_METADATA_EXACT_COORDS_FROZEN source_id="+source.GetID()+" segments="+b.Length+" pre_existing_untouched_baseline=True");
+            }
+            // Freeze the derivative's actual coordinates after source congruence.
+            // Later calls must preserve both its exact source lineage and shape.
+            var strings=b.Select(row=>String.Join(",",row.Select(value=>value.ToString("R",CultureInfo.InvariantCulture)))).OrderBy(value=>value,StringComparer.Ordinal).ToArray();
+            return new JavaScriptSerializer{MaxJsonLength=131072}.Serialize(strings);
+        }
         private void CaptureBaselineGuideFlatSource(Scope scope,Feature feature)
         {
             int id=feature.GetID();if(scope.BaselineGuideFlatSources.ContainsKey(id))return;
             Node source;
             Need(scope.Baseline.Nodes.TryGetValue(id,out source)&&source.Type=="ProfileFeature"&&source.Kind==source.Type&&
-                !source.Suppressed&&!feature.IsRolledBack()&&source.ParentPath.EndsWith("/OWNER=NONE",StringComparison.Ordinal),
-                "Baseline guide flat-profile source is not an unabsorbed protected original Sketch");
+                !source.Suppressed&&!feature.IsRolledBack(),
+                "Baseline guide flat-profile source is not a protected active original Sketch");
             var bytes=scope.Document.Extension.GetPersistReference3(feature) as byte[];
             Need(bytes!=null&&bytes.Length>0,"Baseline guide source native identity unavailable");
             int state;var resolved=scope.Document.Extension.GetObjectByPersistReference3(bytes,out state) as Feature;
             var returned=resolved==null?null:scope.Document.Extension.GetPersistReference3(resolved) as byte[];
             Need(state==0&&resolved!=null&&resolved.GetID()==id&&Same(resolved,feature)&&returned!=null&&returned.SequenceEqual(bytes),
                 "Baseline guide source does not roundtrip its exact original native identity");
-            string definition=GuideFlatSourceDefinitionFingerprint(scope,feature);
-            Need(GuideFlatSourceDefinitionFingerprint(scope,resolved)==definition,"Baseline guide source definition changed within immutable preflight");
-            var guard=new BaselineGuideFlatSourceGuard{Id=id,Token=(byte[])bytes.Clone(),DefinitionFingerprint=definition};
-            CaptureBaselineGuideSupportFace(scope,feature,guard);
+            var sketch=feature.GetSpecificFeature2() as Sketch;
+            Need(sketch!=null,"Baseline guide flat-profile source lacks native Sketch");
+            bool passiveOriginal=!sketch.Is3D()&&
+                sketch.GetConstrainedStatus()==(int)swConstrainedStatus_e.swUnderConstrained&&
+                sketch.RelationManager.GetRelationsCount((int)swSketchRelationFilterType_e.swDangling)>0&&
+                sketch.RelationManager.GetRelationsCount((int)swSketchRelationFilterType_e.swOverDefining)==0;
+            string authoredSnapshot=CaptureBaselineAuthoredLayerSnapshot(scope,feature);
+            string resolvedAuthoredSnapshot=CaptureBaselineAuthoredLayerSnapshot(scope,resolved);
+            var preflightDiff=CompareBaselineSketchSnapshots(authoredSnapshot,resolvedAuthoredSnapshot);
+            Need(!preflightDiff.HasRealChange,
+                "Baseline guide source definition changed within immutable preflight: "+preflightDiff.Summary);
+            var guard=new BaselineGuideFlatSourceGuard{
+                Id=id,
+                Token=(byte[])bytes.Clone(),
+                SketchName=feature.Name,
+                DefinitionFingerprint=authoredSnapshot,
+                AuthoredLayerSnapshot=authoredSnapshot,
+                GeneralDefinition=true,
+                PassiveOriginalMetadataOnly=passiveOriginal
+            };
             scope.BaselineGuideFlatSources.Add(id,guard);
+            Mark("R77_BASELINE_GUIDE_SOURCE_FROZEN scope="+scope.Label+";id="+id+";name="+feature.Name+";two_layer_authored=true"+
+                ";native_constraint_status="+sketch.GetConstrainedStatus()+";native_full3="+
+                (sketch.GetConstrainedStatus()==(int)swConstrainedStatus_e.swFullyConstrained)+
+                ";native_dangling="+sketch.RelationManager.GetRelationsCount((int)swSketchRelationFilterType_e.swDangling)+
+                ";native_overdefining="+sketch.RelationManager.GetRelationsCount((int)swSketchRelationFilterType_e.swOverDefining)+
+                ";passive_original_metadata_only="+passiveOriginal+
+                ";new_cut_datum_authority=false;source_not_owned=true;original_status_frozen=true;dimensions_preserved=true");
+        }
+        private HashSet<int> CollectBaselineAncestorIds(Feature root)
+        {
+            var ids=new HashSet<int>();var queue=new Queue<Feature>();
+            if(root==null)return ids;
+            queue.Enqueue(root);
+            while(queue.Count>0&&ids.Count<128)
+            {
+                var current=queue.Dequeue();
+                foreach(var parent in FoldedProfileParents(current))
+                    if(ids.Add(parent.GetID())&&ids.Count<128)queue.Enqueue(parent);
+            }
+            return ids;
+        }
+        private Feature[] ResolveDirectBaselineGuideSources(Scope scope,Feature[] candidates)
+        {
+            if(candidates==null||candidates.Length<=1)return candidates??new Feature[0];
+            var ancestorSets=candidates.ToDictionary(f=>f.GetID(),CollectBaselineAncestorIds);
+            var direct=candidates.Where(c=>!candidates.Any(other=>other.GetID()!=c.GetID()&&ancestorSets[other.GetID()].Contains(c.GetID()))).ToArray();
+            if(direct.Length==1)return direct;
+            var registered=(direct.Length>0?direct:candidates).Where(c=>scope.BaselineGuideFlatSources.ContainsKey(c.GetID())).ToArray();
+            return registered.Length==1?registered:direct;
         }
         private void CaptureBaselineGeneratedGuideFlatProfiles(Scope scope)
         {
@@ -13234,9 +15653,18 @@ namespace ADDIN.Commands.AutoFrameJoint
                 var owner=node.Feature.GetOwnerFeature() as Feature;
                 if(owner==null||!scope.GuideFlatFolders.ContainsKey(owner.GetID()))continue;
                 var parents=FoldedProfileParents(node.Feature);
-                if(parents.Length!=2)continue; // R62 one-parent baseline metadata remains separate.
-                var source=parents.Where(parent=>parent.GetTypeName2()=="ProfileFeature"&&scope.Baseline.Nodes.ContainsKey(parent.GetID())).ToArray();
+                if(parents.Length<2)continue; // R62 one-parent baseline metadata remains separate.
+                var rawSources=parents.Where(parent=>parent.GetTypeName2()=="ProfileFeature"&&scope.Baseline.Nodes.ContainsKey(parent.GetID())).ToArray();
                 var flat=parents.Where(parent=>parent.GetTypeName2()=="FlatPattern"&&scope.PrivateFlatPatternGuards.ContainsKey(parent.GetID())).ToArray();
+                if(rawSources.Length==0&&flat.Length==1&&parents.All(parent=>scope.Baseline.Nodes.ContainsKey(parent.GetID())))
+                {
+                    Trace.WriteLine("[AFJ-R77] BASELINE_SYSTEM_FLAT_PROFILE_NON_GUIDE_SKIP scope="+scope.Label+" id="+node.Id+" parents="+FlatPatternParentFingerprint(parents));
+                    continue; // Pre-existing non-guide system flat sketch; guarded in CaptureBaselineFoldedProfileGuards.
+                }
+                var source=ResolveDirectBaselineGuideSources(scope,rawSources);
+                if(source.Length!=1||flat.Length!=1)
+                    Trace.WriteLine("[AFJ-R77] BASELINE_TWO_PARENT_GUIDE_UNSUPPORTED scope="+scope.Label+" id="+node.Id+
+                        " raw_sources="+rawSources.Length+" direct_sources="+source.Length+" flats="+flat.Length+" parents="+FlatPatternParentFingerprint(parents));
                 Need(source.Length==1&&flat.Length==1,"Baseline two-parent generated guide profile has unsupported native source authority");
                 CaptureBaselineGuideFlatSource(scope,source[0]);
                 var observed=ReadGeneratedGuideFlatProfile(scope,scope.Baseline,node,true);observed.BaselineGeneratedMetadata=true;
@@ -13247,7 +15675,43 @@ namespace ADDIN.Commands.AutoFrameJoint
             }
             ValidateGeneratedGuideFlatProfiles(scope,scope.Baseline);
         }
-        private GeneratedGuideFlatProfileObservation ReadGeneratedGuideFlatProfile(Scope scope,Snapshot snapshot,Node node,bool baselineCapture=false)
+        private string InheritedOriginalFlatProfileParentFingerprint(Scope scope,Snapshot snapshot,Feature source,int flatId,Feature[] parents)
+        {
+            Need(source!=null&&parents!=null&&parents.Length>=2&&parents.Length<=MaxParents&&
+                parents.Select(parent=>parent.GetID()).Distinct().Count()==parents.Length&&
+                parents.Count(parent=>parent.GetID()==source.GetID()&&parent.GetTypeName2()=="ProfileFeature")==1&&
+                parents.Count(parent=>parent.GetID()==flatId&&parent.GetTypeName2()=="FlatPattern")==1&&
+                parents.Count(parent=>parent.GetTypeName2()=="FlatPattern")==1,
+                "Generated flat-profile lacks one exact source and one exact original FlatPattern");
+            var inherited=parents.Where(parent=>parent.GetID()!=source.GetID()&&parent.GetID()!=flatId).ToArray();
+            var tokens=new List<string>();
+            if(inherited.Length>0)
+            {
+                Need(scope.BaselineGuideFlatSources.ContainsKey(source.GetID())&&scope.Baseline.Nodes.ContainsKey(source.GetID())&&EntryFor(scope,source.GetID())==null,
+                    "Additional flat-profile parents are permitted only for a fully frozen original source, never a new AFJ guide");
+                var sourceParents=FoldedProfileParents(source);
+                var sourceAncestors=CollectBaselineAncestorIds(source);
+                foreach(var parent in inherited)
+                {
+                    Node original=null,live=null;var sourceMatches=sourceParents.Where(candidate=>candidate.GetID()==parent.GetID()).ToArray();
+                    bool directDep=sourceMatches.Length==1;
+                    bool ancestorDep=!directDep&&sourceAncestors.Contains(parent.GetID());
+                    Need((directDep||ancestorDep)&&scope.Baseline.Nodes.TryGetValue(parent.GetID(),out original)&&
+                        snapshot.Nodes.TryGetValue(parent.GetID(),out live)&&RowSame(original,live,true)&&
+                        parent.GetTypeName2()==original.Type&&parent.Name==original.Name&&parent.IsSuppressed()==original.Suppressed&&!parent.IsRolledBack()&&
+                        (!directDep||(sourceMatches[0].GetTypeName2()==original.Type&&sourceMatches[0].Name==original.Name&&sourceMatches[0].IsSuppressed()==original.Suppressed)),
+                        "Generated flat-profile inherited parent is not an unchanged exact original source dependency");
+                    var actual=scope.Document.Extension.GetPersistReference3(parent) as byte[];
+                    var expected=directDep?scope.Document.Extension.GetPersistReference3(sourceMatches[0]) as byte[]:actual;
+                    Need(actual!=null&&actual.Length>0&&expected!=null&&actual.SequenceEqual(expected),
+                        "Generated flat-profile inherited parent native token differs from the frozen source dependency");
+                    tokens.Add(parent.GetID()+"|"+Convert.ToBase64String(actual));
+                }
+            }
+            return FlatPatternParentFingerprint(parents)+"|INHERITED_ORIGINAL_DEPENDENCY_TOKENS="+
+                String.Join(";",tokens.OrderBy(value=>value,StringComparer.Ordinal));
+        }
+        private GeneratedGuideFlatProfileObservation ReadGeneratedGuideFlatProfile(Scope scope,Snapshot snapshot,Node node,bool baselineCapture=false,bool strictBaselineUnchanged=false)
         {
             Need(scope.Label!="ASSEMBLY"&&(!scope.Baseline.Nodes.ContainsKey(node.Id)||baselineCapture||
                 (scope.GuideFlatProfiles.ContainsKey(node.Id)&&scope.GuideFlatProfiles[node.Id].BaselineGeneratedMetadata))&&EntryFor(scope,node.Id)==null&&
@@ -13255,12 +15719,13 @@ namespace ADDIN.Commands.AutoFrameJoint
                 scope.Document.GetActiveSketch2()==null,
                 "Generated guide flat-profile must be fresh closed native 2D metadata with exact suppressed system ancestors");
             var parents=FoldedProfileParents(node.Feature);
-            Need(parents.Length==2,"Generated guide flat-profile must have exactly source-guide and original FlatPattern parents");
-            var sources=parents.Where(parent=>IsQualifiedGuideFlatSource(scope,parent.GetID())).ToArray();
+            Need(parents.Length>=2&&parents.Length<=MaxParents,"Generated guide flat-profile native parent inventory is unavailable or unbounded");
+            var sources=ResolveDirectBaselineGuideSources(scope,parents.Where(parent=>IsQualifiedGuideFlatSource(scope,parent.GetID())).ToArray());
             var flats=parents.Where(parent=>parent.GetTypeName2()=="FlatPattern"&&scope.PrivateFlatPatternGuards.ContainsKey(parent.GetID())).ToArray();
             Need(sources.Length==1&&flats.Length==1,"Generated guide flat-profile lacks its exact owned-guide/original-FlatPattern native parent pair");
-            var source=ValidateGuideFlatOwnedSource(scope,snapshot,sources[0].GetID());
+            var source=ValidateGuideFlatOwnedSource(scope,snapshot,sources[0].GetID(),strictBaselineUnchanged);
             Need(Same(sources[0],source),"Generated guide flat-profile source parent is not the exact owned native guide");
+            string nativeParentFingerprint=InheritedOriginalFlatProfileParentFingerprint(scope,snapshot,source,flats[0].GetID(),parents);
             var owner=node.Feature.GetOwnerFeature() as Feature;
             Need(owner!=null&&owner.GetTypeName2()=="FoldUpDownSketchFolder"&&
                 node.ParentPath=="SUB/OWNER="+owner.GetID().ToString(CultureInfo.InvariantCulture),
@@ -13277,7 +15742,14 @@ namespace ADDIN.Commands.AutoFrameJoint
             Need(sketch!=null&&!sketch.Is3D()&&sketch.GetConstrainedStatus()==2,
                 "Generated guide flat-profile native suppressed 2D constraint representation changed");
             var segments=sketch.GetSketchSegments() as Array;
-            Need(segments!=null&&segments.Length==2&&segments.Cast<object>().OfType<SketchSegment>().Count()==segments.Length&&
+            BaselineGuideFlatSourceGuard generalSource;
+            bool sourceIsGeneral=(scope.BaselineGuideFlatSources.TryGetValue(source.GetID(),out generalSource)&&generalSource.GeneralDefinition)||
+                scope.OwnedGeneralGuideFlatSources.TryGetValue(source.GetID(),out generalSource);
+            string lineShape=null;
+            bool lineShapeCongruent=true;
+            bool preExistingBaselineSource=scope.BaselineGuideFlatSources.ContainsKey(source.GetID());
+            if(sourceIsGeneral)lineShape=VerifyGeneralGuideFlatNativeShape(source,sketch,preExistingBaselineSource,out lineShapeCongruent);
+            else Need(segments!=null&&segments.Length==2&&segments.Cast<object>().OfType<SketchSegment>().Count()==segments.Length&&
                 segments.Cast<object>().OfType<SketchSegment>().All(segment=>segment is SketchLine&&segment.ConstructionGeometry),
                 "Generated guide flat-profile is not native two-construction-line metadata");
             int referenceType=0;sketch.GetReferenceEntity(ref referenceType);
@@ -13295,17 +15767,55 @@ namespace ADDIN.Commands.AutoFrameJoint
                     ";source="+sources[0].GetID()+";original_folder="+owner.GetID()+";original_flat="+flats[0].GetID()+
                     ";snapshot_own_suppressed="+node.Suppressed+";native_own_suppressed="+nativeOwnSuppressed+
                     ";exact_original_folder_suppressed=true;exact_original_flat_suppressed=true;exact_parent_pair=true"+
-                    ";native_2d_two_construction_lines=true;no_native_children=true;no_active_sketch=true;owned=false;explicit_selection=false");
+                    ";native_2d_source_shape_bijection="+sourceIsGeneral+";native_segment_count="+(segments==null?-1:segments.Length)+
+                    ";no_native_children=true;no_active_sketch=true;owned=false;explicit_selection=false");
             // Deliberately do not acquire/resolve a profile persistent token:
             // a status-2/null result supplies no authored identity authority.
             return new GeneratedGuideFlatProfileObservation{Id=node.Id,SourceGuideId=sources[0].GetID(),
-                FlatPatternId=flats[0].GetID(),FolderId=owner.GetID()};
+                FlatPatternId=flats[0].GetID(),FolderId=owner.GetID(),NativeLineShapeFingerprint=lineShape,
+                OriginalBaselineLineShapeFingerprint=baselineCapture?lineShape:null,
+                OriginalStaleLineShapeFingerprint=lineShapeCongruent?null:lineShape,SourceCongruent=lineShapeCongruent,
+                NativeParentFingerprint=nativeParentFingerprint};
         }
-        private void ValidateGeneratedGuideFlatProfile(Scope scope,Snapshot snapshot,GeneratedGuideFlatProfileObservation row)
+        private void ValidateGeneratedGuideFlatProfile(Scope scope,Snapshot snapshot,GeneratedGuideFlatProfileObservation row,bool strictBaselineUnchanged=false)
         {
             Node node=null;Need(!row.Retired&&snapshot.Nodes.TryGetValue(row.Id,out node),"Observed generated guide flat-profile is unexpectedly absent");
-            var live=ReadGeneratedGuideFlatProfile(scope,snapshot,node);
-            Need(live.Id==row.Id&&live.SourceGuideId==row.SourceGuideId&&live.FlatPatternId==row.FlatPatternId&&live.FolderId==row.FolderId,
+            var live=ReadGeneratedGuideFlatProfile(scope,snapshot,node,false,strictBaselineUnchanged);
+            string expectedShape=strictBaselineUnchanged&&row.BaselineGeneratedMetadata&&row.OriginalBaselineLineShapeFingerprint!=null
+                ?row.OriginalBaselineLineShapeFingerprint
+                :row.NativeLineShapeFingerprint;
+            bool shapeEquivalent=AreGuideFingerprintsEquivalent(expectedShape,live.NativeLineShapeFingerprint);
+            if(!shapeEquivalent&&row.BaselineGeneratedMetadata&&!row.SourceCongruent&&live.SourceCongruent)
+            {
+                // Pre-existing untouched baseline FoldUpDownSketchFolder derivative held stale cached
+                // coordinates on disk while FlatPattern was suppressed; SOLIDWORKS just refreshed it
+                // into exact rigid 2D congruence with its verified-unchanged baseline source sketch.
+                row.NativeLineShapeFingerprint=live.NativeLineShapeFingerprint;
+                row.SourceCongruent=true;
+                shapeEquivalent=true;
+                Trace.WriteLine("[AFJ-R77] BASELINE_FLAT_METADATA_REFRESHED_TO_SOURCE_CONGRUENT scope="+scope.Label+
+                    " id="+row.Id+" source_id="+row.SourceGuideId);
+            }
+            else if(!shapeEquivalent&&row.BaselineGeneratedMetadata&&row.OriginalStaleLineShapeFingerprint!=null&&
+                (AreGuideFingerprintsEquivalent(row.OriginalStaleLineShapeFingerprint,live.NativeLineShapeFingerprint)||
+                 (strictBaselineUnchanged&&row.SourceCongruent&&live.SourceCongruent&&
+                  AreGuideFingerprintsEquivalent(row.NativeLineShapeFingerprint,live.NativeLineShapeFingerprint))))
+            {
+                shapeEquivalent=true;
+            }
+            else if(!shapeEquivalent&&row.BaselineGeneratedMetadata&&!strictBaselineUnchanged)
+            {
+                BaselineGuideFlatSourceGuard srcGuard;
+                if(scope.BaselineGuideFlatSources.TryGetValue(row.SourceGuideId,out srcGuard)&&srcGuard.AffectedByCut)
+                {
+                    row.NativeLineShapeFingerprint=live.NativeLineShapeFingerprint;
+                    shapeEquivalent=true;
+                    Trace.WriteLine("[AFJ-R77] BASELINE_FLAT_METADATA_UPDATED_WITH_AFFECTED_SOURCE scope="+scope.Label+
+                        " id="+row.Id+" source_id="+row.SourceGuideId);
+                }
+            }
+            Need(live.Id==row.Id&&live.SourceGuideId==row.SourceGuideId&&live.FlatPatternId==row.FlatPatternId&&live.FolderId==row.FolderId&&
+                shapeEquivalent&&live.NativeParentFingerprint==row.NativeParentFingerprint,
                 "Generated guide flat-profile native parent pair/system-folder changed; rebinding refused");
         }
         private HashSet<int> ObservedFlatPatternSourceIds(Scope scope,Snapshot snapshot,int flatId)
@@ -13325,7 +15835,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                 }
             return ids;
         }
-        private void ValidateGeneratedGuideFlatProfiles(Scope scope,Snapshot snapshot)
+        private void ValidateGeneratedGuideFlatProfiles(Scope scope,Snapshot snapshot,bool strictBaselineUnchanged=false)
         {
             foreach(var retired in scope.GuideFlatProfiles.Values.Where(row=>row.Retired))
             {
@@ -13333,11 +15843,11 @@ namespace ADDIN.Commands.AutoFrameJoint
                 ValidateGuideFlatSystemAuthority(scope,snapshot,retired.FolderId,retired.FlatPatternId);
             }
             foreach(int sourceId in scope.BaselineGuideFlatSources.Keys)
-                ValidateGuideFlatOwnedSource(scope,snapshot,sourceId);
+                ValidateGuideFlatOwnedSource(scope,snapshot,sourceId,strictBaselineUnchanged);
             var live=scope.GuideFlatProfiles.Values.Where(row=>!row.Retired).ToArray();
             Need(live.Select(row=>((long)row.SourceGuideId<<32)|(uint)row.FlatPatternId).Distinct().Count()==live.Length,
                 "More than one generated guide flat-profile claims the same actual native source/FlatPattern pair");
-            foreach(var row in live)ValidateGeneratedGuideFlatProfile(scope,snapshot,row);
+            foreach(var row in live)ValidateGeneratedGuideFlatProfile(scope,snapshot,row,strictBaselineUnchanged);
             var legacyProfiles=Entries.Where(row=>row.Scope==scope&&row.DeleteFactoryFlatProfile&&!row.Removed).ToArray();
             foreach(var legacy in legacyProfiles.Where(row=>snapshot.Nodes.ContainsKey(row.DerivedSourceSketchId)))
                 ValidateDeleteFactoryFlatProfile(legacy,snapshot);
@@ -13430,6 +15940,146 @@ namespace ADDIN.Commands.AutoFrameJoint
         // A suppressed flat-pattern derivative can be emitted by SOLIDWORKS
         // while removing a sheet Cut. This ledger row grants observation only:
         // it must retire automatically with its exact owned source Sketch.
+        private string R77DeleteFactoryMetadataGeometry(Scope scope,Feature feature)
+        {
+            var sketch=feature==null?null:feature.GetSpecificFeature2() as Sketch;
+            Need(sketch!=null&&!sketch.Is3D(),"Delete-factory metadata is not a native 2D Sketch");
+            var rows=GeneralGuideFlatLineGeometry(sketch).Select(row=>String.Join(",",row.Select(value=>value.ToString("R",CultureInfo.InvariantCulture))))
+                .OrderBy(value=>value,StringComparer.Ordinal).ToArray();
+            var matrix=sketch.ModelToSketchTransform.ArrayData as double[];
+            Need(matrix!=null&&matrix.Length==16&&matrix.All(AfjTemporaryBoolean.Finite),"Delete-factory metadata transform unavailable");
+            int referenceType=0;var reference=sketch.GetReferenceEntity(ref referenceType);
+            var referenceBytes=reference==null?null:scope.Document.Extension.GetPersistReference3(reference) as byte[];
+            Need(reference==null||(referenceBytes!=null&&referenceBytes.Length>0),"Delete-factory metadata reference identity unavailable");
+            var definition=new Dictionary<string,object>{{"lines",rows},{"model_to_sketch",matrix},
+                {"support_type",referenceType},{"support",referenceBytes==null?null:Convert.ToBase64String(referenceBytes)}};
+            return new JavaScriptSerializer{MaxJsonLength=131072}.Serialize(definition);
+        }
+        private Feature R77ResolveDeleteFactoryObservation(Entry passive,Snapshot snapshot)
+        {
+            Node live=null;
+            Need(passive!=null&&passive.DeleteFactoryFlatProfile&&!passive.Removed&&passive.DeleteFactoryObservationToken!=null&&
+                passive.Scope!=Scopes[2]&&!passive.Scope.Baseline.Nodes.ContainsKey(passive.Id)&&snapshot.Nodes.TryGetValue(passive.Id,out live)&&
+                live.Type=="ProfileFeature"&&live.Kind=="ProfileFeature"&&live.Name==passive.Name&&live.Suppressed&&!live.Feature.IsRolledBack(),
+                "Exact delete-factory orphan native identity unavailable");
+            int state;var resolved=passive.Scope.Document.Extension.GetObjectByPersistReference3(passive.DeleteFactoryObservationToken,out state) as Feature;
+            Need((state==0||state==2)&&resolved!=null&&resolved.GetID()==passive.Id&&resolved.GetTypeName2()=="ProfileFeature"&&
+                resolved.Name==passive.Name&&resolved.IsSuppressed()&&!resolved.IsRolledBack(),
+                "Exact delete-factory metadata token lost its suppressed native identity");
+            var a=passive.Scope.Document.Extension.GetPersistReference3(live.Feature) as byte[];
+            var b=passive.Scope.Document.Extension.GetPersistReference3(resolved) as byte[];
+            Need(a!=null&&b!=null&&a.SequenceEqual(passive.DeleteFactoryObservationToken)&&b.SequenceEqual(passive.DeleteFactoryObservationToken),
+                "Delete-factory metadata native token changed; no rebind permitted");
+            var owner=live.Feature.GetOwnerFeature() as Feature;
+            Need(owner!=null&&owner.GetID()==passive.DeleteFactoryFolderId&&owner.GetTypeName2()=="FoldUpDownSketchFolder"&&owner.IsSuppressed()&&
+                live.ParentPath=="SUB/OWNER="+passive.DeleteFactoryFolderId.ToString(CultureInfo.InvariantCulture),
+                "Delete-factory metadata left its exact original suppressed native system folder");
+            ValidateGuideFlatSystemAuthority(passive.Scope,snapshot,passive.DeleteFactoryFolderId,passive.DerivedFlatPatternId);
+            Need(AreGuideFingerprintsEquivalent(passive.DeleteFactoryGeometry,R77DeleteFactoryMetadataGeometry(passive.Scope,live.Feature)),
+                "Delete-factory metadata geometry/support/transform changed from exact source-congruent freeze");
+            var children=live.Feature.GetChildren() as Array;
+            Need(children==null||children.Length==0,"Delete-factory metadata has a live dependent; explicit cleanup forbidden");
+            return live.Feature;
+        }
+        private void R77FreezeDeleteFactoryRetirementProof(Entry passive,Snapshot snapshot)
+        {
+            ValidateDeleteFactoryFlatProfile(passive,snapshot);
+            var scope=passive.Scope;var source=EntryFor(scope,passive.DerivedSourceSketchId);
+            var original=Resolve(source,snapshot);var originalSketch=original==null?null:original.GetSpecificFeature2() as Sketch;
+            Need(originalSketch!=null&&!originalSketch.Is3D()&&originalSketch.GetConstrainedStatus()==(int)swConstrainedStatus_e.swFullyConstrained&&
+                originalSketch.RelationManager.GetRelationsCount((int)swSketchRelationFilterType_e.swDangling)==0&&
+                originalSketch.RelationManager.GetRelationsCount((int)swSketchRelationFilterType_e.swOverDefining)==0,
+                "Delete-factory retirement source is not the exact full3 healthy owned Sketch");
+            var node=snapshot.Nodes[passive.Id];var generated=node.Feature.GetSpecificFeature2() as Sketch;
+            Need(generated!=null&&!generated.Is3D(),"Delete-factory retirement metadata is not an actual native 2D Sketch");
+            VerifyGeneralGuideFlatNativeShape(original,generated); // complete source/derivative segment bijection, not name/count
+            var owner=node.Feature.GetOwnerFeature() as Feature;
+            Need(owner!=null&&owner.GetTypeName2()=="FoldUpDownSketchFolder"&&owner.IsSuppressed()&&
+                scope.Baseline.Nodes.ContainsKey(owner.GetID()),"Delete-factory retirement metadata lacks an original native system folder");
+            passive.DeleteFactoryFolderId=owner.GetID();
+            ValidateGuideFlatSystemAuthority(scope,snapshot,passive.DeleteFactoryFolderId,passive.DerivedFlatPatternId);
+            var token=scope.Document.Extension.GetPersistReference3(node.Feature) as byte[];
+            Need(token!=null&&token.Length>0,"Delete-factory retirement observation token unavailable");
+            passive.DeleteFactoryObservationToken=(byte[])token.Clone();
+            passive.DeleteFactoryGeometry=R77DeleteFactoryMetadataGeometry(scope,node.Feature);
+            R77ResolveDeleteFactoryObservation(passive,snapshot);
+            Mark("DELETE_FACTORY_RETIREMENT_PROOF_FROZEN scope="+scope.Label+";id="+passive.Id+";source="+source.Id+
+                ";folder="+passive.DeleteFactoryFolderId+";flat="+passive.DerivedFlatPatternId+
+                ";exact_native_source_curve_bijection=true;private_observation_token_only=true;original_metadata_selection_forbidden=true");
+        }
+        private void R77RetireExactOwnedSourceOrphan(Entry deleting,int[] flatIds,Dictionary<Scope,Snapshot> before,
+            Dictionary<Scope,Snapshot> after,RollbackReport report)
+        {
+            if(flatIds.Length==0||IsConfirmedPlaneBasisGuide(deleting))return;
+            foreach(int flatId in flatIds)
+            {
+                var rows=Entries.Where(value=>value.Scope==deleting.Scope&&value.DeleteFactoryFlatProfile&&
+                    value.DerivedSourceSketchId==deleting.Id&&value.DerivedFlatPatternId==flatId&&!value.Removed).ToArray();
+                Mark("DELETE_FACTORY_SOURCE_RETIREMENT_OBSERVATION scope="+deleting.Scope.Label+";source="+deleting.Id+
+                    ";source_present="+after[deleting.Scope].Nodes.ContainsKey(deleting.Id)+";derived_count="+rows.Length+
+                    ";surviving_profile_ids="+String.Join(",",rows.Where(value=>after[deleting.Scope].Nodes.ContainsKey(value.Id)).Select(value=>value.Id)));
+                Need(rows.Length==1&&!after[deleting.Scope].Nodes.ContainsKey(deleting.Id),
+                    "Exact owned source deletion did not leave one unambiguous previously frozen automatic derivative");
+                var passive=rows[0];
+                if(!after[deleting.Scope].Nodes.ContainsKey(passive.Id))continue; // preferred natural retirement
+                Need(deleting.Kind=="ProfileFeature"&&deleting.ClosedIdentityConfirmed&&deleting.PrivateToken!=null&&
+                    deleting.Role!=null&&deleting.Role.StartsWith("SHEET_SLICE:",StringComparison.Ordinal)&&
+                    before[deleting.Scope].Nodes.ContainsKey(deleting.Id)&&before[deleting.Scope].Nodes.ContainsKey(passive.Id)&&
+                    !deleting.Scope.Baseline.Nodes.ContainsKey(deleting.Id)&&!deleting.Scope.Baseline.Nodes.ContainsKey(passive.Id),
+                    "Explicit orphan cleanup is outside the exact newly owned source option0 boundary");
+                int sourceState;var sourceResolved=deleting.Scope.Document.Extension.GetObjectByPersistReference3(deleting.PrivateToken,out sourceState);
+                Need(sourceState==1&&sourceResolved==null,"Exact orphan source token has not been invalidated by this native deletion");
+                var cut=Entries.SingleOrDefault(value=>value.Scope==deleting.Scope&&value.Id==passive.DerivedDeletedCutId&&
+                    value.Kind=="Cut"&&value.Role==deleting.Role+":CUT"&&value.Removed&&value.ClosedIdentityConfirmed&&value.PrivateToken!=null);
+                Need(cut!=null,"Exact orphan lacks the already removed same-role owned Cut factory");
+                int cutState;var cutResolved=deleting.Scope.Document.Extension.GetObjectByPersistReference3(cut.PrivateToken,out cutState);
+                Need(cutState==1&&cutResolved==null,"Exact orphan factory Cut no longer proves native deletion");
+                var target=R77ResolveDeleteFactoryObservation(passive,after[deleting.Scope]);
+                var parents=FoldedProfileParents(target);
+                Need(parents.Length==1&&parents[0].GetID()==flatId&&parents[0].GetTypeName2()=="FlatPattern"&&parents[0].IsSuppressed(),
+                    "Exact orphan retains unknown/source/owned native parents after source deletion");
+                foreach(var scope in Scopes)CheckProtected(scope,after[scope],false);
+                var bodyBefore=AfjTemporaryBoolean.Copy(AfjNativeCutCommit.CurrentBody(deleting.Scope.Document));
+                var cleanupBefore=Scopes.ToDictionary(scope=>scope,Read);
+                Need(Same(App.ActiveDoc,deleting.Scope.Document)&&deleting.Scope.Document.GetActiveSketch2()==null,
+                    "Exact orphan cleanup requires its original active closed Part context");
+                deleting.Scope.Document.ClearSelection2(true);
+                Need(target.Select2(false,0),"Cannot select exact frozen source-generated orphan");
+                var selection=deleting.Scope.Document.SelectionManager as SelectionMgr;
+                Need(selection!=null&&selection.GetSelectedObjectCount2(-1)==1,"Exact orphan selection is not exclusive");
+                var selected=selection.GetSelectedObject6(1,-1) as Feature;
+                var selectedToken=selected==null?null:deleting.Scope.Document.Extension.GetPersistReference3(selected) as byte[];
+                Need(selected!=null&&selected.GetID()==passive.Id&&selected.GetTypeName2()=="ProfileFeature"&&selected.Name==passive.Name&&
+                    selected.IsSuppressed()&&selectedToken!=null&&selectedToken.SequenceEqual(passive.DeleteFactoryObservationToken),
+                    "Exact orphan selection differs from frozen non-original metadata identity");
+                Mark("DELETE_FACTORY_ORPHAN_OPTION0_BEGIN scope="+deleting.Scope.Label+";id="+passive.Id+";source="+deleting.Id+
+                    ";only_new_source_congruent_metadata=true;original_flat_and_folder_never_selected=true");
+                Need(deleting.Scope.Document.Extension.DeleteSelection2(0),"Exact orphan native option0 deletion returned false");
+                var fresh=Scopes.ToDictionary(scope=>scope,Read);
+                foreach(var scope in Scopes)
+                {
+                    var gone=cleanupBefore[scope].Nodes.Keys.Except(fresh[scope].Nodes.Keys).OrderBy(id=>id).ToArray();
+                    Need(fresh[scope].Nodes.Keys.All(cleanupBefore[scope].Nodes.ContainsKey)&&
+                        (scope==deleting.Scope?gone.SequenceEqual(new[]{passive.Id}):gone.Length==0),
+                        "Exact orphan option0 deletion affected another native Feature; no cascade permitted");
+                    Need(fresh[scope].Nodes.Values.All(node=>RowSame(cleanupBefore[scope].Nodes[node.Id],node,true)),
+                        "Exact orphan option0 deletion changed another native Feature scalar/container identity");
+                    CheckProtected(scope,fresh[scope],false);
+                }
+                int state;var resolved=deleting.Scope.Document.Extension.GetObjectByPersistReference3(passive.DeleteFactoryObservationToken,out state);
+                Need(state==1&&resolved==null,"Exact orphan native observation token did not invalidate after deletion");
+                Need(AfjNativeCutCommit.SymmetricDifference(bodyBefore,AfjTemporaryBoolean.Copy(AfjNativeCutCommit.CurrentBody(deleting.Scope.Document)))<=1e-12,
+                    "Exact orphan metadata cleanup changed the current native Part solid");
+                foreach(var scope in Scopes)after[scope]=fresh[scope];
+                report.Deletions.Add(new DeletionInfo{Document=deleting.Scope.Label,Id=passive.Id,Kind=passive.Kind,Name=passive.Name,Options=0,
+                    Status="REMOVED_EXACT_NEW_SOURCE_GENERATED_ORPHAN_METADATA_ONLY",DisappearedOwnedIds=new[]{passive.Id}});
+                Mark("DELETE_FACTORY_ORPHAN_OPTION0_END scope="+deleting.Scope.Label+";id="+passive.Id+
+                    ";source_token_invalid=true;metadata_token_invalid=true;only_target_disappeared=true;current_body_unchanged=true;full_baseline_restore_still_required=true");
+                // The outer deletion-delta pass marks both source and metadata
+                // removed using their original fresh pre-source inventory.
+            }
+        }
+
         private void ValidateDeleteFactoryFlatProfile(Entry passive,Snapshot snapshot)
         {
             Need(passive!=null&&passive.DeleteFactoryFlatProfile&&!passive.Removed&&passive.Scope!=Scopes[2],
@@ -13496,7 +16146,8 @@ namespace ADDIN.Commands.AutoFrameJoint
                 DerivedSourceSketchId=sources[0].Id,DerivedFlatPatternId=flats[0].GetID(),DerivedDeletedCutId=deleting.Id};
             // A status-2 suppressed reference is deliberately NOT upgraded to a
             // confirmed deletion token. This node is never explicitly selected.
-            Entries.Add(passive);ValidateDeleteFactoryFlatProfile(passive,after[scope]);captured.Add(node.Id);
+            Entries.Add(passive);ValidateDeleteFactoryFlatProfile(passive,after[scope]);
+            R77FreezeDeleteFactoryRetirementProof(passive,after[scope]);captured.Add(node.Id);
             ValidateGeneratedGuideFlatProfiles(scope,after[scope]);
             foreach(var pair in after)CheckProtected(pair.Key,pair.Value,false);
             Mark("DELETE_FACTORY_AUTOMATIC_FLAT_PROFILE_DECLARED_ONLY scope="+scope.Label+";id="+node.Id+
@@ -13565,7 +16216,7 @@ namespace ADDIN.Commands.AutoFrameJoint
             internal double[] OrientedNormal;
             internal double PlaneOffset;
             internal string AcceptedDefinition;
-            internal int AcceptedFactoryCutId=-1;
+            internal int AcceptedFactoryCutId=-1,AcceptedOwnedDeleteId=-1;
         }
         private double[] LogicalFixedFacePlane(Face2 face)
         {
@@ -13653,18 +16304,55 @@ namespace ADDIN.Commands.AutoFrameJoint
             }
             catch(Exception ex){Mark("LOGICAL_FIXED_FACE_PROOF_EXPORT_UNAVAILABLE "+DiagnosticError(ex));}
         }
+        private void BindLogicalFixedFaceOwnedDeleteBoundary(Entry deleting,Snapshot before,Snapshot after)
+        {
+            Scope scope=deleting.Scope;ClearLogicalFixedFaceOwnedDeleteBoundary(scope);
+            if(scope.Label=="ASSEMBLY"||deleting.Kind!="Cut")return;
+            Node prior;
+            Need(RollingBack&&deleting.ClosedIdentityConfirmed&&deleting.PrivateToken!=null&&!deleting.Removed&&
+                !scope.Baseline.Nodes.ContainsKey(deleting.Id)&&deleting.Role!=null&&
+                deleting.Role.StartsWith("SHEET_SLICE:",StringComparison.Ordinal)&&deleting.Role.EndsWith(":CUT",StringComparison.Ordinal)&&
+                before.Nodes.TryGetValue(deleting.Id,out prior)&&prior.Type=="Cut"&&prior.Kind=="Cut"&&prior.Name==deleting.Name&&
+                !prior.Suppressed&&!after.Nodes.ContainsKey(deleting.Id),
+                "Fixed-face owned-delete boundary lacks exact confirmed pre-Cut and absent post-Cut inventories");
+            int state;var resolved=scope.Document.Extension.GetObjectByPersistReference3(deleting.PrivateToken,out state);
+            Need(state==1&&resolved==null,"Fixed-face owned-delete boundary lacks exact invalidated native Cut token");
+            scope.PendingLogicalFixedFaceOwnedDeleteId=deleting.Id;
+            scope.PendingLogicalFixedFaceDeleteBefore=before;scope.PendingLogicalFixedFaceDeleteAfter=after;
+        }
+        private Entry VerifyLogicalFixedFaceOwnedDeleteBoundary(Scope scope,Snapshot now)
+        {
+            var deleting=EntryFor(scope,scope.PendingLogicalFixedFaceOwnedDeleteId);Node prior;
+            Need(RollingBack&&deleting!=null&&deleting.Kind=="Cut"&&deleting.ClosedIdentityConfirmed&&deleting.PrivateToken!=null&&
+                !scope.Baseline.Nodes.ContainsKey(deleting.Id)&&scope.PendingLogicalFixedFaceDeleteBefore!=null&&
+                scope.PendingLogicalFixedFaceDeleteAfter!=null&&
+                scope.PendingLogicalFixedFaceDeleteBefore.Nodes.TryGetValue(deleting.Id,out prior)&&prior.Type=="Cut"&&prior.Name==deleting.Name&&
+                !scope.PendingLogicalFixedFaceDeleteAfter.Nodes.ContainsKey(deleting.Id)&&!now.Nodes.ContainsKey(deleting.Id)&&
+                now.Nodes.Count==scope.PendingLogicalFixedFaceDeleteAfter.Nodes.Count&&
+                now.Nodes.All(pair=>scope.PendingLogicalFixedFaceDeleteAfter.Nodes.ContainsKey(pair.Key)&&
+                    RowSame(pair.Value,scope.PendingLogicalFixedFaceDeleteAfter.Nodes[pair.Key],true)),
+                "Fixed-face alias proof is outside its exact owned native Cut delete boundary or native rows changed afterward");
+            int state;var resolved=scope.Document.Extension.GetObjectByPersistReference3(deleting.PrivateToken,out state);
+            Need(state==1&&resolved==null,"Fixed-face owned native Cut delete token no longer invalidated");
+            return deleting;
+        }
+        private static void ClearLogicalFixedFaceOwnedDeleteBoundary(Scope scope)
+        {
+            scope.PendingLogicalFixedFaceOwnedDeleteId=-1;
+            scope.PendingLogicalFixedFaceDeleteBefore=null;scope.PendingLogicalFixedFaceDeleteAfter=null;
+        }
         private void ValidateFlatDefinitionWithLogicalFixedFace(Scope scope,Snapshot now,Feature flat,PassiveFlatPatternGuard guard)
         {
             string observed=FlatPatternDefinitionFingerprint(scope,flat);
-            if(observed==guard.DefinitionFingerprint)return;
+            if(AreGuideFingerprintsEquivalent(guard.DefinitionFingerprint,observed))return;
             var serializer=new JavaScriptSerializer{MaxJsonLength=Int32.MaxValue};
             var before=serializer.Deserialize<Dictionary<string,object>>(guard.DefinitionFingerprint);
             var after=serializer.Deserialize<Dictionary<string,object>>(observed);
-            Need(before.Count==after.Count&&before.Keys.All(after.ContainsKey)&&before.Where(p=>p.Key!="FixedFace2_observation")
-                .All(p=>serializer.Serialize(p.Value)==serializer.Serialize(after[p.Key])),"Original FlatPattern scalar/excluded-face definition changed");
+            Need(AreJsonDictionariesEquivalent(before,after,GuideFingerprintNumericTolerance,"FixedFace2_observation"),
+                "Original FlatPattern scalar/excluded-face definition changed");
             Need(guard.LogicalFixedFace!=null,"Fixed-face encoding changed without a qualified original planar native Face2 reference");
             var logical=guard.LogicalFixedFace;
-            if(!RollingBack&&logical.AcceptedDefinition==observed&&logical.AcceptedFactoryCutId>=0)
+            if(!RollingBack&&AreGuideFingerprintsEquivalent(logical.AcceptedDefinition,observed)&&logical.AcceptedFactoryCutId>=0)
             {
                 AfjNativeObservationMetrics.Add("journal.logical_fixed_face_positive_certificate_reuses");return;
             }
@@ -13673,10 +16361,41 @@ namespace ADDIN.Commands.AutoFrameJoint
                 {"original_plane_offset_m",logical.PlaneOffset},{"plane_only_fallback",false},{"cad_save_called",false}};
             try
             {
-                Need(!RollingBack&&scope.PendingLogicalFixedFaceFactoryCutId>=0,
-                    "New logical fixed-face encoding was not observed adjacent to an exact registered native Cut factory");
-                var factory=EntryFor(scope,scope.PendingLogicalFixedFaceFactoryCutId);
-                Need(factory!=null&&factory.Kind=="Cut"&&!factory.Removed&&now.Nodes.ContainsKey(factory.Id),"Logical fixed-face transition has no exact bound registered native Cut");
+                Entry factory=null,ownedDelete=null;
+                if(!RollingBack)
+                {
+                    Need(scope.PendingLogicalFixedFaceFactoryCutId>=0,
+                        "New logical fixed-face encoding was not observed adjacent to an exact registered native Cut factory");
+                    factory=EntryFor(scope,scope.PendingLogicalFixedFaceFactoryCutId);
+                    Need(factory!=null&&factory.Kind=="Cut"&&!factory.Removed&&now.Nodes.ContainsKey(factory.Id),
+                        "Logical fixed-face transition has no exact bound registered native Cut");
+                }
+                else
+                {
+                    if(scope.PendingLogicalFixedFaceOwnedDeleteId>=0)
+                        ownedDelete=VerifyLogicalFixedFaceOwnedDeleteBoundary(scope,now);
+                    else if(AreGuideFingerprintsEquivalent(logical.AcceptedDefinition,observed)&&logical.AcceptedOwnedDeleteId>=0)
+                    {
+                        ownedDelete=Entries.SingleOrDefault(entry=>entry.Scope==scope&&entry.Id==logical.AcceptedOwnedDeleteId&&entry.Removed);
+                        Need(ownedDelete!=null&&ownedDelete.Removed&&ownedDelete.ClosedIdentityConfirmed&&ownedDelete.PrivateToken!=null&&
+                            ownedDelete.Kind=="Cut"&&!now.Nodes.ContainsKey(ownedDelete.Id),
+                            "Accepted fixed-face rollback encoding lost its exact previously verified owned deletion");
+                        int deletedState;var deletedResolved=scope.Document.Extension.GetObjectByPersistReference3(ownedDelete.PrivateToken,out deletedState);
+                        Need(deletedState==1&&deletedResolved==null,"Accepted fixed-face owned deletion native token is no longer invalidated");
+                    }
+                    else if(AreGuideFingerprintsEquivalent(logical.AcceptedDefinition,observed)&&logical.AcceptedFactoryCutId>=0)
+                    {
+                        factory=EntryFor(scope,logical.AcceptedFactoryCutId);
+                        Need(factory!=null&&!factory.Removed&&factory.ClosedIdentityConfirmed&&factory.PrivateToken!=null&&
+                            factory.Kind=="Cut"&&now.Nodes.ContainsKey(factory.Id)&&Resolve(factory,now)!=null,
+                            "Previously accepted fixed-face create encoding lost its exact still-live native Cut authority");
+                    }
+                    else Need(false,"New logical fixed-face encoding during rollback lacks an exact adjacent registered owned Cut deletion");
+                    proof["rollback_full_alias_reproof"]=true;
+                    proof["pending_owned_delete_id"]=scope.PendingLogicalFixedFaceOwnedDeleteId;
+                    proof["accepted_owned_delete_id"]=ownedDelete==null?-1:ownedDelete.Id;
+                    proof["fresh_encoding_outside_bound_native_event_accepted"]=false;
+                }
                 var data=flat.GetDefinition() as FlatPatternFeatureData;var current=data==null?null:data.FixedFace2 as Face2;
                 int state;var resolved=scope.Document.Extension.GetObjectByPersistReference3(logical.OriginalToken,out state) as Face2;
                 proof["old_face_token_state"]=state;proof["old_face_token_resolved_face2"]=resolved!=null;proof["current_fixed_face2_available"]=current!=null;
@@ -13693,11 +16412,13 @@ namespace ADDIN.Commands.AutoFrameJoint
                 Need(currentState==0&&currentResolved!=null&&returned!=null&&returned.SequenceEqual(currentBytes),"Current logical fixed-face reference cannot roundtrip exactly");
                 MatchLogicalFixedFacePlane(resolved,logical);MatchLogicalFixedFacePlane(current,logical);MatchLogicalFixedFacePlane(currentResolved,logical);
                 LogicalFixedFaceMembership(scope,currentBytes);int ownerId=LogicalFixedFaceOwner(scope,now,current);
-                logical.AcceptedToken=(byte[])currentBytes.Clone();logical.AcceptedDefinition=observed;logical.AcceptedFactoryCutId=factory.Id;
+                logical.AcceptedToken=(byte[])currentBytes.Clone();logical.AcceptedDefinition=observed;
+                logical.AcceptedFactoryCutId=factory==null?-1:factory.Id;logical.AcceptedOwnedDeleteId=ownedDelete==null?-1:ownedDelete.Id;
                 proof["status"]="API_VERIFIED_OLD_REFERENCE_ALIASES_EXACT_CURRENT_FACE";proof["oriented_plane_preserved"]=true;
                 proof["unique_current_native_sheet_solid_face_membership"]=true;proof["qualified_modeling_owner_id"]=ownerId;
                 proof["encoding_changed_from_original"]=!currentBytes.SequenceEqual(logical.OriginalToken);
-                Mark("LOGICAL_FIXED_FACE_PERSISTENT_ALIAS_VERIFIED scope="+scope.Label+";flat="+guard.Id+";cut="+factory.Id+
+                Mark("LOGICAL_FIXED_FACE_PERSISTENT_ALIAS_VERIFIED scope="+scope.Label+";flat="+guard.Id+";cut="+(factory==null?-1:factory.Id)+
+                    ";owned_delete="+(ownedDelete==null?-1:ownedDelete.Id)+
                     ";old_reference_state=0;new_encoding_exact=true;original_oriented_plane=true;current_sheet_body_member=true;owner="+ownerId+
                     ";all_other_definition_fields_exact=true;plane_only_fallback=false");
             }
@@ -13749,10 +16470,14 @@ namespace ADDIN.Commands.AutoFrameJoint
                         ownerNode.Name==owner.Name&&ownerNode.Suppressed,
                         "Generated folded profile lacks exact suppressed native system folder ownership");
                     var parents=FoldedProfileParents(node.Feature);
+                    var flatParents=parents.Where(p=>p.GetTypeName2()=="FlatPattern"&&p.IsSuppressed()&&!p.IsRolledBack()&&
+                        scope.PrivateFlatPatternGuards.ContainsKey(p.GetID())).ToArray();
                     PassiveFlatPatternGuard flat=null;
-                    Need(parents.Length==1&&parents[0].GetTypeName2()=="FlatPattern"&&parents[0].IsSuppressed()&&
-                        !parents[0].IsRolledBack()&&scope.PrivateFlatPatternGuards.TryGetValue(parents[0].GetID(),out flat),
+                    Need(flatParents.Length==1&&parents.All(p=>p.GetID()==flatParents[0].GetID()||
+                        (p.GetTypeName2()!="ProfileFeature"&&scope.Baseline.Nodes.ContainsKey(p.GetID())))&&
+                        scope.PrivateFlatPatternGuards.TryGetValue(flatParents[0].GetID(),out flat),
                         "Generated folded profile must have exactly one frozen suppressed native FlatPattern parent");
+                    var flatParent=flatParents[0];
                     var children=node.Feature.GetChildren() as Array;
                     Need(children==null||children.Length==0,"Generated folded profile has an authored dependent");
                     var nativeSketch=node.Feature.GetSpecificFeature2() as Sketch;
@@ -13788,20 +16513,20 @@ namespace ADDIN.Commands.AutoFrameJoint
                         var container=owner.GetOwnerFeature() as Feature;
                         Need(ownerToken.Length==16&&state==1&&resolvedOwner==null&&FoldedProfileParents(owner).Length==0&&
                             container!=null&&container.GetTypeName2()=="FlatPattern"&&container.IsSuppressed()&&
-                            container.GetID()==parents[0].GetID(),
+                            container.GetID()==flatParent.GetID(),
                             "Generated folded profile folder observation is outside the verified native state-1 representation");
                         ResolveExactSystemMetadataToken(scope,container,flat.PrivateObservationToken,flat.Id,"FlatPattern");
-                        ResolveExactSystemMetadataToken(scope,parents[0],flat.PrivateObservationToken,flat.Id,"FlatPattern");
+                        ResolveExactSystemMetadataToken(scope,flatParent,flat.PrivateObservationToken,flat.Id,"FlatPattern");
                     }
                     scope.PrivateFoldedProfileGuards.Add(node.Id,new BaselineFoldedProfileGuard{Id=node.Id,
-                        OwnerId=owner.GetID(),FlatId=parents[0].GetID(),ProfileToken=profileToken,OwnerToken=ownerToken,
+                        OwnerId=owner.GetID(),FlatId=flatParent.GetID(),ProfileToken=profileToken,OwnerToken=ownerToken,
                         OwnerTokenIsRoundtrip=ownerRoundtrip,ProfileSuppressed=node.Suppressed,ProfileBeforePersistState=profileState,
                         OwnerParents=FlatPatternParentFingerprint(FoldedProfileParents(owner)),OwnerOwner=FoldedProfileOwnerKey(owner)});
                     Mark("BASELINE_SYSTEM_FOLDED_PROFILE_FOLDER_AUTHORITY id="+node.Id+";owner_token="+
                         (ownerRoundtrip?"EXACT_NATIVE_ROUNDTRIP":"NATIVE_FOLDER_STATE_1_OBSERVATION_ONLY")+
                         ";part_scoped_native_identity_and_original_flat_container_frozen=true");
                     Mark("BASELINE_SYSTEM_FOLDED_PROFILE_GUARD scope="+scope.Label+";id="+node.Id+
-                        ";system_folder="+owner.GetID()+";flat_pattern="+parents[0].GetID()+
+                        ";system_folder="+owner.GetID()+";flat_pattern="+flatParent.GetID()+
                         ";profile_suppressed="+node.Suppressed+";token_state="+profileState+
                         ";native_2d_sketch=true;explicit_delete_forbidden=true;state_policy=R63");
                 }
@@ -14388,6 +17113,7 @@ namespace ADDIN.Commands.AutoFrameJoint
         internal RollbackReport Rollback()
         {
             var report = new RollbackReport(); RollingBack = true;
+            string rollbackPhase="BEGIN";Entry rollbackEntry=null;
             try
             {
                 RequireAssemblyContext();
@@ -14399,11 +17125,43 @@ namespace ADDIN.Commands.AutoFrameJoint
                 // remains automatic-only; Assembly context cleanup is last.
                 var order = Entries.Where(e=>!e.DeleteFactoryFlatProfile).OrderBy(e => e.ContextMetadata ? 2 : e.SheetMetalCompanion ? 1 : 0).ThenByDescending(e => e.Sequence).ToArray();
                 Need(order.Length <= 256, "Owned feature journal bound exceeded");
+                bool assemblyContextRebuilt = false;
                 foreach (Entry entry in order)
                 {
+                    if (entry.ContextMetadata && !assemblyContextRebuilt &&
+                        Entries.Where(e => !e.ContextMetadata).All(e => e.Removed))
+                    {
+                        assemblyContextRebuilt = true;
+                        rollbackEntry = entry;
+                        rollbackPhase = "REBUILD_ASSEMBLY_FOR_CONTEXT_HOLDERS";
+                        Activate(Assembly);
+                        var beforeRebuild = Scopes.ToDictionary(s => s, Read);
+                        Assembly.EditRebuild3();
+                        var afterRebuild = Scopes.ToDictionary(s => s, Read);
+                        foreach (Scope scope in Scopes)
+                        {
+                            CheckProtected(scope, afterRebuild[scope], false, true);
+                            foreach (int id in beforeRebuild[scope].Nodes.Keys.Where(id => !afterRebuild[scope].Nodes.ContainsKey(id)))
+                            {
+                                Entry retired = EntryFor(scope, id);
+                                Need(retired != null && retired.ContextMetadata && scope == Scopes[2],
+                                    "Assembly rebuild retired an unregistered or non-context Feature during rollback");
+                                retired.Removed = true;
+                                report.Deletions.Add(new DeletionInfo { Document = scope.Label, Id = retired.Id,
+                                    Kind = retired.Kind, Name = retired.Name, Options = 0,
+                                    Status = "RETIRED_BY_ASSEMBLY_REBUILD_AFTER_OWNED_PART_DELETE",
+                                    DisappearedOwnedIds = new[] { retired.Id } });
+                                Mark("CONTEXT_HOLDER_RETIRED_BY_REBUILD_" + scope.Label + "_" + retired.Id);
+                            }
+                            Need(afterRebuild[scope].Nodes.Keys.All(beforeRebuild[scope].Nodes.ContainsKey),
+                                "Assembly rebuild created an unexplained Feature during rollback");
+                        }
+                    }
+                    rollbackEntry=entry;rollbackPhase="ACTIVATE_AND_REACQUIRE";
+                    if(!entry.SheetMetalCompanion)Activate(entry.Scope.Document);
                     var before = Scopes.ToDictionary(s => s, Read);
                     foreach (var pair in before)
-                    {CheckProtected(pair.Key,pair.Value,false);ValidateGeneratedGuideFlatProfiles(pair.Key,pair.Value);}
+                    {CheckProtected(pair.Key,pair.Value,false,true);}
                     if(entry.SheetMetalCompanion)
                     {
                         // It may disappear automatically when an owned Cut is
@@ -14428,21 +17186,27 @@ namespace ADDIN.Commands.AutoFrameJoint
                         Need(false, "Live owned/protected/undeclared dependents remain before deletion; no cascade assumed or permitted");
                     }
                     var passiveFlatPatterns=PassiveFlatPatternsBeforeOwnedSourceDelete(entry,before);
-                    Activate(entry.Scope.Document);
+                    // Read/Resolve/dependency checks above ran AFTER activation.
+                    // No pre-activation native Feature wrapper reaches deletion.
+                    rollbackPhase="EXACT_OWNED_SELECT";
                     Mark("DELETE_BEGIN_" + entry.Scope.Label + "_" + entry.Id);
                     entry.Scope.Document.ClearSelection2(true);
                     Need(target.Select2(false, 0), "Cannot select exact owned Feature");
                     var selectionBeforeDelete=OwnedDeleteSelectionDiagnostic(entry,target);
+                    rollbackPhase="NATIVE_OPTION0_DELETE";
                     bool nativeDeleted=entry.Scope.Document.Extension.DeleteSelection2(0);
+                    rollbackPhase="CLASSIFY_EXACT_NATIVE_DELETE_DELTA";
                     if(!nativeDeleted)TraceOwnedOption0DeleteFalse(entry,before,selectionBeforeDelete);
                     Need(nativeDeleted, "Native option0 owned deletion returned false; scope="+entry.Scope.Label+";id="+entry.Id+";kind="+entry.Kind+";role="+entry.Role);
                     var after = Scopes.ToDictionary(s => s, Read);
+                    BindLogicalFixedFaceOwnedDeleteBoundary(entry,before[entry.Scope],after[entry.Scope]);
                     var declaredDeleteFactoryProfiles=CaptureDeleteFactoryFlatProfiles(entry,before,after);
+                    R77RetireExactOwnedSourceOrphan(entry,passiveFlatPatterns,before,after,report);
                     VerifyPassiveFlatPatternsAfterOwnedSourceDelete(entry,passiveFlatPatterns,after);
                     var disappearedHere = new List<int>();
                     foreach (Scope scope in Scopes)
                     {
-                        CheckProtected(scope, after[scope], false);
+                        CheckProtected(scope, after[scope], false, true);
                         foreach (int id in before[scope].Nodes.Keys.Where(id => !after[scope].Nodes.ContainsKey(id)))
                         {
                             GeneratedGuideFlatProfileObservation observedGuide;
@@ -14460,7 +17224,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                                         after[scope].Nodes.ContainsKey(observedGuide.SourceGuideId)&&
                                         R75GeneratedGuideMetadataRowSameExceptOwnSuppression(scope.Baseline.Nodes[id],before[scope].Nodes[id]),
                                         "Original Feature cannot retire outside its prequalified baseline guide metadata/source authority");
-                                    ValidateGuideFlatOwnedSource(scope,after[scope],observedGuide.SourceGuideId);
+                                    ValidateGuideFlatOwnedSource(scope,after[scope],observedGuide.SourceGuideId,false);
                                     ValidateGuideFlatSystemAuthority(scope,after[scope],observedGuide.FolderId,observedGuide.FlatPatternId);
                                     ValidateOriginalPassiveFlatPattern(scope,after[scope],
                                         scope.PrivateFlatPatternGuards[observedGuide.FlatPatternId],null,true);
@@ -14479,7 +17243,13 @@ namespace ADDIN.Commands.AutoFrameJoint
                     report.Deletions.Add(new DeletionInfo { Document = entry.Scope.Label, Id = entry.Id,
                         Kind = entry.Kind, Name = entry.Name, Options = 0, Status = "REMOVED_REGISTERED_OWNED_ONLY",
                         DisappearedOwnedIds = disappearedHere.ToArray() });
+                    ClearLogicalFixedFaceOwnedDeleteBoundary(entry.Scope);
                     Mark("DELETE_END_" + entry.Scope.Label + "_" + entry.Id);
+                }
+                if(!assemblyContextRebuilt&&Scopes.Any(s=>s.BaselineGuideFlatSources.Values.Any(g=>g.AffectedByCut)))
+                {
+                    Activate(Assembly);
+                    Assembly.EditRebuild3();
                 }
                 foreach (Scope scope in Scopes) CheckProtected(scope, Read(scope), true);
                 Need(Scopes.All(scope=>scope.GuideFlatProfiles.Values.All(row=>row.Retired||scope.BaselineGuideFlatSources.ContainsKey(row.SourceGuideId))),
@@ -14502,9 +17272,13 @@ namespace ADDIN.Commands.AutoFrameJoint
             {
                 report.Status = "ROLLBACK_UNVERIFIED";
                 report.Error = PublicError(ex);
+                Trace.WriteLine("[AFJ-R77] ROLLBACK_FAULT phase="+rollbackPhase+";scope="+(rollbackEntry==null?"NONE":rollbackEntry.Scope.Label)+
+                    ";id="+(rollbackEntry==null?-1:rollbackEntry.Id)+";kind="+(rollbackEntry==null?"NONE":rollbackEntry.Kind)+
+                    ";role="+(rollbackEntry==null?"NONE":rollbackEntry.Role)+";"+DiagnosticError(ex));
             }
             finally
             {
+                foreach(var scope in Scopes)ClearLogicalFixedFaceOwnedDeleteBoundary(scope);
                 try { Activate(Assembly); RequireAssemblyContext(); report.AssemblyContextRestored = true; }
                 catch (Exception ex) { report.Verified = false; report.Status = "ROLLBACK_UNVERIFIED"; report.Error += " CONTEXT_RESTORE " + PublicError(ex); }
                 try { report.DirtyA = Scopes[0].Document.GetSaveFlag(); report.DirtyB = Scopes[1].Document.GetSaveFlag(); report.DirtyAssembly = Assembly.GetSaveFlag(); }
@@ -14717,7 +17491,7 @@ namespace ADDIN.Commands.AutoFrameJoint
         internal double[] MeasuredSecondaryGapDistances,MeasuredSecondaryGapBounds;
         internal double[][] MeasuredSecondaryFullAnnulusProofs;
         internal int[] MeasuredInheritedPath;
-        internal bool MeasuredTerminalFreeEnd;
+        internal bool MeasuredTerminalFreeEnd,MeasuredTerminalButt;
         internal double[] MeasuredFreeEndWorld,MeasuredFreeEndNormalWorld;
         // R71 connectivity qualification, independently re-read before mutation.
         internal int MeasuredFamilyOwnStripIndex=-1,MeasuredFamilyMateStripIndex=-1;
@@ -14725,6 +17499,9 @@ namespace ADDIN.Commands.AutoFrameJoint
         internal int MeasuredTerminalAnchorStripIndex=-1;
         internal bool MeasuredTerminalInherited;
         internal bool MeasuredOneBendTerminalMiter;
+        internal bool MeasuredUnequalWidthMiter,MeasuredUnequalWidthButtClosure,MeasuredNarrowCoverMiterCap;
+        internal double[] MeasuredUnequalWidthSplitWorld;
+        internal string MeasuredUnequalWidthMiterGuideId;
         internal double MeasuredPrimaryTerminalResidual,MeasuredPrimaryTerminalOwnCutoff,MeasuredPrimaryTerminalMateCutoff;
         internal bool MeasuredStraightEndCompletion,MeasuredEndGapBeforeAnchor;
         internal double MeasuredEndAnchorLow,MeasuredEndAnchorHigh,MeasuredEndSharedBoundary;
@@ -15998,7 +18775,8 @@ namespace ADDIN.Commands.AutoFrameJoint
                 else
                 {
                 var verified=new AfjSheetSliceMetadata();MeasuredMiter(own,mate,cover,0,own.Length,verified);
-                Need(Same(meta.MiterFarWorld,verified.MiterFarWorld)&&Same(meta.MiterNearWorld,verified.MiterNearWorld)&&
+                Need(meta.MeasuredUnequalWidthMiter==verified.MeasuredUnequalWidthMiter&&
+                    Same(meta.MiterFarWorld,verified.MiterFarWorld)&&Same(meta.MiterNearWorld,verified.MiterNearWorld)&&
                     Same(meta.MiterOwnNearProfileWorld,verified.MiterOwnNearProfileWorld)&&Same(meta.MiterOwnFarProfileWorld,verified.MiterOwnFarProfileWorld)&&
                     Same(meta.MiterMateFarProfileWorld,verified.MiterMateFarProfileWorld),
                     "miter virtual zero-skin origin/source profile identity changed");
@@ -16012,18 +18790,30 @@ namespace ADDIN.Commands.AutoFrameJoint
             else
             {
                 Need(meta.Role=="LOCAL_WALL_INTERSECTION","measured noncoplanar cell has the wrong native role");
+                if(meta.MeasuredUnequalWidthButtClosure)
+                {
+                    Need(!meta.CoveringMember&&meta.MeasuredUnequalWidthSplitWorld!=null,"unequal-width butt closure requires losing clearance and exact miter tangency vertex");
+                    Need(Math.Abs(meta.OwnThicknessEnvelopeShift)<Eps,"unequal-width butt closure has an unexplained through-thickness shift");
+                    intercept=Dot(Sub(meta.MeasuredUnequalWidthSplitWorld,own.WorldBase),own.WorldAxis)-AfjManufacturingConventions.AssemblyFitGap;
+                    slope=0;
+                }
+                else
+                {
+                bool effectiveCover=cover;
                 double denominator=Dot(mate.WorldNormal,own.WorldAxis);
                 double opposite=originalA+mate.Thickness/denominator;
-                double envelope=MeasuredOwnEnvelopeShift(own,mate,cover);
+                double envelope=MeasuredOwnEnvelopeShift(own,mate,effectiveCover);
                 Need(Math.Abs(meta.OwnThicknessEnvelopeShift-envelope)<Eps,"normal sheet thickness envelope is not derived from actual 0/t skins");
-                intercept=(cover?Math.Max(originalA,opposite):Math.Min(originalA,opposite)-AfjManufacturingConventions.AssemblyFitGap/Math.Abs(denominator))+envelope;
+                intercept=(effectiveCover?Math.Max(originalA,opposite):Math.Min(originalA,opposite)-AfjManufacturingConventions.AssemblyFitGap/Math.Abs(denominator))+envelope;
                 slope=originalB;
+                }
             }
+            bool expectedCover=!coplanar&&meta.MeasuredUnequalWidthButtClosure?false:cover;
             Need(Norm(Sub(meta.MateInwardNormalWorld,mate.WorldNormal))<Eps&&Math.Abs(meta.MateThickness-mate.Thickness)<Eps&&
                 Norm(Sub(meta.MateSupportPointWorld,Point(mate.Support,mate.Transform)))<Eps&&
                 Norm(Sub(meta.MateOppositeSupportPointWorld,Point(Add(mate.Support,Mul(mate.Normal,mate.Thickness)),mate.Transform)))<Eps,
                 "measured peer 0/t witness identity changed");
-            Need(Math.Abs(meta.RequiredNormalGap-(cover?0:AfjManufacturingConventions.AssemblyFitGap))<1e-10&&meta.CoveringMember==cover,
+            Need(Math.Abs(meta.RequiredNormalGap-(expectedCover?0:AfjManufacturingConventions.AssemblyFitGap))<1e-10&&meta.CoveringMember==expectedCover,
                 "measured cell changed short-cover/normal-gap policy");
         }
         static double[] ExactBodyBounds(Body2 body)
@@ -16044,20 +18834,29 @@ namespace ADDIN.Commands.AutoFrameJoint
             var maskBounds=masks.Select(ExactBodyBounds).ToArray();double outside=0;
             foreach(var body in bodies)
             {
-                var remaining=new List<Body2>{AfjTemporaryBoolean.Copy(body)};
+                var initial=AfjTemporaryBoolean.Copy(body);
+                var remaining=new List<KeyValuePair<Body2,double[]>>{
+                    new KeyValuePair<Body2,double[]>(initial,null)};
                 for(int k=0;k<masks.Count&&remaining.Count>0;k++)
                 {
-                    var next=new List<Body2>();int code;
+                    var next=new List<KeyValuePair<Body2,double[]>>();int code;
                     foreach(var piece in remaining)
                     {
-                        if(DisjointExactBounds(ExactBodyBounds(piece),maskBounds[k])){next.Add(piece);continue;}
-                        next.AddRange(AfjTemporaryBoolean.Boolean(piece,masks[k],(int)swBodyOperationType_e.SWBODYCUT,out code,"R71_VERIFIED_FINITE_CELL_DIFFERENCE"));
+                        // Boolean operates on fresh private operand copies. A
+                        // disjoint piece retained here is unchanged, so its exact
+                        // six supports are reusable only inside this invocation.
+                        if(piece.Value!=null)AfjNativeObservationMetrics.Add("MeasuredOutside.ExactBoundsReuse");
+                        var exact=piece.Value??ExactBodyBounds(piece.Key);
+                        if(DisjointExactBounds(exact,maskBounds[k])){next.Add(new KeyValuePair<Body2,double[]>(piece.Key,exact));continue;}
+                        foreach(var cut in AfjTemporaryBoolean.Boolean(piece.Key,masks[k],(int)swBodyOperationType_e.SWBODYCUT,out code,"R71_VERIFIED_FINITE_CELL_DIFFERENCE"))
+                            next.Add(new KeyValuePair<Body2,double[]>(cut,null));
                     }
                     Need(next.Count<=256,"approved removal cell difference exceeded its topology bound");remaining=next;
                 }
-                double volume=AfjTemporaryBoolean.Total(remaining);outside+=volume;
+                var finalBodies=remaining.Select(piece=>piece.Key).ToList();
+                double volume=AfjTemporaryBoolean.Total(finalBodies);outside+=volume;
                 if(volume>1e-12&&diagnosticLabel!=null)
-                    TraceOutsideMeasuredFragments(remaining,diagnosticLabel,originalStrips);
+                    TraceOutsideMeasuredFragments(finalBodies,diagnosticLabel,originalStrips);
             }
             return outside;
         }
@@ -16216,6 +19015,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                     var independentlySelectedEntry=new AfjSheetSliceMetadata{MeasuredEntryPartition=cell.EntryPartition,
                         MeasuredEntryPartitionSide=cell.EntryPartitionSide,MeasuredEntryAdjacentStripIndex=cell.EntryAdjacentStripIndex,
                         MeasuredEntryMidpoint=cell.EntryMidpoint,MeasuredSecondaryObstruction=cell.SecondaryObstruction,
+                        MeasuredUnequalWidthMiter=cell.UnequalWidthMiter,MeasuredUnequalWidthButtClosure=cell.UnequalWidthButtClosure,
                         MeasuredSecondaryBendAdjacent=cell.SecondaryBendAdjacent,MeasuredSecondaryBendWitnessVolumes=cell.SecondaryBendWitnessVolumes};
                     ApplyTerminalEntryGeometry(strip,expected,MeasuredOperationEntry(strip,independentlySelectedEntry));
                     int code;var positive=AfjTemporaryBoolean.Boolean(strip.Source,AfjTemporaryBoolean.CreatePrism(app,expected),
@@ -16225,6 +19025,8 @@ namespace ADDIN.Commands.AutoFrameJoint
                 var matches=declared.Where(meta=>meta.MeasuredContactAuthority&&meta.StripIndex==strip.Index&&meta.MateStripIndex==mate.Index&&
                     meta.MeasuredFamilyOwnStripIndex==cell.FamilyOwn.Index&&meta.MeasuredFamilyMateStripIndex==cell.FamilyMate.Index&&
                     Math.Abs(meta.MeasuredSelectedCellLow-cell.Low)<Eps&&Math.Abs(meta.MeasuredSelectedCellHigh-cell.High)<Eps&&
+                    meta.MeasuredUnequalWidthMiter==cell.UnequalWidthMiter&&meta.MeasuredUnequalWidthButtClosure==cell.UnequalWidthButtClosure&&
+                    meta.MeasuredNarrowCoverMiterCap==cell.NarrowCoverMiterCap&&
                     meta.MeasuredTerminalInherited==cell.Terminal&&SameOneBendTerminalMiter(cell,meta)&&SameStraightEndCompletion(cell,meta)&&SameMeasuredEntryPartitionIdentity(cell,meta)&&
                     meta.MeasuredTerminalAnchorStripIndex==(cell.TerminalAnchor==null?-1:cell.TerminalAnchor.Index)).ToArray();
                 Need(matches.Length<=1,"selected finite contact cell was declared multiple times");
@@ -16261,10 +19063,12 @@ namespace ADDIN.Commands.AutoFrameJoint
                 var selected=selectedCells.Where(c=>c.Own==strip&&c.Mate==mate&&c.FamilyOwn.Index==meta.MeasuredFamilyOwnStripIndex&&
                     c.FamilyMate.Index==meta.MeasuredFamilyMateStripIndex&&Math.Abs(c.Low-meta.MeasuredSelectedCellLow)<Eps&&
                     Math.Abs(c.High-meta.MeasuredSelectedCellHigh)<Eps&&SameMeasuredEntryPartitionIdentity(c,meta)&&
+                    c.UnequalWidthMiter==meta.MeasuredUnequalWidthMiter&&c.UnequalWidthButtClosure==meta.MeasuredUnequalWidthButtClosure&&
+                    c.NarrowCoverMiterCap==meta.MeasuredNarrowCoverMiterCap&&
                     c.Terminal==meta.MeasuredTerminalInherited&&c.FreeEnd==meta.MeasuredTerminalFreeEnd&&SameOneBendTerminalMiter(c,meta)&&SameStraightEndCompletion(c,meta)&&
                     (c.TerminalAnchor==null?-1:c.TerminalAnchor.Index)==meta.MeasuredTerminalAnchorStripIndex).ToArray();
                 Need(selected.Length==1,"measured operation is not the independently selected finite connectivity/envelope cell");
-                var cell=selected[0];Need(SameMeasuredExtensionLists(cell.Extensions,meta.TransverseExtensions),"measured crossing authority differs from freshly derived complete contact certificate");VerifyStraightEndCompletionSource(selectedCells,cell,meta,cover);VerifyMeasuredEntryPartitionMetadata(cell,meta,frame);VerifySecondaryObstructionMetadata(cell,meta,cover);Need(MeasuredFamiliesKey(meta.MeasuredEquivalentFamilyPairs)==MeasuredFamiliesKey(MeasuredCellFamilies(cell)),
+                var cell=selected[0];Need(SameMeasuredOptionalVector(meta.MeasuredUnequalWidthSplitWorld,cell.UnequalWidthSplitWorld),"unequal-width miter split point changed under independent re-read");Need(SameMeasuredExtensionLists(cell.Extensions,meta.TransverseExtensions),"measured crossing authority differs from freshly derived complete contact certificate");VerifyStraightEndCompletionSource(selectedCells,cell,meta,cover);VerifyMeasuredEntryPartitionMetadata(cell,meta,frame);VerifySecondaryObstructionMetadata(cell,meta,cover);Need(MeasuredFamiliesKey(meta.MeasuredEquivalentFamilyPairs)==MeasuredFamiliesKey(MeasuredCellFamilies(cell)),
                     "measured equivalent-family proofs changed under independent native graph re-read");double low=cell.Low,high=cell.High,a=cell.A,b=cell.B;bool coplanar=cell.Coplanar;
                 if(cell.Terminal)
                 {
@@ -16537,7 +19341,22 @@ namespace ADDIN.Commands.AutoFrameJoint
             double farA=Dot(mateFarProfile,own.WorldAxis),farB=Dot(ownFarProfile,mate.WorldAxis);
             var far=Add(own.WorldPlanePoint,Add(Mul(own.WorldAxis,farA-Dot(own.WorldPlanePoint,own.WorldAxis)),Mul(mate.WorldAxis,farB-Dot(own.WorldPlanePoint,mate.WorldAxis))));
             var normal=Unit(Sub(own.WorldAxis,mate.WorldAxis));double denominator=Dot(normal,own.WorldAxis),support=Dot(normal,far);
-            var near=Add(ownNearProfile,Mul(own.WorldAxis,(support-Dot(normal,ownNearProfile))/denominator));
+            double[] near;
+            if(!terminal&&own.Length>mate.Length+Eps)
+            {
+                var mateNear=LongEdge(mate,own.WorldAxis,false);
+                var mateNearProfile=mateEnds.OrderBy(q=>Dot(q,own.WorldAxis)).First();
+                double leg=Dot(Sub(mateFarProfile,mateNear.Middle),own.WorldAxis);
+                Need(leg>Eps&&leg<own.Length-Eps,"unequal-width miter leg does not lie strictly inside wider strip width");
+                near=Add(far,Add(Mul(own.WorldAxis,-leg),Mul(mate.WorldAxis,-leg)));
+                meta.MiterMateNearTangencyWorld=mateNear.Middle;
+                meta.MiterMateNearProfileWorld=mateNearProfile;
+                meta.MeasuredUnequalWidthMiter=true;
+            }
+            else
+            {
+                near=Add(ownNearProfile,Mul(own.WorldAxis,(support-Dot(normal,ownNearProfile))/denominator));
+            }
             meta.MiterOwnNearTangencyWorld=ownNear.Middle;meta.MiterOwnFarTangencyWorld=ownFar.Middle;meta.MiterMateFarTangencyWorld=mateFar.Middle;
             meta.MiterOwnNearProfileWorld=ownNearProfile;meta.MiterOwnFarProfileWorld=ownFarProfile;meta.MiterMateFarProfileWorld=mateFarProfile;
             meta.MiterFarWorld=far;meta.MiterNearWorld=near;meta.MiterCornerWorld=Add(near,Mul(own.WorldAxis,Dot(Sub(far,near),own.WorldAxis)));
@@ -16552,10 +19371,12 @@ namespace ADDIN.Commands.AutoFrameJoint
             double low,double high,bool coplanar,double intercept,double slope,MeasuredCell cell=null,int ordinal=0)
         {
             string id="SHEET_SLICE:"+frame+":SHEET:"+own.Index+":MATE_"+mate.Index+":CELL_"+ordinal;
+            bool buttClearsPeer=!coplanar&&cell!=null&&cell.UnequalWidthButtClosure;
+            bool effectiveCover=buttClearsPeer?false:cover;
             var meta=new AfjSheetSliceMetadata { SliceId=id,Side="SHEET",Role=coplanar?"RETURN_MITER":"LOCAL_WALL_INTERSECTION",
                 MeasuredContactAuthority=true,SelectedAxialLow=own.Low,SelectedAxialHigh=own.High,
                 StripIndex=own.Index,MateStripIndex=mate.Index,ApiThickness=own.Thickness,ContactLow=low,ContactHigh=high,
-                RequiredNormalGap=cover?0:AfjManufacturingConventions.AssemblyFitGap,CoveringMember=cover,
+                RequiredNormalGap=effectiveCover?0:AfjManufacturingConventions.AssemblyFitGap,CoveringMember=effectiveCover,
                 SegmentStartNative=own.A,SegmentEndNative=own.B,UnitAxisNative=own.Axis,InwardNormalNative=own.Normal,SupportPointNative=own.Support,
                 MatePlanePointWorld=mate.WorldPlanePoint,MateInwardNormalWorld=mate.WorldNormal,MateThickness=mate.Thickness,
                 MateSupportPointWorld=Point(mate.Support,mate.Transform),MateOppositeSupportPointWorld=Point(Add(mate.Support,Mul(mate.Normal,mate.Thickness)),mate.Transform) };
@@ -16564,6 +19385,12 @@ namespace ADDIN.Commands.AutoFrameJoint
                 meta.MeasuredEntryPartition=cell.EntryPartition;meta.MeasuredEntryPartitionSide=cell.EntryPartitionSide;
                 meta.MeasuredEntryAdjacentStripIndex=cell.EntryAdjacentStripIndex;meta.MeasuredEntryMidpoint=cell.EntryMidpoint;
                 meta.MidpointEvidenceId=cell.EntryPartition?"MEASURED_MIDPOINT:"+frame+":"+own.Index:null;
+                meta.MeasuredUnequalWidthMiter=cell.UnequalWidthMiter;
+                meta.MeasuredUnequalWidthButtClosure=cell.UnequalWidthButtClosure;
+                meta.MeasuredNarrowCoverMiterCap=cell.NarrowCoverMiterCap;
+                meta.MeasuredUnequalWidthSplitWorld=cell.UnequalWidthSplitWorld==null?null:(double[])cell.UnequalWidthSplitWorld.Clone();
+                meta.MeasuredUnequalWidthMiterGuideId=cell.UnequalWidthButtClosure?"MEASURED_MITER:"+frame+":"+own.Index+":"+cell.FamilyMate.Index:
+                    (cell.NarrowCoverMiterCap?"MEASURED_MITER:"+frame+":"+cell.FamilyOwn.Index+":"+cell.FamilyMate.Index:null);
                 meta.MeasuredSecondaryObstruction=cell.SecondaryObstruction;
                 meta.MeasuredSecondaryAnchorProofs=cell.SecondaryAnchorProofs==null?null:cell.SecondaryAnchorProofs.Select(p=>(int[])p.Clone()).ToArray();
                 meta.MeasuredSecondaryPeerPaths=cell.SecondaryPeerPaths==null?null:cell.SecondaryPeerPaths.Select(p=>(int[])p.Clone()).ToArray();
@@ -16575,7 +19402,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                 meta.MeasuredSecondaryGapDistances=cell.SecondaryGapDistances==null?null:(double[])cell.SecondaryGapDistances.Clone();
                 meta.MeasuredSecondaryGapBounds=cell.SecondaryGapBounds==null?null:(double[])cell.SecondaryGapBounds.Clone();
                 meta.MeasuredSecondaryFullAnnulusProofs=cell.SecondaryFullAnnulusProofs==null?null:cell.SecondaryFullAnnulusProofs.Select(p=>p==null?null:(double[])p.Clone()).ToArray();
-                meta.MeasuredInheritedPath=cell.InheritedPath;meta.MeasuredTerminalFreeEnd=cell.FreeEnd;meta.MeasuredFreeEndWorld=cell.FreePoint;meta.MeasuredFreeEndNormalWorld=cell.FreeNormal;
+                meta.MeasuredInheritedPath=cell.InheritedPath;meta.MeasuredTerminalFreeEnd=cell.FreeEnd;meta.MeasuredTerminalButt=cell.TerminalButt;meta.MeasuredFreeEndWorld=cell.FreePoint;meta.MeasuredFreeEndNormalWorld=cell.FreeNormal;
                 meta.MeasuredFamilyOwnStripIndex=cell.FamilyOwn.Index;meta.MeasuredFamilyMateStripIndex=cell.FamilyMate.Index;
                 meta.MeasuredEquivalentFamilyPairs=MeasuredCellFamilies(cell).Select(pair=>(int[])pair.Clone()).ToArray();
                 meta.MeasuredTerminalInherited=cell.Terminal;meta.MeasuredTerminalAnchorStripIndex=cell.TerminalAnchor==null?-1:cell.TerminalAnchor.Index;
@@ -16611,10 +19438,11 @@ namespace ADDIN.Commands.AutoFrameJoint
             else
             {
                 double denominator=Dot(mate.WorldNormal,own.WorldAxis),opposite=intercept+mate.Thickness/denominator;
-                double shift=cell!=null&&cell.FreeEnd?0:MeasuredOwnEnvelopeShift(own,mate,cover);
+                double shift=cell!=null&&(cell.FreeEnd||cell.NarrowCoverMiterCap)?0:MeasuredOwnEnvelopeShift(own,mate,effectiveCover);
                 double axial;
                 if(cell!=null&&cell.FreeEnd){axial=CellCutoff(cell,cover);shift=0;}
-                else axial=(cover?Math.Max(intercept,opposite):Math.Min(intercept,opposite)-AfjManufacturingConventions.AssemblyFitGap/Math.Abs(denominator))+shift;
+                else if(cell!=null&&cell.UnequalWidthButtClosure){axial=cell.A-AfjManufacturingConventions.AssemblyFitGap;shift=0;}
+                else axial=(effectiveCover?Math.Max(intercept,opposite):Math.Min(intercept,opposite)-AfjManufacturingConventions.AssemblyFitGap/Math.Abs(denominator))+shift;
                 meta.OwnThicknessEnvelopeShift=shift;meta.AffineAxialBoundaryIntercept=axial;meta.AffineAxialBoundarySlope=slope;
                 if(Math.Abs(slope)<1e-9)meta.ConstantAxialCutoff=axial;
                 polygon=Clip(new List<double[]>{new[]{own.Low,low},new[]{own.High+.001,low},new[]{own.High+.001,high},new[]{own.Low,high}},1,-slope,axial,true);
@@ -16642,8 +19470,10 @@ namespace ADDIN.Commands.AutoFrameJoint
         {
             internal Strip Own,Mate,FamilyOwn,FamilyMate,TerminalAnchor;
             internal double Low,High,A,B;
-            internal bool Coplanar,Terminal,FreeEnd;
+            internal bool Coplanar,Terminal,FreeEnd,TerminalButt;
             internal bool OneBendTerminalMiter;
+            internal bool UnequalWidthMiter,UnequalWidthButtClosure,NarrowCoverMiterCap;
+            internal double[] UnequalWidthSplitWorld;
             internal double PrimaryTerminalResidual,PrimaryTerminalOwnCutoff,PrimaryTerminalMateCutoff;
             internal bool StraightEndCompletion,EndGapBeforeAnchor;
             internal double EndAnchorLow,EndAnchorHigh,EndSharedBoundary;
@@ -16671,10 +19501,12 @@ namespace ADDIN.Commands.AutoFrameJoint
         }
         sealed class MeasuredFamily
         {
-            internal Strip Own,Mate;
+            internal Strip Own,Mate,NearClosureMate;
             internal AfjSheetSliceMetadata Guide;
-            internal double Low,High;
-            internal bool OneBendTerminal;
+            internal double Low,High,MiterSplitV;
+            internal double[] MiterSplitWorld;
+            internal bool OneBendTerminal,TerminalButt,UnequalWidthClosedMiter,FarAtHighEnd;
+            internal double[] ButtFreePoint,ButtFreeNormal;
             internal double PrimaryResidual,PrimaryOwnCutoff,PrimaryMateCutoff;
             internal readonly List<MeasuredCell> Endpoints=new List<MeasuredCell>();
         }
@@ -16694,6 +19526,7 @@ namespace ADDIN.Commands.AutoFrameJoint
         }
         static double CellCutoff(MeasuredCell cell,bool cover)
         {
+            if(cell.UnequalWidthButtClosure)return cell.A-AfjManufacturingConventions.AssemblyFitGap;
             if(!cell.FreeEnd)return MeasuredCutoff(cell.Own,cell.Mate,cover,cell.A);
             Need(!cover&&cell.FreePoint!=null&&cell.FreeNormal!=null,"terminal free-edge notch is restricted to the losing member");
             return cell.A-AfjManufacturingConventions.AssemblyFitGap/Math.Abs(Dot(cell.FreeNormal,cell.Own.WorldAxis));
@@ -16857,12 +19690,58 @@ namespace ADDIN.Commands.AutoFrameJoint
                     TerminalFlatWorldMasks(app,c.B,mb.ConstantAxialCutoff.Value,kb.Kept.Single(),"R74_TERMINAL_ACTUAL_B"),"R74_TERMINAL_ACTUAL_POST_PRIMARY_FLAT_OVERLAP");
                 if(residual<=1e-12)continue;
                 Need(!proof.A.Any(f=>f.Own==c.A)&&!proof.B.Any(f=>f.Own==c.B),"multiple terminal free-edge mates remain ambiguous");
-                proof.A.Add(TerminalMiterFamily(c.A,c.B,coverA,c.LowA,c.HighA,residual,ma.ConstantAxialCutoff.Value,mb.ConstantAxialCutoff.Value));
-                proof.B.Add(TerminalMiterFamily(c.B,c.A,!coverA,c.LowB,c.HighB,residual,mb.ConstantAxialCutoff.Value,ma.ConstantAxialCutoff.Value));
-                Trace.WriteLine("[AFJ-R74] TERMINAL_ONE_BEND_MITER_QUALIFIED own="+c.A.Index+" mate="+c.B.Index+
-                    " primary_flat_residual_m3="+MeasuredTieNumber(residual)+" authority=ACTUAL_PAIRED_FLATS_AFTER_FULL_PRIMARY_KEEP;ONE_BEND_AND_ORIGINAL_FREE_EDGE");
+                if(coverA)proof.B.Add(R77TerminalButtFamily(c.B,c.A,c.LowB,c.HighB,residual,mb.ConstantAxialCutoff.Value,ma.ConstantAxialCutoff.Value));
+                else proof.A.Add(R77TerminalButtFamily(c.A,c.B,c.LowA,c.HighA,residual,ma.ConstantAxialCutoff.Value,mb.ConstantAxialCutoff.Value));
+                Trace.WriteLine("[AFJ-R77] TERMINAL_BUTT_PENDING_FULL_NORMAL_MAP_PROOF losing="+(coverA?"B":"A")+
+                    " terminal="+(coverA?c.B.Index:c.A.Index)+" winner_terminal="+(coverA?c.A.Index:c.B.Index)+
+                    " primary_flat_residual_m3="+MeasuredTieNumber(residual)+" winner_straight_primary_preserved=True native_free_end_required=True");
             }
+            R77VerifyTerminalButtNormalPlan(app,a,b,coverA,proof,ka,kb);
             TerminalProofBudget(timer,"QUALIFIED_PAIR_END");return proof;
+        }
+        static MeasuredFamily R77TerminalButtFamily(Strip own,Strip mate,double low,double high,double residual,double ownCutoff,double mateCutoff)
+        {
+            Need(OneBendTerminal(own)&&OneBendTerminal(mate)&&Math.Abs(low)<Eps&&Math.Abs(high-own.Length)<Eps,
+                "R77 terminal BUTT allocation requires two actual complete one-bend terminal strips");
+            var free=Point(TerminalFreePoint(mate),mate.Transform);var normal=Unit(mate.WorldU);
+            if(Dot(normal,own.WorldAxis)<0)normal=Mul(normal,-1);
+            double denominator=Dot(normal,own.WorldAxis);
+            Need(Math.Abs(denominator)>.999999&&Math.Abs(Dot(normal,own.WorldNormal))<1e-8,
+                "R77 terminal BUTT original winning free end is not transverse to actual losing Frame axis");
+            double slope=-Dot(own.WorldU,normal)/denominator;
+            Need(Math.Abs(slope)<1e-8,"R77 terminal BUTT cannot replace an actual oblique/angled physical end");
+            var adjacentOwn=own.Previous??own.Next;var adjacentMate=mate.Previous??mate.Next;
+            MeasuredNativeBend(adjacentOwn,own);MeasuredNativeBend(adjacentMate,mate);
+            return new MeasuredFamily{Own=own,Mate=mate,Low=low,High=high,TerminalButt=true,
+                ButtFreePoint=free,ButtFreeNormal=normal,PrimaryResidual=residual,PrimaryOwnCutoff=ownCutoff,PrimaryMateCutoff=mateCutoff};
+        }
+        static void R77VerifyTerminalButtNormalPlan(ISldWorks app,Strip[] a,Strip[] b,bool coverA,TerminalMiterPairFamilies families,
+            AfjBooleanResult primaryA,AfjBooleanResult primaryB)
+        {
+            var selected=coverA?families.B:families.A;if(selected.Count==0)return;
+            Need((coverA?families.A:families.B).Count==0&&selected.All(f=>f.TerminalButt),
+                "R77 terminal BUTT must leave every winning straight primary cap unchanged");
+            var own=coverA?b:a;var mate=coverA?a:b;var primaryOwn=coverA?primaryB:primaryA;var primaryWinner=coverA?primaryA:primaryB;
+            string frame=coverA?"B":"A";var guides=new AfjCutPlan();var evidence=new AfjSheetSlicePlanEvidence();
+            var candidate=PlanMeasured(app,own,mate,false,frame,guides,evidence,primaryWinner,selected);
+            FinishMeasuredPlan(app,own,candidate,frame);
+            var result=AfjTemporaryBoolean.Execute(app,AfjTemporaryBoolean.Copy(own[0].Source),candidate);
+            Need(result.Kept.Count==1,"R77 complete terminal BUTT Normal plan must preserve one losing sheet solid");
+            var buttOnly=new AfjCutPlan();buttOnly.Operations.AddRange(candidate.Operations.Where(op=>op.Tools.Single().SheetSlice.MeasuredTerminalButt));
+            Need(buttOnly.Operations.Count==selected.Count,"R77 terminal BUTT operation count differs from independently measured positive terminal overlap");
+            var expected=AfjTemporaryBoolean.Execute(app,AfjTemporaryBoolean.Copy(primaryOwn.Kept.Single()),buttOnly);
+            Need(expected.Kept.Count==1&&AfjNativeCutCommit.SymmetricDifference(result.Kept.Single(),expected.Kept.Single())<=1e-12&&
+                AfjTemporaryBoolean.DifferenceVolume(result.Kept.Single(),primaryOwn.Kept.Single())<=1e-12,
+                "R77 terminal BUTT changed material outside exact primary KEEP plus independently certified terminal normal cuts");
+            var world=AfjJointSolver.World(result.Kept,own[0].Transform);var winner=AfjJointSolver.World(primaryWinner.Kept,mate[0].Transform);
+            double overlap=AfjJointSolver.Overlap(world,winner);var context=app.ActiveDoc as ModelDoc2;
+            Need(context!=null,"R77 terminal BUTT exact native assembly-distance context unavailable");
+            double distance=AfjJointSolver.Gap(context,world,winner);
+            Need(overlap<=1e-12&&Math.Abs(distance-AfjManufacturingConventions.AssemblyFitGap)<=1e-7,
+                "R77 terminal BUTT full normal-map KEEP pair does not remove all residual overlap at exact manufacturing gap");
+            Trace.WriteLine("[AFJ-R77] TERMINAL_BUTT_FULL_NORMAL_MAP_CERTIFIED losing="+frame+" terminals="+selected.Count+
+                " winner_straight_primary_unchanged=True other_keep_exact=True full_bend_and_adjacent_flat_maps=True residual_m3="+MeasuredTieNumber(overlap)+
+                " exact_gap_m="+MeasuredTieNumber(distance)+" native_face_full3_and_normal_blind_parity=REQUIRED");
         }
         static MeasuredFamily TerminalMiterFamily(Strip own,Strip mate,bool cover,double low,double high,double residual,double ownCutoff,double mateCutoff)
         {
@@ -16878,7 +19757,7 @@ namespace ADDIN.Commands.AutoFrameJoint
         }
         static bool SameOneBendTerminalMiter(MeasuredCell cell,AfjSheetSliceMetadata meta)
         {
-            return cell.OneBendTerminalMiter==meta.MeasuredOneBendTerminalMiter&&
+            return cell.TerminalButt==meta.MeasuredTerminalButt&&cell.OneBendTerminalMiter==meta.MeasuredOneBendTerminalMiter&&
                 Math.Abs(cell.PrimaryTerminalResidual-meta.MeasuredPrimaryTerminalResidual)<1e-12&&
                 Math.Abs(cell.PrimaryTerminalOwnCutoff-meta.MeasuredPrimaryTerminalOwnCutoff)<1e-10&&
                 Math.Abs(cell.PrimaryTerminalMateCutoff-meta.MeasuredPrimaryTerminalMateCutoff)<1e-10;
@@ -16939,6 +19818,28 @@ namespace ADDIN.Commands.AutoFrameJoint
                     Need(pending.Count==0&&family.Endpoints.Count==2,"UNVERIFIED_MEASURED_MITER_ENDPOINT_CORRESPONDENCE");
                     Need(family.Endpoints.Select(c=>c.Mate.Index).Distinct().Count()==2,
                         "measured miter would map both formed bends to one peer sheet");
+                    if(Math.Abs(Dot(wall.WorldAxis,peer.WorldAxis))<=1e-7&&wall.Length>peer.Length+Eps&&guide.MeasuredUnequalWidthMiter)
+                    {
+                        double vSplit=Dot(Sub(guide.MiterNearWorld,wall.WorldPlanePoint),wall.WorldU);
+                        bool farAtHigh=Dot(wall.WorldU,peer.WorldAxis)>0;
+                        var nearAdjacent=farAtHigh?wall.Previous:wall.Next;
+                        var nearEndpoint=family.Endpoints.SingleOrDefault(ep=>ep.Own==nearAdjacent);
+                        var peerNearEdge=LongEdge(peer,wall.WorldAxis,false);
+                        if(vSplit>Eps&&vSplit<wall.Length-Eps&&nearEndpoint!=null&&
+                            Math.Abs(Dot(nearEndpoint.Mate.WorldNormal,wall.WorldAxis))>1-1e-6&&
+                            Math.Abs(Dot(Sub(guide.MiterNearWorld,peerNearEdge.Middle),nearEndpoint.Mate.WorldNormal))<Eps)
+                        {
+                            family.UnequalWidthClosedMiter=true;
+                            family.FarAtHighEnd=farAtHigh;
+                            family.NearClosureMate=nearEndpoint.Mate;
+                            family.MiterSplitV=vSplit;
+                            family.MiterSplitWorld=(double[])guide.MiterNearWorld.Clone();
+                            Trace.WriteLine("[AFJ-R77] UNEQUAL_WIDTH_CLOSED_MITER own="+wall.Index+" mate="+peer.Index+
+                                " near_closure_mate="+nearEndpoint.Mate.Index+" own_w_m="+MeasuredTieNumber(wall.Length)+
+                                " mate_w_m="+MeasuredTieNumber(peer.Length)+" v_split_m="+MeasuredTieNumber(vSplit)+
+                                " far_at_high="+farAtHigh+" peer_near_tangency_anchor=True");
+                        }
+                    }
                     result.Add(family);
                 }
             Need(result.Count>0&&result.Count<=16,"UNVERIFIED_MEASURED_NO_INTERNAL_TWO_BEND_WALL_CORRESPONDENCE");
@@ -17253,6 +20154,7 @@ static void TraceMeasuredEnvelopeTie(Strip strip,bool cover,double lo,double hi,
             if(!SameSecondaryGapCertificate(a,b)||!SameSecondaryBendCertificate(a,b)||a.SecondaryObstruction!=b.SecondaryObstruction||
                 SecondaryProofKey(a.SecondaryAnchorProofs,a.SecondaryPeerPaths)!=SecondaryProofKey(b.SecondaryAnchorProofs,b.SecondaryPeerPaths)||
                 a.Own!=b.Own||a.Mate!=b.Mate||a.Coplanar!=b.Coplanar||a.Terminal!=b.Terminal||a.FreeEnd!=b.FreeEnd||
+                a.NarrowCoverMiterCap!=b.NarrowCoverMiterCap||a.UnequalWidthButtClosure!=b.UnequalWidthButtClosure||
                 a.TerminalAnchor!=b.TerminalAnchor||!SameMeasuredOptionalPath(a.InheritedPath,b.InheritedPath)||
                 !SameMeasuredOptionalVector(a.FreePoint,b.FreePoint)||!SameMeasuredOptionalVector(a.FreeNormal,b.FreeNormal)||
                 Math.Abs(a.Low-b.Low)>1e-10||Math.Abs(a.High-b.High)>1e-10||
@@ -17271,8 +20173,11 @@ static void TraceMeasuredEnvelopeTie(Strip strip,bool cover,double lo,double hi,
         {
             var copy=new MeasuredCell{Own=source.Own,Mate=source.Mate,FamilyOwn=source.FamilyOwn,FamilyMate=source.FamilyMate,
                 TerminalAnchor=source.TerminalAnchor,Low=source.Low,High=source.High,A=source.A,B=source.B,
-                Coplanar=source.Coplanar,Terminal=source.Terminal,FreeEnd=source.FreeEnd,
-                OneBendTerminalMiter=source.OneBendTerminalMiter,PrimaryTerminalResidual=source.PrimaryTerminalResidual,
+                Coplanar=source.Coplanar,Terminal=source.Terminal,FreeEnd=source.FreeEnd,TerminalButt=source.TerminalButt,
+                OneBendTerminalMiter=source.OneBendTerminalMiter,UnequalWidthMiter=source.UnequalWidthMiter,
+                UnequalWidthButtClosure=source.UnequalWidthButtClosure,NarrowCoverMiterCap=source.NarrowCoverMiterCap,
+                UnequalWidthSplitWorld=source.UnequalWidthSplitWorld==null?null:(double[])source.UnequalWidthSplitWorld.Clone(),
+                PrimaryTerminalResidual=source.PrimaryTerminalResidual,
                 PrimaryTerminalOwnCutoff=source.PrimaryTerminalOwnCutoff,PrimaryTerminalMateCutoff=source.PrimaryTerminalMateCutoff,
                 StraightEndCompletion=source.StraightEndCompletion,EndGapBeforeAnchor=source.EndGapBeforeAnchor,
                 EndAnchorLow=source.EndAnchorLow,EndAnchorHigh=source.EndAnchorHigh,EndSharedBoundary=source.EndSharedBoundary,
@@ -17390,6 +20295,17 @@ static void TraceMeasuredEnvelopeTie(Strip strip,bool cover,double lo,double hi,
         {
             Need(meta!=null&&meta.MeasuredEntryAdjacentStripIndex>=0&&own.Previous!=null&&own.Next!=null,
                 "miter operation entry lost its original two-Bend wall");
+            if(meta.MeasuredUnequalWidthMiter||meta.MeasuredUnequalWidthButtClosure)
+            {
+                Need(!meta.MeasuredEntryPartition&&meta.MeasuredEntryPartitionSide==-1&&Math.Abs(meta.MeasuredEntryMidpoint)<1e-12,
+                    "unequal-width miter half-cell cannot carry a midpoint entry partition");
+                var singleAdj=meta.MeasuredEntryAdjacentStripIndex==own.Previous.Index?own.Previous:
+                    (meta.MeasuredEntryAdjacentStripIndex==own.Next.Index?own.Next:null);
+                Need(singleAdj!=null,"unequal-width miter half-cell entry lost its actual adjacent Bend identity");
+                var singleChoice=MeasuredBendEntry(own,singleAdj);
+                Need(singleChoice.Applicable,"unequal-width miter half-cell entry lost its independently measured Ri/Ro pair");
+                return singleChoice;
+            }
             var previous=MeasuredBendEntry(own,own.Previous);var next=MeasuredBendEntry(own,own.Next);
             Need(previous.Applicable&&next.Applicable,"miter operation entry lost its independently measured Ri/Ro pair");
             bool split=previous.Opposite!=next.Opposite;
@@ -17402,8 +20318,27 @@ static void TraceMeasuredEnvelopeTie(Strip strip,bool cover,double lo,double hi,
             return choice;
         }
 
-        // A nonintersecting free-edge band needs no bevel. It does not grant
-        // permission to keep raw stock beyond its adjacent measured end cap.
+        private static bool HasStraightEndBoundary(List<MeasuredCell> selected,MeasuredCell anchor,bool cover,bool lowEnd)
+        {
+            var strip=anchor.Own;
+            var adjacent=lowEnd?strip.Previous:strip.Next;
+            if(adjacent==null)return true;
+
+            // A band ending at a formed bend can continue the same straight
+            // cut only when the other side of that bend ends on the same
+            // physical mate and the same axial station.
+            var touching=selected.Where(cell=>cell.Own==adjacent&&!cell.StraightEndCompletion&&
+                (lowEnd?Math.Abs(cell.High-adjacent.Length)<Eps:Math.Abs(cell.Low)<Eps)).ToArray();
+            if(touching.Length!=1)return false;
+            var neighbor=touching[0];
+            if(neighbor.Coplanar||neighbor.FreeEnd||neighbor.SecondaryObstruction||
+                neighbor.Mate!=anchor.Mate||Math.Abs(neighbor.B)>=1e-10||
+                Math.Abs(CellCutoff(neighbor,cover)-CellCutoff(anchor,cover))>=1e-10)return false;
+
+            MeasuredNativeBend(strip,adjacent);
+            return true;
+        }
+
         static List<MeasuredCell> AddSameSheetEndCompletions(ISldWorks app,Strip[] own,List<MeasuredCell> selected,bool cover)
         {
             var result=new List<MeasuredCell>(selected);
@@ -17421,14 +20356,15 @@ static void TraceMeasuredEnvelopeTie(Strip strip,bool cover,double lo,double hi,
                 foreach(var gap in missing)
                 {
                     double lo=gap[0],hi=gap[1];
-                    bool lowFree=Math.Abs(lo)<Eps&&strip.Previous==null;
-                    bool highFree=Math.Abs(hi-strip.Length)<Eps&&strip.Next==null;
-                    if(lowFree==highFree)continue;
+                    bool lowEnd=Math.Abs(lo)<Eps;
+                    bool highEnd=Math.Abs(hi-strip.Length)<Eps;
+                    if(lowEnd==highEnd)continue;
                     var candidates=source.Where(c=>!c.Coplanar&&!c.Terminal&&!c.FreeEnd&&!c.SecondaryObstruction&&
                         !c.StraightEndCompletion&&Math.Abs(c.B)<1e-10&&
-                        (lowFree?Math.Abs(c.Low-hi)<Eps:Math.Abs(c.High-lo)<Eps)).ToArray();
+                        (lowEnd?Math.Abs(c.Low-hi)<Eps:Math.Abs(c.High-lo)<Eps)).ToArray();
                     if(candidates.Length==0)continue;
                     var anchor=candidates[0];
+                    if(!HasStraightEndBoundary(selected,anchor,cover,lowEnd))continue;
                     Need(candidates.All(c=>SameMeasuredEnvelopeAuthority(anchor,c,cover,lo,hi)),
                         "UNVERIFIED_SAME_SHEET_END_COMPLETION_MULTIPLE_PHYSICAL_AUTHORITIES");
                     double cutoff=CellCutoff(anchor,cover);
@@ -17443,16 +20379,16 @@ static void TraceMeasuredEnvelopeTie(Strip strip,bool cover,double lo,double hi,
                     var completion=CloneMeasuredMiterCell(anchor);
                     completion.Low=lo;completion.High=hi;completion.StraightEndCompletion=true;
                     completion.EndAnchorLow=anchor.Low;completion.EndAnchorHigh=anchor.High;
-                    completion.EndSharedBoundary=lowFree?hi:lo;completion.EndGapBeforeAnchor=lowFree;
+                    completion.EndSharedBoundary=lowEnd?hi:lo;completion.EndGapBeforeAnchor=lowEnd;
                     completion.Extensions.Clear();
                     ClearMeasuredBoundaryDatum(completion,true);ClearMeasuredBoundaryDatum(completion,false);
-                    if(lowFree)CopyMeasuredBoundaryDatum(completion,anchor,false,true);
+                    if(lowEnd)CopyMeasuredBoundaryDatum(completion,anchor,false,true);
                     else CopyMeasuredBoundaryDatum(completion,anchor,true,false);
                     result.Add(completion);
                     Trace.WriteLine("[AFJ-R73] STRAIGHT_END_COMPLETION_SELECTED own="+strip.Index+" mate="+anchor.Mate.Index+
                         " v_m="+MeasuredTieNumber(lo)+"/"+MeasuredTieNumber(hi)+" anchor_v_m="+MeasuredTieNumber(anchor.Low)+"/"+MeasuredTieNumber(anchor.High)+
                         " cutoff_m="+MeasuredTieNumber(cutoff)+" outside_original_m3="+MeasuredTieNumber(AfjTemporaryBoolean.Total(outside))+
-                        " policy=SAME_OWN_SHEET_CONSTANT_CONTACT_END;FREE_EDGE_BAND;NO_NEW_BEVEL;NATIVE_NORMAL_ORACLE_REQUIRED");
+                        " policy=SAME_OWN_SHEET_CONSTANT_CONTACT_END;PHYSICAL_PROFILE_BOUNDARY;NO_NEW_BEVEL;NATIVE_NORMAL_ORACLE_REQUIRED");
                 }
             }
             Need(result.Count<=64,"straight end completions exceed native operation bound");return result;
@@ -17480,9 +20416,9 @@ static void TraceMeasuredEnvelopeTie(Strip strip,bool cover,double lo,double hi,
             var anchor=candidates[0];
             Need(Math.Abs(CellCutoff(anchor,cover)-CellCutoff(cell,cover))<1e-10&&
                 MeasuredFamiliesKey(MeasuredCellFamilies(anchor))==MeasuredFamiliesKey(MeasuredCellFamilies(cell))&&
-                (cell.EndGapBeforeAnchor?cell.Own.Previous==null&&Math.Abs(cell.Low)<Eps:
-                    cell.Own.Next==null&&Math.Abs(cell.High-cell.Own.Length)<Eps),
-                "straight end completion changed its actual shared source station or free-edge path");
+                (cell.EndGapBeforeAnchor?Math.Abs(cell.Low)<Eps:Math.Abs(cell.High-cell.Own.Length)<Eps)&&
+                HasStraightEndBoundary(selected,anchor,cover,cell.EndGapBeforeAnchor),
+                "straight end completion changed its actual shared source station or profile boundary");
         }
 
         static void RecordStraightEndCompletion(ISldWorks app,MeasuredCell cell,AfjSheetSliceMetadata meta,
@@ -17525,11 +20461,55 @@ static void TraceMeasuredEnvelopeTie(Strip strip,bool cover,double lo,double hi,
                     " residual_m3="+MeasuredTieNumber(residue)+" inside_missing_m3="+MeasuredTieNumber(missing));
             }
             Need(declared.Count(m=>m.MeasuredStraightEndCompletion)==required,
-                "declared straight end completion count differs from independently derived positive free-gap ends");
+                "declared straight end completion count differs from independently derived positive end bands");
             Trace.WriteLine("[AFJ-R73] STRAIGHT_END_COMPLETENESS_COUNT frame="+frame+" expected="+required+" declared="+declared.Count(m=>m.MeasuredStraightEndCompletion)+
-                " scope=EXACT_SAME_SHEET_PARTIAL_FREE_EDGE_GAPS_NOT_A_GLOBAL_ALL_PROFILE_END_GUARANTEE");
+                " scope=EXACT_SAME_SHEET_PARTIAL_END_BANDS");
         }
 
+        static MeasuredCell R77SelectRetainedContactEnvelope(ISldWorks app,MeasuredCell selected,MeasuredCell[] active,
+            double low,double high,AfjBooleanResult finalWinningKeep)
+        {
+            if(finalWinningKeep==null||selected.Coplanar||selected.FreeEnd||selected.Terminal||selected.SecondaryObstruction)return selected;
+            Need(finalWinningKeep.Kept.Count==1&&active.Length<=64,"R77 exact final winning solid and bounded competing contact interval required");
+            var own=selected.Own;var alternatives=active.Where(cell=>cell!=selected&&!cell.Coplanar&&!cell.FreeEnd&&!cell.Terminal&&!cell.SecondaryObstruction&&
+                cell.Own==own&&cell.FamilyOwn==selected.FamilyOwn&&cell.FamilyMate==selected.FamilyMate&&cell.Low<=low+Eps&&cell.High>=high-Eps&&
+                Math.Abs(cell.B-selected.B)<1e-8&&CellCutoff(cell,false)>CellCutoff(selected,false)+Eps)
+                .OrderByDescending(cell=>CellCutoff(cell,false)).ToArray();
+            if(alternatives.Length==0)return selected;
+            var winner=AfjJointSolver.World(finalWinningKeep.Kept,selected.Mate.Transform);var context=app.ActiveDoc as ModelDoc2;
+            Need(context!=null,"R77 exact actual-winning-material clearance context unavailable");
+            foreach(var alternative in alternatives)
+            {
+                double d=CellCutoff(selected,false),a=CellCutoff(alternative,false);
+                var prism=AfjTemporaryBoolean.CreatePrism(app,new AfjToolDefinition{
+                    Polygon=new[]{NativePoint(own,d+selected.B*low,low),NativePoint(own,a+alternative.B*low,low),
+                        NativePoint(own,a+alternative.B*high,high),NativePoint(own,d+selected.B*high,high)},
+                    Direction=own.Normal,Length=own.Thickness,DepthPolicy="R77_EXACT_RESTORED_ADDITIONAL_RECESS_MEASUREMENT_NOT_A_CUT"});
+                int code;var material=AfjTemporaryBoolean.Boolean(own.Source,prism,(int)swBodyOperationType_e.SWBODYINTERSECT,out code,
+                    "R77_RESTORED_RECESS_ORIGINAL_PAIRED_FLAT_MATERIAL");
+                if(material.Count==0||AfjTemporaryBoolean.Total(material)<=1e-13)continue;
+                var world=AfjJointSolver.World(material,own.Transform);double overlap=AfjJointSolver.Overlap(world,winner);
+                double gap=AfjJointSolver.Gap(context,world,winner);
+                // This is original flat material before the complete candidate
+                // NormalCut plan carries its actual adjacent Bend/flat removals.
+                // Its distance cannot certify (or reject) the final candidate's
+                // clearance. Retain the no-overlap prerequisite here and defer
+                // clearance acceptance to the mandatory whole final KEEP-pair
+                // exact distance/interference checks after full NormalCut maps.
+                Trace.WriteLine("[AFJ-R77] RETAINED_RECESS_ALTERNATIVE_MEASURED own="+own.Index+" raw_mate="+selected.Mate.Index+
+                    " alternative_mate="+alternative.Mate.Index+" low_m="+MeasuredTieNumber(low)+" high_m="+MeasuredTieNumber(high)+
+                    " restored_material_m3="+MeasuredTieNumber(AfjTemporaryBoolean.Total(material))+" original_flat_final_winner_overlap_m3="+MeasuredTieNumber(overlap)+
+                    " original_flat_final_winner_gap_m="+MeasuredTieNumber(gap)+" raw_flat_is_not_final_normal_map_keep=True");
+                if(overlap>1e-12)continue;
+                Trace.WriteLine("[AFJ-R77] SHALLOWER_MEASURED_ENVELOPE_PENDING_FINAL_NORMAL_MAP_CLEARANCE own="+own.Index+" raw_mate="+selected.Mate.Index+
+                    " retained_contact_mate="+alternative.Mate.Index+" low_m="+MeasuredTieNumber(low)+" high_m="+MeasuredTieNumber(high)+
+                    " restored_original_material_m3="+MeasuredTieNumber(AfjTemporaryBoolean.Total(material))+" raw_original_flat_overlap_m3="+MeasuredTieNumber(overlap)+
+                    " raw_original_flat_gap_m="+MeasuredTieNumber(gap)+" alternative_covers_complete_interval=True no_contact_interval_stretch=True"+
+                    " clearance_acceptance=DEFERRED_TO_COMPLETE_FINAL_NORMAL_MAP_KEEP_PAIR fit_gap_and_overlap_tolerances_unchanged=True");
+                return alternative;
+            }
+            return selected;
+        }
         static List<MeasuredCell> SelectedMeasuredCells(ISldWorks app,Strip[] own,Strip[] mates,bool cover,AfjBooleanResult peerCoverResult=null,List<MeasuredFamily> terminalFamilies=null)
         {
             var families=MeasuredFamilies(own,mates,cover);var contacts=families.SelectMany(f=>f.Endpoints).ToList();
@@ -17552,7 +20532,7 @@ static void TraceMeasuredEnvelopeTie(Strip strip,bool cover,double lo,double hi,
                         " family_central_peer="+anchor.FamilyMate.Index+" native_bends_from_anchor="+Math.Abs(peer.Index-anchor.Mate.Index));
                 }
             }
-            foreach(var c in contacts)MeasuredAdjacentFootprint(app,c,cover,peerCoverResult);
+            foreach(var c in contacts)if(!c.NarrowCoverMiterCap)MeasuredAdjacentFootprint(app,c,cover,peerCoverResult);
             foreach(var c in contacts.ToArray())AddInwardTerminalCells(app,c,cover,contacts,peerCoverResult);
             AddSecondaryMeasuredObstructions(app,own,mates,cover,families,contacts,peerCoverResult);
             var selected=new List<MeasuredCell>();
@@ -17562,7 +20542,35 @@ static void TraceMeasuredEnvelopeTie(Strip strip,bool cover,double lo,double hi,
                 Need(central.Length<=1,"UNVERIFIED_MEASURED_MULTIPLE_INTERNAL_MITER_FAMILIES_ON_ONE_SHEET");
                 if(central.Length==1)
                 {
-                    var f=central[0];var centralCell=new MeasuredCell{Own=strip,Mate=f.Mate,FamilyOwn=strip,FamilyMate=f.Mate,Coplanar=true,Low=f.Low,High=f.High,
+                    var f=central[0];
+                    if(f.TerminalButt)
+                    {
+                        Need(!cover&&f.ButtFreePoint!=null&&f.ButtFreeNormal!=null,"R77 terminal BUTT cannot modify covering member");
+                        double denominator=Dot(f.ButtFreeNormal,strip.WorldAxis),intercept=Dot(Sub(f.ButtFreePoint,strip.WorldBase),f.ButtFreeNormal)/denominator;
+                        var butt=new MeasuredCell{Own=strip,Mate=f.Mate,FamilyOwn=strip,FamilyMate=f.Mate,Low=f.Low,High=f.High,
+                            A=intercept,B=-Dot(strip.WorldU,f.ButtFreeNormal)/denominator,FreeEnd=true,TerminalButt=true,
+                            FreePoint=f.ButtFreePoint,FreeNormal=f.ButtFreeNormal,PrimaryTerminalResidual=f.PrimaryResidual,
+                            PrimaryTerminalOwnCutoff=f.PrimaryOwnCutoff,PrimaryTerminalMateCutoff=f.PrimaryMateCutoff};
+                        Need(Math.Abs(butt.B)<1e-8&&CellCutoff(butt,false)>strip.ProtectedAxialBound+Eps,
+                            "R77 terminal BUTT leaves original protected opposite stock or actual straight free-end plane");
+                        selected.Add(butt);continue;
+                    }
+                    if(f.UnequalWidthClosedMiter)
+                    {
+                        double miterLo=f.FarAtHighEnd?f.MiterSplitV:f.Low,miterHi=f.FarAtHighEnd?f.High:f.MiterSplitV;
+                        double buttLo=f.FarAtHighEnd?f.Low:f.MiterSplitV,buttHi=f.FarAtHighEnd?f.MiterSplitV:f.High;
+                        double aButt=Dot(Sub(f.MiterSplitWorld,strip.WorldBase),strip.WorldAxis),bButt=0;
+                        var miterCell=new MeasuredCell{Own=strip,Mate=f.Mate,FamilyOwn=strip,FamilyMate=f.Mate,Coplanar=true,
+                            Low=miterLo,High=miterHi,UnequalWidthMiter=true,UnequalWidthSplitWorld=(double[])f.MiterSplitWorld.Clone(),
+                            EntryAdjacentStripIndex=(f.FarAtHighEnd?strip.Next:strip.Previous).Index};
+                        var buttCell=new MeasuredCell{Own=strip,Mate=f.NearClosureMate,FamilyOwn=strip,FamilyMate=f.Mate,Coplanar=false,
+                            Low=buttLo,High=buttHi,A=aButt,B=bButt,UnequalWidthButtClosure=true,
+                            UnequalWidthSplitWorld=(double[])f.MiterSplitWorld.Clone(),
+                            EntryAdjacentStripIndex=(f.FarAtHighEnd?strip.Previous:strip.Next).Index};
+                        selected.Add(miterCell);selected.Add(buttCell);
+                        continue;
+                    }
+                    var centralCell=new MeasuredCell{Own=strip,Mate=f.Mate,FamilyOwn=strip,FamilyMate=f.Mate,Coplanar=true,Low=f.Low,High=f.High,
                         OneBendTerminalMiter=f.OneBendTerminal,PrimaryTerminalResidual=f.PrimaryResidual,
                         PrimaryTerminalOwnCutoff=f.PrimaryOwnCutoff,PrimaryTerminalMateCutoff=f.PrimaryMateCutoff};
                     selected.AddRange(PartitionMeasuredMiterCell(centralCell));
@@ -17597,9 +20605,16 @@ static void TraceMeasuredEnvelopeTie(Strip strip,bool cover,double lo,double hi,
                     {
                         var anchor=anchors[0].Item1;var path=anchors[0].Item2;
                         for(int k=0;k+1<path.Length;k++)MeasuredNativeBend(own[path[k]],own[path[k+1]]);
-                        double a,b;MeasuredPlane(strip,anchor.Mate,out a,out b);
+                        double a,b;
+                        if(anchor.NarrowCoverMiterCap&&anchor.UnequalWidthSplitWorld!=null)
+                        {
+                            a=Dot(Sub(anchor.UnequalWidthSplitWorld,strip.WorldBase),strip.WorldAxis);b=0;
+                        }
+                        else MeasuredPlane(strip,anchor.Mate,out a,out b);
                         allowed.Add(new MeasuredCell{Own=strip,Mate=anchor.Mate,FamilyOwn=anchor.FamilyOwn,FamilyMate=anchor.FamilyMate,
-                            Terminal=true,TerminalAnchor=anchor.Own,InheritedPath=path,Low=0,High=strip.Length,A=a,B=b});
+                            Terminal=true,TerminalAnchor=anchor.Own,InheritedPath=path,Low=0,High=strip.Length,A=a,B=b,
+                            NarrowCoverMiterCap=anchor.NarrowCoverMiterCap,
+                            UnequalWidthSplitWorld=anchor.UnequalWidthSplitWorld==null?null:(double[])anchor.UnequalWidthSplitWorld.Clone()});
                     }
                     else Need(anchors.Count==0,"UNVERIFIED_MEASURED_AMBIGUOUS_BEND_CHAIN_AUTHORITY strip="+strip.Index);
                 }
@@ -17626,7 +20641,8 @@ static void TraceMeasuredEnvelopeTie(Strip strip,bool cover,double lo,double hi,
                     var active=allowed.Where(c=>mid>c.Low-Eps&&mid<c.High+Eps).ToArray();if(active.Length==0)continue;
                     Func<MeasuredCell,double> cutoff=c=>CellCutoff(c,cover)+c.B*mid;
                     var ordered=cover?active.OrderByDescending(cutoff).ToArray():active.OrderBy(cutoff).ToArray();var chosen=ordered[0];
-                    if(ordered.Length>1&&Math.Abs(cutoff(chosen)-cutoff(ordered[1]))<Eps)
+                    if(!cover&&peerCoverResult!=null)chosen=R77SelectRetainedContactEnvelope(app,chosen,active,lo,hi,peerCoverResult);
+                    if(active.Count(activeCell=>Math.Abs(cutoff(chosen)-cutoff(activeCell))<Eps)>1)
                     {
                         TraceMeasuredEnvelopeTie(strip,cover,lo,hi,active);
                         var tied=ordered.Where(c=>Math.Abs(cutoff(chosen)-cutoff(c))<Eps).ToArray();
@@ -17638,11 +20654,14 @@ static void TraceMeasuredEnvelopeTie(Strip strip,bool cover,double lo,double hi,
                     var prior=selected.LastOrDefault();
                     if(prior!=null&&!prior.Coplanar&&prior.Own==strip&&prior.Mate==chosen.Mate&&prior.FamilyOwn==chosen.FamilyOwn&&
                         prior.FamilyMate==chosen.FamilyMate&&MeasuredFamiliesKey(MeasuredCellFamilies(prior))==MeasuredFamiliesKey(MeasuredCellFamilies(chosen))&&prior.Terminal==chosen.Terminal&&prior.FreeEnd==chosen.FreeEnd&&
+                        prior.NarrowCoverMiterCap==chosen.NarrowCoverMiterCap&&
                         SameMeasuredExtensions(prior,chosen)&&SameSecondaryGapCertificate(prior,chosen)&&SameSecondaryBendCertificate(prior,chosen)&&prior.SecondaryObstruction==chosen.SecondaryObstruction&&
                         SecondaryProofKey(prior.SecondaryAnchorProofs,prior.SecondaryPeerPaths)==SecondaryProofKey(chosen.SecondaryAnchorProofs,chosen.SecondaryPeerPaths)&&Math.Abs(prior.High-lo)<Eps)
                     {prior.High=hi;if(Math.Abs(hi-chosen.High)<Eps)CopyMeasuredBoundaryDatum(prior,chosen,false,false);else ClearMeasuredBoundaryDatum(prior,false);continue;}
                     var cell=new MeasuredCell{Own=strip,Mate=chosen.Mate,FamilyOwn=chosen.FamilyOwn,FamilyMate=chosen.FamilyMate,
                         Low=lo,High=hi,A=chosen.A,B=chosen.B,Terminal=chosen.Terminal,TerminalAnchor=chosen.TerminalAnchor,InheritedPath=chosen.InheritedPath,FreeEnd=chosen.FreeEnd,FreePoint=chosen.FreePoint,FreeNormal=chosen.FreeNormal,
+                        NarrowCoverMiterCap=chosen.NarrowCoverMiterCap,
+                        UnequalWidthSplitWorld=chosen.UnequalWidthSplitWorld==null?null:(double[])chosen.UnequalWidthSplitWorld.Clone(),
                         LowDatum=Math.Abs(lo-chosen.Low)<Eps?chosen.LowDatum:null,HighDatum=Math.Abs(hi-chosen.High)<Eps?chosen.HighDatum:null,
                         LowOffset=Math.Abs(lo-chosen.Low)<Eps?chosen.LowOffset:0,HighOffset=Math.Abs(hi-chosen.High)<Eps?chosen.HighOffset:0};
                     if(cell.LowDatum!=null&&Math.Abs(lo-chosen.Low)<Eps)CopyMeasuredBoundaryDatum(cell,chosen,true,true);

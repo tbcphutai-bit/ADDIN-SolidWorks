@@ -1,9 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using ADDIN.Commands;
+using ADDIN.HoleManagement;
 using SolidWorks.Interop.sldworks;
 using SolidWorks.Interop.swconst;
 
@@ -57,12 +59,17 @@ namespace ADDIN.UI
     {
         internal readonly DataGridView SummaryGrid = CreateGrid("HoleSummaryGrid", true);
         internal readonly DataGridView DetailGrid = CreateGrid("HoleDetailGrid", true);
+        internal event Action<PaintHoleSummaryCommand.HoleSummary, bool> SummaryActivated;
+        internal event Action<PaintHoleSummaryCommand.HoleRecord, bool> DetailActivated;
+        private readonly TabControl tabs = new TabControl { Dock = DockStyle.Fill };
         private readonly TextBox detail = new TextBox { Dock = DockStyle.Bottom, Height = 110,
             Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical,
             BackColor = Color.FromArgb(244, 248, 253), BorderStyle = BorderStyle.None };
+        private string baseDetailText = "";
         internal NativeCountHoleTable(PaintHoleSummaryCommand.PaintHoleScanResult result)
         {
-            var tabs = new TabControl { Dock = DockStyle.Fill };
+            SummaryGrid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+            DetailGrid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
             var summary = new TabPage("Tổng hợp (" + result.Summary.Count + ")");
             var records = new TabPage("Chi tiết (" + result.Records.Count + ")");
             summary.Controls.Add(SummaryGrid); records.Controls.Add(DetailGrid);
@@ -82,26 +89,47 @@ namespace ADDIN.UI
                 DetailGrid.Rows[index].Tag = row;
                 foreach (DataGridViewCell cell in DetailGrid.Rows[index].Cells) cell.ToolTipText = Convert.ToString(cell.Value);
             }
-            SummaryGrid.CurrentCellChanged += (s, e) => ShowSummary(); DetailGrid.CurrentCellChanged += (s, e) => ShowDetail();
-            tabs.SelectedIndexChanged += (s, e) => { if (tabs.SelectedIndex == 0) ShowSummary(); else ShowDetail(); }; ShowSummary();
+            SummaryGrid.CurrentCellChanged += (s, e) => ShowSummary(true, false);
+            SummaryGrid.CellClick += (s, e) => { if (e.RowIndex >= 0) ShowSummary(true, false); };
+            SummaryGrid.CellDoubleClick += (s, e) => { if (e.RowIndex >= 0) ShowSummary(true, true); };
+            DetailGrid.CurrentCellChanged += (s, e) => ShowDetail(true, false);
+            DetailGrid.CellClick += (s, e) => { if (e.RowIndex >= 0) ShowDetail(true, false); };
+            DetailGrid.CellDoubleClick += (s, e) => { if (e.RowIndex >= 0) ShowDetail(true, true); };
+            tabs.SelectedIndexChanged += (s, e) => { if (tabs.SelectedIndex == 0) ShowSummary(true, false); else ShowDetail(true, false); };
+            ShowSummary(false, false);
         }
-        private void ShowSummary()
+        internal void ActivateCurrentRow()
+        {
+            if (Released || Disposing || IsDisposed) return;
+            if (tabs.SelectedIndex == 0) ShowSummary(true, false);
+            else ShowDetail(true, false);
+        }
+        internal void SetHighlightNote(string note)
+        {
+            if (Released || Disposing || IsDisposed) return;
+            detail.Text = string.IsNullOrWhiteSpace(note) ? baseDetailText : baseDetailText + "\r\n" + note;
+        }
+        private void ShowSummary(bool notify, bool zoom)
         {
             if (Released || Disposing || IsDisposed) return;
             var current = SummaryGrid.CurrentRow ?? (SummaryGrid.Rows.Count > 0 ? SummaryGrid.Rows[0] : null);
             var row = current == null ? null : current.Tag as PaintHoleSummaryCommand.HoleSummary;
-            detail.Text = row == null ? "Không có lỗ trong phạm vi đã quét." : "Kích thước: " + row.HoleKey + " mm\r\nTên lỗ: " + row.HoleLabel + "\r\nTổng số lượng: " + row.Quantity;
+            baseDetailText = row == null ? "Không có lỗ trong phạm vi đã quét." : "Kích thước: " + row.HoleKey + " mm\r\nTên lỗ: " + row.HoleLabel + "\r\nTổng số lượng: " + row.Quantity;
+            detail.Text = baseDetailText;
+            if (notify) SummaryActivated?.Invoke(row, zoom);
         }
-        private void ShowDetail()
+        private void ShowDetail(bool notify, bool zoom)
         {
             if (Released || Disposing || IsDisposed) return;
             var current = DetailGrid.CurrentRow ?? (DetailGrid.Rows.Count > 0 ? DetailGrid.Rows[0] : null);
             var row = current == null ? null : current.Tag as PaintHoleSummaryCommand.HoleRecord;
-            detail.Text = row == null ? "Không có dòng chi tiết." :
+            baseDetailText = row == null ? "Không có dòng chi tiết." :
                 "Part: " + row.PartNumber + " | Component: " + row.ComponentName + "\r\nCấu hình: " + row.Configuration +
                 "\r\nFeature: " + row.FeatureName + " | " + row.FeatureType + "\r\nLỗ: " + row.HoleKey + " | " + row.HoleLabel +
                 " | SL: " + row.Quantity + " | Pattern: " + (row.IsPattern ? "Có" : "Không") +
                 "\r\nFamily: " + row.FamilyId + " | Nguồn: " + row.Source + "\r\nĐường dẫn: " + row.PartPath;
+            detail.Text = baseDetailText;
+            if (notify) DetailActivated?.Invoke(row, zoom);
         }
     }
 
@@ -111,6 +139,8 @@ namespace ADDIN.UI
         private readonly PaintHoleSummaryCommand.PaintHoleScanResult result;
         private readonly Action export, refresh;
         private NativeCountHoleTable table;
+        private HoleHighlightPreview highlightPreview;
+        private int highlightRequest;
         private bool refreshing, shouldExport;
         private int previousPanelWidth, expandedPanelWidth;
         internal CountHolePropertyManagerPage(ISldWorks app, PaintHoleSummaryCommand.PaintHoleScanResult result,
@@ -120,7 +150,11 @@ namespace ADDIN.UI
         { return type == (int)swDocumentTypes_e.swDocPART || type == (int)swDocumentTypes_e.swDocASSEMBLY; }
         protected override void OnPreparingPage()
         {
-            table = new NativeCountHoleTable(result); previousPanelWidth = Model.GetFeatureManagerWidth();
+            table = new NativeCountHoleTable(result);
+            table.SummaryActivated += OnSummaryActivated;
+            table.DetailActivated += OnDetailActivated;
+            highlightPreview = new HoleHighlightPreview(App, Model);
+            previousPanelWidth = Model.GetFeatureManagerWidth();
             int minimum = (int)Math.Ceiling(440.0 * table.DeviceDpi / 96);
             if (previousPanelWidth > 0 && previousPanelWidth < minimum && Model.SetFeatureManagerWidth(minimum) == 0)
                 expandedPanelWidth = Model.GetFeatureManagerWidth();
@@ -130,7 +164,7 @@ namespace ADDIN.UI
             var summary = Group(1, "Kết quả thống kê");
             Label(summary, 2, "Loại lỗ: " + result.Summary.Count + " · Tổng SL: " + result.TotalQuantity + " · Feature: " + result.TotalFeatureRows, 16);
             var window = (PropertyManagerPageWindowFromHandle)Control(summary, 3, swPropertyManagerPageControlType_e.swControlType_WindowFromHandle,
-                "Tổng hợp và chi tiết", "Chuyển tab Chi tiết để xem component, cấu hình và feature. Kéo thanh ngang để xem các cột.");
+                "Tổng hợp và chi tiết", "Bấm dòng để làm sáng lỗ trên 3D; bấm đúp để zoom tới lỗ. Chuyển tab Chi tiết để xem từng component và feature.");
             window.Height = 245;
             if (!window.SetWindowHandlex64(table.Handle.ToInt64())) throw new InvalidOperationException("Không mở được bảng Đếm Hole.");
             Button(summary, 4, "Quét lại model (Refresh)");
@@ -138,24 +172,122 @@ namespace ADDIN.UI
             var exportBox = (PropertyManagerPageCheckbox)Control(output, 11, swPropertyManagerPageControlType_e.swControlType_Checkbox, "Xuất Excel khi bấm ✓ (tổng hợp + chi tiết)");
             exportBox.Checked = shouldExport;
         }
+        protected override void OnShown()
+        {
+            table?.ActivateCurrentRow();
+        }
         protected override string HelpText
-        { get { return "Assembly: thống kê theo từng occurrence và cấu hình.\n✓ hoàn tất (xuất Excel nếu đang tick); ✕ đóng và không xuất Excel."; } }
+        { get { return "Assembly: thống kê theo từng occurrence và cấu hình.\nBấm vào dòng lỗ ở tab Tổng hợp hoặc Chi tiết để làm sáng lỗ trên 3D; bấm đúp để zoom tới lỗ.\n✓ hoàn tất (xuất Excel nếu đang tick); ✕ đóng và không xuất Excel."; } }
         public override void OnButtonPress(int id) { Handle(() => { if (id == 4) { refreshing = true; CloseOkay(); } }); }
         public override void OnCheckboxCheck(int id, bool value) { Handle(() => { if (id == 11) shouldExport = value; }); }
+        private void OnSummaryActivated(PaintHoleSummaryCommand.HoleSummary summary, bool zoom)
+        {
+            if (summary == null)
+            {
+                QueueHighlight(null, false);
+                return;
+            }
+            var targets = new List<HoleHighlightTarget>();
+            foreach (var record in result.Records)
+            {
+                if (string.Equals(record.HoleKey, summary.HoleKey, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(record.HoleLabel ?? "", summary.HoleLabel ?? "", StringComparison.OrdinalIgnoreCase))
+                    targets.Add(ToHighlightTarget(record));
+            }
+            QueueHighlight(targets, zoom);
+        }
+        private void OnDetailActivated(PaintHoleSummaryCommand.HoleRecord record, bool zoom)
+        {
+            QueueHighlight(record == null ? null : new List<HoleHighlightTarget> { ToHighlightTarget(record) }, zoom);
+        }
+        private void QueueHighlight(List<HoleHighlightTarget> targets, bool zoom)
+        {
+            if (!Interactive || table == null || table.Released || table.IsDisposed || table.Disposing || !table.IsHandleCreated) return;
+            int request = ++highlightRequest;
+            table.BeginInvoke((Action)(() =>
+            {
+                if (!Interactive || request != highlightRequest || !ContextMatches() || highlightPreview == null) return;
+                try
+                {
+                    HoleHighlightResult stats = highlightPreview.Show(targets, zoom);
+                    if (table != null && !table.Released && !table.IsDisposed)
+                        table.SetHighlightNote(FormatHighlightNote(stats, Model.GetType() == (int)swDocumentTypes_e.swDocASSEMBLY));
+                }
+                catch (COMException ex) { System.Diagnostics.Debug.WriteLine("[COUNT HOLE HIGHLIGHT] " + ex.Message); }
+                catch (InvalidComObjectException) { }
+            }));
+        }
+        private static HoleHighlightTarget ToHighlightTarget(PaintHoleSummaryCommand.HoleRecord record)
+        {
+            return new HoleHighlightTarget
+            {
+                ComponentName = record.ComponentName,
+                Configuration = record.Configuration,
+                Source = record.Source,
+                DiameterMm = record.DiameterMm,
+                SlotLengthMm = record.SlotLengthMm,
+                FallbackFeatureName = record.FeatureName,
+                RootFeatureNames = record.RootFeatureNames,
+                PatternFeatureNames = record.PatternFeatureNames,
+                SharedPatternNames = record.SharedPatternNames,
+                BodyPatternNames = record.BodyPatternNames
+            };
+        }
+        private static string FormatHighlightNote(HoleHighlightResult stats, bool isAssembly)
+        {
+            if (stats == null) return "";
+            if (stats.HighlightedFaces > 0 || stats.HighlightedEdges > 0)
+            {
+                string scope = isAssembly
+                    ? "trên " + stats.MatchedComponents + " component"
+                    : "trên Part hiện tại";
+                string note = "Đang làm sáng " + scope + " (" + stats.HighlightedFaces + " mặt, " + stats.HighlightedEdges + " cạnh) · Bấm đúp để zoom.";
+                if (stats.FlatPatternOnlyCount > 0)
+                    note += " (" + stats.FlatPatternOnlyCount + " mục chỉ có ở FlatPattern)";
+                if (stats.Truncated)
+                    note += " (đã giới hạn hiển thị)";
+                return note;
+            }
+            if (stats.FlatPatternOnlyCount > 0)
+                return "Lỗ này chỉ tồn tại ở cấu hình hình trải (FlatPatternOnly), không hiển thị ở trạng thái 3D hiện tại.";
+            return "";
+        }
+        private void ClearHighlight()
+        {
+            ++highlightRequest;
+            try { highlightPreview?.Clear(); }
+            catch (COMException) { }
+            catch (InvalidComObjectException) { }
+        }
         protected override bool Validate(out string message)
         {
-            message = result.TotalFeatureRows == 0 ? "Không tìm thấy lỗ. ✓ đóng bảng; Refresh để quét lại." : "Đã thống kê " + result.TotalQuantity + " lỗ. ✓ hoàn tất; ✕ không xuất Excel.";
+            message = result.TotalFeatureRows == 0 ? "Không tìm thấy lỗ. ✓ đóng bảng; Refresh để quét lại." : "Đã thống kê " + result.TotalQuantity + " lỗ. Bấm dòng để làm sáng trên 3D; ✓ hoàn tất; ✕ đóng.";
             return refreshing || !shouldExport || result.TotalFeatureRows > 0;
         }
         protected override Action CaptureAccepted()
         {
+            ClearHighlight();
             string message; if (!Validate(out message)) throw new InvalidOperationException(message);
             if (refreshing) return refresh; bool capturedExport = shouldExport;
             return () => { if (capturedExport) export(); };
         }
+        protected override Action CaptureCancelled()
+        {
+            ClearHighlight();
+            return null;
+        }
         protected override void OnReleased(bool accepted)
         {
-            if (table != null) { table.Release(); table.Dispose(); table = null; }
+            ++highlightRequest;
+            if (highlightPreview != null) { highlightPreview.Dispose(); highlightPreview = null; }
+            if (table != null)
+            {
+                table.SummaryActivated -= OnSummaryActivated;
+                table.DetailActivated -= OnDetailActivated;
+                table.Release();
+                table.Dispose();
+                table = null;
+            }
             if (previousPanelWidth > 0 && expandedPanelWidth > 0 && Same(App.ActiveDoc, Model) && Model.GetFeatureManagerWidth() == expandedPanelWidth)
                 Model.SetFeatureManagerWidth(previousPanelWidth);
         }

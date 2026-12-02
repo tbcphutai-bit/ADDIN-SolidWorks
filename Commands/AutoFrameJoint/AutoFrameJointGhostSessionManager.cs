@@ -235,6 +235,26 @@ namespace ADDIN.Commands.AutoFrameJoint
         /// Reuses the ORIGINAL ghost session for safe Hide() on Page close.
         /// Never modifies Part or Assembly.
         /// </summary>
+        public bool TrySetEqualLengthCover(Guid token,int choice,out string message)
+        {
+            Session session;
+            if(!FindOwnedSession(token,out session,out message))return false;
+            if(choice<0||choice>2){message="Chọn bên che không hợp lệ.";return false;}
+            if(session.CloseRequested||session.Applying||session.Ghost.IsBusy||
+                session.State==SessionState.PendingCleanup||session.State==SessionState.DeferredDocument)
+            {message="Phiên đang bận hoặc còn hình xem trước cần dọn.";return false;}
+            if(!IsBoundAssemblyActive(session.App,session.Assembly))
+            {session.State=SessionState.DeferredDocument;message="Assembly đã đổi; hãy trở lại Assembly đang chọn.";return false;}
+            bool success;
+            try { success=session.Ghost.TrySetEqualLengthCover(choice,out message); }
+            catch(Exception error)
+            {Trace.WriteLine("[AFJ-R77] SESSION_COVER_POLICY_EXCEPTION "+error);message="Không đổi được bên che; xem log Auto Frame Joint.";success=false;}
+            session.State=success?(session.Ghost.IsShowing?SessionState.Showing:SessionState.Ready):
+                (session.Ghost.IsShowing?SessionState.PendingCleanup:SessionState.Ready);
+            Trace.WriteLine("[AFJ-R77] SESSION_COVER_POLICY choice="+choice+" success="+success+" state="+session.State+" "+message);
+            return success;
+        }
+
         public bool TryShowCutCandidate(Guid token, Component2 frameA,
                                         Component2 frameB, int candidate,
                                         out string message)

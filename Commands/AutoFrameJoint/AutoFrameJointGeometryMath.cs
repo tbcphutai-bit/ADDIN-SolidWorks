@@ -41,8 +41,8 @@ namespace ADDIN.Commands.AutoFrameJoint
         internal sealed class Result
         {
             internal bool Valid, NearParallel, InfiniteNearestWithinFinite;
-            internal string Status, Reason;
-            internal double AngleDegrees, InfiniteAxisGapMm, FiniteAxisGapMm;
+            internal string Status, Reason, AngleClass;
+            internal double AngleDegrees, InteriorAngleDegrees, InfiniteAxisGapMm, FiniteAxisGapMm;
             internal double ParameterA, ParameterB;
             internal double InfiniteParameterA, InfiniteParameterB;
             internal V NearestA, NearestB, Midpoint, Bisector1, Bisector2;
@@ -139,6 +139,15 @@ namespace ADDIN.Commands.AutoFrameJoint
             r.NearestB = b.Origin + v * bestT;
             r.Midpoint = (r.NearestA + r.NearestB) * 0.5;
             r.FiniteAxisGapMm = Math.Sqrt(bestDistanceSquared) * 1000.0;
+
+            double midA = 0.5 * (a.MinT + a.MaxT);
+            double midB = 0.5 * (b.MinT + b.MaxT);
+            V outA = bestS >= midA ? u : u * -1.0;
+            V outB = bestT >= midB ? v : v * -1.0;
+            r.InteriorAngleDegrees = Math.Acos(Clamp(V.Dot(outA, outB), -1.0, 1.0)) * 180.0 / Math.PI;
+            r.AngleClass = Math.Abs(r.InteriorAngleDegrees - 90.0) <= 0.05
+                ? "RIGHT_90"
+                : (r.InteriorAngleDegrees < 90.0 ? "ACUTE" : "OBTUSE");
             r.Valid = r.Midpoint.Finite &&
                       V.IsFinite(r.FiniteAxisGapMm);
             if (!r.Valid)

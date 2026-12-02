@@ -74,6 +74,12 @@ namespace ADDIN.Commands
     public partial class DimKichThuocLo
     {
         private double nativeCalloutOffsetM = .007, nativeLaneStepM = .005;
+        internal bool HasVisibleHoles(SwView view)
+        {
+            var math = swApp.IGetMathUtility();
+            var transform = view.ModelToViewTransform;
+            return math != null && transform != null && CollectVisibleHoles(view, math, transform).Count > 0;
+        }
         internal NativeToolPreview InspectNative(SwView view)
         {
             var math = swApp.IGetMathUtility(); var transform = view.ModelToViewTransform;

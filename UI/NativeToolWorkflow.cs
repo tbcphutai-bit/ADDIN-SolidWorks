@@ -1,4 +1,7 @@
 ﻿using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
 using ADDIN.Commands;
 using ADDIN.UI;
 using SolidWorks.Interop.sldworks;
@@ -8,6 +11,33 @@ namespace ADDIN
 {
     public partial class BomTaskPaneControl
     {
+        private Button btnNameStud;
+
+        private void InitializeStudNameButton()
+        {
+            btnNameStud = new ModernButton { Name = "btnNameStud", Text = "Đặt tên スタッド", Enabled = false };
+            panelModelCommands.Controls.Add(btnNameStud);
+            BindAddinCommand(btnNameStud, (sender, args) => RenameSelectedStuds());
+        }
+
+        private void RenameSelectedStuds()
+        {
+            string status;
+            try
+            {
+                EnsureNativeModelCommandAvailable();
+                status = NameStudFeatureCommand.Run(swApp);
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("[STUD NAME] " + ex);
+                status = ex.Message;
+            }
+            try { (swApp?.Frame() as IFrame)?.SetStatusBarText(status); }
+            catch (COMException) { }
+            catch (InvalidComObjectException) { }
+        }
+
         private void FixViewScale()
         {
             try
@@ -81,16 +111,16 @@ namespace ADDIN
             catch (Exception ex) { NativeModelCommandError(NativeToolPropertyManagerPage.Title(NativeToolKind.HoleDimensions), ex); }
         }
 
-        // Keep the spline edge, its Drawing View and the original click point.
-        // The engine validates the pick and uses the standard fitting options.
         private void RunSplineArcs()
         {
             try
             {
                 EnsureNativeModelCommandAvailable();
                 if (splineToArcsCommand == null) splineToArcsCommand = new SplineToArcsCommand(swApp);
-                // The engine reads the edge and the click point from the selection, as it does after the page closes.
-                splineToArcsCommand.RunNative(new NativeToolValues().ArcOptions(), false);
+                OpenNativeModelCommand(closed => new NativeToolPropertyManagerPage(swApp,
+                    NativeToolKind.SplineArcs, new NativeToolValues(), null, null,
+                    values => splineToArcsCommand.RunNative(values.ArcOptions(), false), closed,
+                    work => BeginInvoke((Action)(() => { if (!IsDisposed && !Disposing && !solidWorksClosing) work(); }))));
             }
             catch (Exception ex) { NativeModelCommandError(NativeToolPropertyManagerPage.Title(NativeToolKind.SplineArcs), ex); }
         }

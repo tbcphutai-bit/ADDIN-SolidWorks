@@ -27,6 +27,10 @@ namespace ADDIN.Commands
                 row.Note = AppendNote(row.Note, row.BendValueNote);
                 return;
             }
+            bool isGroove = IsGrooveBend(row);
+            // A groove needs its own confirmed standard, not the material's
+            // ordinary-bend table that was copied to the row as metadata.
+            if (isGroove) row.StandardBendTableName = "";
             if (!row.HasBendGeometry)
             {
                 CompletePerBendCheck(row, "CHECK", "Khong doc duoc thong tin goc/R cua bend.");
@@ -45,37 +49,42 @@ namespace ADDIN.Commands
             }
 
             double actual;
-            string detail;
-            if (!TryReadActualBendDeduction(row, measurement, out actual, out detail))
+            string measurementDetail;
+            bool hasActual = TryReadActualBendDeduction(row, measurement, out actual, out measurementDetail);
+            if (hasActual)
             {
-                CompletePerBendCheck(row, "CHECK", detail);
+                row.ActualBendDeductionMm = actual;
+                row.ActualEdgeCoefficientMm = BendValueMath.NormalizedCoefficient(actual, row.AngleDeg);
+                row.BendCoefficientMm = row.ActualEdgeCoefficientMm;
+            }
+            else if (isGroove)
+            {
+                CompletePerBendCheck(row, "CHECK", measurementDetail);
                 return;
             }
-            row.ActualBendDeductionMm = actual;
-            row.ActualEdgeCoefficientMm = BendValueMath.NormalizedCoefficient(actual, row.AngleDeg);
-            row.BendCoefficientMm = row.ActualEdgeCoefficientMm;
 
-            bool isGroove = Math.Abs(row.RadiusMm - 0.2) <= 0.03;
             BendStandardValueSelection selection = isGroove
                 ? ReadIntendedGrooveValue(row, actual)
                 : ReadOrdinaryStandardValue(row.MaterialGroup, row.SheetThicknessMm,
-                    row.AngleDeg, row.RadiusMm, actual);
+                    row.AngleDeg, row.RadiusMm, hasActual ? (double?)actual : null);
             row.BendValueStandardTable = SafeFileName(selection.StandardPath);
             row.StandardBendTableName = row.BendValueStandardTable;
+            string detail = hasActual ? "BD canh=" + actual.ToString("0.####") + " mm. " : measurementDetail + " ";
             if (selection.ExpectedDeductionMm.HasValue)
             {
                 double expected = selection.ExpectedDeductionMm.Value;
                 row.StandardBendDeductionMm = expected;
                 row.StandardEdgeCoefficientMm = BendValueMath.NormalizedCoefficient(expected, row.AngleDeg);
                 row.StandardBendCoefficientMm = row.StandardEdgeCoefficientMm;
-                row.BendDeductionDifferenceMm = Math.Abs(actual - expected);
-                detail = "BD canh=" + actual.ToString("0.####") + " mm; BD bang="
-                    + expected.ToString("0.####") + " mm; lech="
-                    + row.BendDeductionDifferenceMm.Value.ToString("0.####")
-                    + " mm (dung sai " + BendTableToleranceMm.ToString("0.###") + " mm). ";
+                detail += "BD chuẩn=" + expected.ToString("0.####") + " mm.";
+                if (hasActual)
+                {
+                    row.BendDeductionDifferenceMm = Math.Abs(actual - expected);
+                    detail += " Lệch " + row.BendDeductionDifferenceMm.Value.ToString("0.####")
+                        + " mm (dung sai " + BendTableToleranceMm.ToString("0.###") + " mm).";
+                }
             }
-            else detail = "BD canh=" + actual.ToString("0.####") + " mm. ";
-            CompletePerBendCheck(row, selection.Status, detail + selection.Detail);
+            CompletePerBendCheck(row, hasActual ? selection.Status : "CHECK", AppendNote(detail, selection.Detail));
         }
 
         internal static bool TryReadActualBendDeduction(KegakiBendResult row,
@@ -85,7 +94,6 @@ namespace ADDIN.Commands
             detail = "";
             if (measurement != null && !measurement.GeometryUnavailable)
             {
-                row.BendValueSource = "Do nguoc tu hinh hoc Flat-Pattern trong model";
                 if (!string.IsNullOrWhiteSpace(measurement.Error)
                     || !measurement.AllowanceMm.HasValue || !measurement.AngleDeg.HasValue
                     || !measurement.RadiusMm.HasValue)
@@ -129,6 +137,14 @@ namespace ADDIN.Commands
                 detail = "Khong do duoc tam trai va khong doc/anh xa duoc setting cua bend.";
                 return false;
             }
+            if (setting.HasBendTableFile())
+            {
+                detail = string.IsNullOrWhiteSpace(measurement?.Error)
+                    ? "Chưa đo được hệ số thực của cạnh từ tấm trải."
+                    : measurement.Error;
+                detail += " Cạnh đang dùng bảng " + setting.GetBendTableFileName() + ".";
+                return false;
+            }
             // TryGetDeduction selects the active numeric type only. Inactive
             // K/BA/BD fields of a table setting must not supply an actual value.
             if (!setting.TryGetDeduction(row.SheetThicknessMm, row.AngleDeg, row.RadiusMm,
@@ -143,7 +159,7 @@ namespace ADDIN.Commands
         }
 
         private BendStandardValueSelection ReadOrdinaryStandardValue(string materialGroup,
-            double thicknessMm, double angleDeg, double radiusMm, double actualDeductionMm)
+            double thicknessMm, double angleDeg, double radiusMm, double? actualDeductionMm)
         {
             var result = new BendStandardValueSelection { Status = "CHECK" };
             result.StandardPath = ResolveStandardBendTablePathForMaterialGroup(materialGroup);
@@ -161,7 +177,8 @@ namespace ADDIN.Commands
                 return result;
             }
             result.ExpectedDeductionMm = expected;
-            result.Status = Math.Abs(actualDeductionMm - expected) > BendTableToleranceMm ? "NG" : "OK";
+            if (!actualDeductionMm.HasValue) return result;
+            result.Status = Math.Abs(actualDeductionMm.Value - expected) > BendTableToleranceMm ? "NG" : "OK";
             result.Detail = result.Status == "OK" ? "Gia tri cua bend khop chuan vat lieu; ten file khong anh huong."
                 : "Gia tri cua bend khong khop chuan vat lieu hien tai.";
             return result;

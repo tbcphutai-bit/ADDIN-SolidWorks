@@ -26,11 +26,19 @@ namespace ADDIN.Commands
         public bool OrientFromReferenceSide { get; set; }
         public double ViewRadiusM { get; set; }
         public bool CanMark { get; set; }
+        public int? MarkNumber { get; set; }
+        public double? DiameterMm { get { return MissingIntent?.Evidence.DiameterMm; } }
+        public string PositionMm { get { return MissingIntent?.Evidence.Position.Mm ?? new MissingHolePoint(ActualCenter).Mm; } }
+        public string DisplayStatus { get { return MissingIntent?.Verdict == MissingHoleVerdict.ONE_SIDED_OK ? "Một phía OK" : Status == "Xem lại" ? "Cần xem" : Status; } }
+        public string DisplayKind { get { return DiameterMm.HasValue && DiameterMm.Value > 0
+            ? Kind + " Ø" + DiameterMm.Value.ToString("0.##", CultureInfo.InvariantCulture) : Kind; } }
+        internal MissingHoleResult MissingIntent { get; set; }
     }
 
     internal sealed class CheckHoleReport
     {
         public string AssemblyTitle;
+        internal string AssemblyPath;
         public string Configuration;
         public int LogicalHoles;
         public int GroupedHoles;
@@ -42,8 +50,38 @@ namespace ADDIN.Commands
         public double EngineSeconds;
         public CheckHoleConnectionCoverage ConnectionCoverage;
         public CheckHoleCg2Report PartRelations;
-        public string MarkerStatus = "Chưa vẽ sketch NG.";
+        public MissingHoleSnapshot MissingIntent { get; private set; }
+        public string MarkerStatus;
+        public string IntentPreviewStatus;
+        public string IntentRuleNotice;
         public readonly List<CheckHoleReportRow> Rows = new List<CheckHoleReportRow>();
+
+        public void SetMissingIntent(MissingHoleSnapshot value)
+        {
+            MissingIntent = value;
+            MissingHoles = value.Confirmed;
+            IntentPreviewStatus = null;
+            Rows.RemoveAll(r => r.MissingIntent != null);
+            int number = 0;
+            foreach (var row in Rows.Where(r => r.CanMark)) row.MarkNumber = ++number;
+            foreach (var result in value.Rows)
+            {
+                var e = result.Evidence;
+                string status = result.Verdict == MissingHoleVerdict.MISSING_HOLE_NG ? "NG"
+                    : result.Verdict == MissingHoleVerdict.ONE_SIDED_OK ? "OK"
+                    : result.Verdict == MissingHoleVerdict.EXISTING_NG_HANDLED ? "NG đã có"
+                    : result.Verdict == MissingHoleVerdict.UNVERIFIED ? "Chưa xác minh" : "Xem lại";
+                Rows.Add(new CheckHoleReportRow { Id = Rows.Count, Status = status, Kind = "Lỗ đối ứng",
+                    ReferenceComponent = e.Source, ActualComponent = e.Target, ActualCenter = e.Position.Array(),
+                    ReferenceCenter = e.Entry.Array(), ViewRadiusM = e.DiameterMm / 2000.0,
+                    ViewAxis = e.Entry.Valid && e.Exit.Valid
+                        ? new[] { e.Entry.X - e.Exit.X, e.Entry.Y - e.Exit.Y, e.Entry.Z - e.Exit.Z } : e.Axis.Array(),
+                    OrientFromReferenceSide = e.Entry.Valid && e.Exit.Valid,
+                    CanMark = result.Verdict == MissingHoleVerdict.MISSING_HOLE_NG, MissingIntent = result,
+                    MarkNumber = result.Verdict == MissingHoleVerdict.EXISTING_NG_HANDLED ? (int?)null : number + e.Id,
+                    Reason = result.Reason + " | " + e.Reference + (string.IsNullOrEmpty(result.Provenance) ? "" : " | Nguồn: " + result.Provenance) });
+            }
+        }
 
         public string Summary
         {
@@ -70,12 +108,22 @@ namespace ADDIN.Commands
                 }
                 if (EngineSeconds > 0)
                     sb.Append(" | Xử lý: ").Append(EngineSeconds.ToString("0.00", CultureInfo.InvariantCulture)).Append(" s");
-                if (ConnectionCoverage != null)
+                if (MissingIntent != null)
+                {
+                    sb.AppendLine().Append("Xem lại: ").Append(MissingIntent.Review)
+                      .Append(" | Chưa xác minh: ").Append(MissingIntent.Unverified)
+                      .Append(" | Một phía OK: ").Append(MissingIntent.OneSided)
+                      .Append(" | NG đã có: ").Append(MissingIntent.Existing);
+                    if (MissingIntent.NotEnumerated > 0) sb.AppendLine().Append("Ngoài giới hạn quét: ").Append(MissingIntent.NotEnumerated);
+                    if (PartRelations?.IsPartial == true) sb.AppendLine().Append("Phạm vi quét chưa đầy đủ.");
+                    if (!string.IsNullOrEmpty(MissingIntent.StoreError)) sb.AppendLine().Append("Không đọc được quy tắc. Giữ kết quả ở mức Xem lại.");
+                }
+                if (MissingIntent == null && ConnectionCoverage != null)
                     sb.AppendLine().Append("Nhóm lỗ đã ghép (chẩn đoán): ").Append(ConnectionCoverage.GroupCount)
                       .Append(" | NG chưa rõ Master: ").Append(ConnectionCoverage.NgGroupsWithoutMaster)
                       .Append(" | Lỗ chưa ghép: ").Append(ConnectionCoverage.UnmatchedHoleCount)
                       .Append(" | ").Append(ConnectionCoverage.CoverageStatus);
-                if (PartRelations != null)
+                if (MissingIntent == null && PartRelations != null)
                     sb.AppendLine().Append("CG2 / Quan hệ Part (AABB chẩn đoán): ")
                       .Append(PartRelations.RecordedNearbyPairs)
                       .Append(" cặp gần | Ứng viên cần xem: ")
@@ -93,6 +141,7 @@ namespace ADDIN.Commands
                       .Append(" | Part chưa resolve: ").Append(PartRelations.UnresolvedLeafOccurrenceCount);
                 if (!string.IsNullOrEmpty(MarkerStatus))
                     sb.AppendLine().Append(MarkerStatus);
+                if (!string.IsNullOrEmpty(IntentPreviewStatus)) sb.AppendLine().Append(IntentPreviewStatus);
                 return sb.ToString();
             }
         }
@@ -112,34 +161,67 @@ namespace ADDIN.Commands
         {
             using (var writer = new StreamWriter(path, false, new UTF8Encoding(true)))
             {
-                writer.WriteLine("Assembly,Configuration,Status,Type,Reference component,Actual component,Offset (mm),Angle (deg),Reason");
+                writer.WriteLine("Assembly,Configuration,Status,Type,Reference component,Actual component,Offset (mm),Angle (deg),Reason,Verdict,Geometry,Design intent,Reason code,Evidence,Coverage,Review priority,Diameter (mm),World X (mm),World Y (mm),World Z (mm),Target local X (mm),Target local Y (mm),Target local Z (mm),Existing NG,Rule id,Rule revision,Rule source,Approved by,Approved UTC,Valid until UTC");
                 foreach (CheckHoleReportRow row in report.Rows)
                     writer.WriteLine(string.Join(",", new[] {
                         Cell(report.AssemblyTitle), Cell(report.Configuration), Cell(row.Status), Cell(row.Kind),
                         Cell(row.ReferenceComponent), Cell(row.ActualComponent),
                         row.OffsetMm.HasValue ? row.OffsetMm.Value.ToString("R", CultureInfo.InvariantCulture) : "",
                         row.AngleDeg.HasValue ? row.AngleDeg.Value.ToString("R", CultureInfo.InvariantCulture) : "",
-                        Cell(row.Reason) }));
+                        Cell(row.Reason) }.Concat(IntentCells(row.MissingIntent))));
             }
         }
+
+        private static IEnumerable<string> IntentCells(MissingHoleResult result)
+        {
+            if (result == null) return Enumerable.Repeat("", 20);
+            var e = result.Evidence;
+            return new[] { Cell(result.Verdict.ToString()), Cell(e.Geometry.ToString()), Cell(result.Intent.ToString()), Cell(result.ReasonCode),
+                Cell(e.Reference), Cell(e.Coverage), e.ReviewPriority.ToString(CultureInfo.InvariantCulture), Number(e.DiameterMm),
+                Coordinate(e.Position, e.Position.X), Coordinate(e.Position, e.Position.Y), Coordinate(e.Position, e.Position.Z),
+                Coordinate(e.TargetLocal, e.TargetLocal.X), Coordinate(e.TargetLocal, e.TargetLocal.Y), Coordinate(e.TargetLocal, e.TargetLocal.Z),
+                Cell(e.ExistingReference), Cell(result.RuleId), result.RuleVersion == 0 ? "" : result.RuleVersion.ToString(CultureInfo.InvariantCulture),
+                Cell(result.Provenance), Cell(result.ApprovedBy), Cell(result.ApprovedUtc), Cell(result.ValidUntilUtc) };
+        }
+        private static string Number(double v) { return MissingHolePoint.Finite(v) ? v.ToString("R", CultureInfo.InvariantCulture) : ""; }
+        private static string Coordinate(MissingHolePoint point, double value) { return point.Valid ? Number(value * 1000.0) : ""; }
     }
 
     internal sealed class CheckHoleResultsForm : Form
     {
-        private readonly Label summary = new Label();
+        private readonly CheckHoleProductionHeader productionHeader = new CheckHoleProductionHeader();
+        private readonly FlowLayoutPanel advancedTools = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill, AutoSize = true, WrapContents = true, Margin = new Padding(0, 0, 0, 4)
+        };
         private readonly Label footer = new Label();
+        private readonly Label rowDetails = new Label { Height = 36, Dock = DockStyle.Fill, AutoEllipsis = true };
+        private readonly ToolTip tips = new ToolTip();
         private readonly DataGridView grid = new DataGridView();
         private readonly ComboBox filter = new ComboBox();
         private readonly CheckBox diagnostic = new CheckBox();
         private readonly CheckBox autoMarkers = new CheckBox();
-        private readonly Button rerun = new Button();
-        private readonly Button cancel = new Button();
         private readonly Button find = new Button();
         private readonly Button selectedMarkers = new Button();
         private readonly Button allMarkers = new Button();
-        private readonly Button export = new Button();
+        private readonly Button removeLegacy = new Button();
         private readonly Button connectionGroups = new Button();
         private readonly Button partRelations = new Button();
+        private readonly Button intentRules = new Button(), editRule = new Button(), openMissing = new Button(), hidePreview = new Button();
+        private readonly Button restoreView = new Button();
+        private readonly FlowLayoutPanel reviewControls = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill, AutoSize = true, WrapContents = true, Margin = new Padding(0, 0, 0, 4), Visible = false
+        };
+        private readonly ComboBox reviewRegionPicker = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 232 };
+        private readonly Label reviewProgress = new Label { AutoSize = true, Margin = new Padding(3, 6, 5, 4) };
+        private readonly Label reviewPointLabel = new Label { AutoSize = true, Margin = new Padding(3, 6, 5, 4) };
+        private readonly Button reviewOverviewButton = new Button(), reviewNextButton = new Button(), reviewSeenButton = new Button();
+        private bool reviewCanMark, reviewCanNavigate;
+        private readonly Panel gridHost = new Panel { Dock = DockStyle.Fill };
+        private Control intentEditor;
+        private string sortProperty;
+        private bool sortDescending;
         // CG2.5 FIX1: retained modeless candidate window.
         private Form cg25RelationsDialog;
         private readonly TableLayoutPanel detailLayout;
@@ -157,20 +239,37 @@ namespace ADDIN.Commands
         private readonly Action<CheckHoleReportRow> findAction;
         private readonly Action<IList<int>> markAction;
         private CheckHoleReport report;
+        private MissingHoleSnapshot visibleIntent;
         private bool busy;
+        private bool advancedOpen;
+        private bool updatingAdvancedLayout;
+        private bool bindingFilter;
+        private bool restoreViewAvailable, detailOpen;
+        private CheckHoleReportRow focusedRow;
 
         public bool DiagnosticEnabled { get { return diagnostic.Checked; } }
         public bool AutoMarkersEnabled { get { return autoMarkers.Checked; } }
+        public bool PreviewVisible { get { return productionHeader.PreviewVisible; } }
         public Action<string> PublishNotice { get; set; }
         // CG2.5 temporary viewport preview. Wired by CheckAssemblyHole.Run.
         internal Func<int, string> Cg25PreviewAction { get; set; }
         internal Action Cg25ClearPreviewAction { get; set; }
+        internal Action ClearHolePreviewAction { get; set; }
+        internal Action<bool> PreviewVisibilityAction { get; set; }
+        internal Action<CheckHoleReportRow> PreviewSelectionAction { get; set; }
+        internal Action RestoreViewAction { get; set; }
+        internal Action RemoveLegacyMarkersAction { get; set; }
+        internal Action<int> OpenReviewRegionAction { get; set; }
+        internal Action<bool> ReviewStepAction { get; set; }
+        internal Func<IList<int>, MissingHoleDecision, string, string, string> IntentDecisionAction { get; set; }
 
         public void SetOptions(bool diagnosticEnabled, bool autoMarkersEnabled)
         {
             diagnostic.Checked = diagnosticEnabled;
             autoMarkers.Checked = autoMarkersEnabled;
         }
+
+        public void SetPreviewVisibleSilently(bool visible) { productionHeader.SetPreviewVisibleSilently(visible); }
 
         public CheckHoleResultsForm(Action<bool, bool> run, Action requestCancel,
             Action<CheckHoleReportRow> locate, Action<IList<int>> mark)
@@ -187,54 +286,72 @@ namespace ADDIN.Commands
             {
                 Dock = DockStyle.Fill,
                 ColumnCount = 1,
-                RowCount = 4,
-                Padding = new Padding(6, 6, 6, 6),
+                RowCount = 6,
+                Padding = new Padding(2, 4, 2, 4),
                 BackColor = TaiTheme.Surface
             };
             detailLayout = layout;
+            layout.ColumnStyles.Clear();
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             Controls.Add(layout);
 
-            summary.AutoSize = true;
-            summary.AutoEllipsis = false;
-            summary.Font = new Font("Segoe UI", 9.5F, FontStyle.Bold);
-            summary.ForeColor = TaiTheme.Text;
-            summary.Margin = new Padding(0, 0, 0, 8);
-            summary.Text = "Đang kiểm tra lỗ...";
-            layout.Controls.Add(summary, 0, 0);
+            productionHeader.RerunRequested += (s, e) => runAction(diagnostic.Checked, autoMarkers.Checked);
+            productionHeader.ExportRequested += (s, e) => ExportReport();
+            productionHeader.AdvancedRequested += (s, e) => SetAdvancedOpen(!advancedOpen);
+            productionHeader.CancelRequested += (s, e) => cancelAction();
+            productionHeader.PreviewVisibilityRequested += visible => PreviewVisibilityAction?.Invoke(visible);
+            layout.Controls.Add(productionHeader, 0, 0);
 
             var toolbar = new FlowLayoutPanel
             {
                 Dock = DockStyle.Fill,
                 AutoSize = true,
                 WrapContents = true,
-                Margin = new Padding(0, 0, 0, 6),
+                Margin = new Padding(0, 0, 0, 4),
                 Padding = Padding.Empty
             };
 
             filter.DropDownStyle = ComboBoxStyle.DropDownList;
-            filter.Width = 115;
+            filter.Width = 135;
             filter.Font = new Font("Segoe UI", 9F);
-            filter.Items.AddRange(new object[] { "Tất cả", "NG", "OK", "Chưa ghép" });
+            filter.Items.Add("Vấn đề");
             filter.SelectedIndex = 0;
-            filter.SelectedIndexChanged += (s, e) => ApplyFilter();
+            filter.SelectedIndexChanged += (s, e) => { if (!bindingFilter) ApplyFilter(true); };
             toolbar.Controls.Add(filter);
+            AddButton(toolbar, intentRules, "Xác minh thiết kế…", OpenIntentEditor);
+            AddButton(toolbar, restoreView, "Trả lại góc nhìn", () => RestoreViewAction?.Invoke());
+            layout.Controls.Add(toolbar, 0, 1);
 
-            AddButton(toolbar, find, "Tìm vị trí", () => LocateSelected());
-            AddButton(toolbar, rerun, "Kiểm tra lại", () => runAction(diagnostic.Checked, autoMarkers.Checked));
-            AddButton(toolbar, selectedMarkers, "Vẽ NG đã chọn", () => markAction(SelectedRows().Where(x => x.CanMark).Select(x => x.Id).ToList()));
-            AddButton(toolbar, allMarkers, "Vẽ toàn bộ NG", () => markAction(null));
-            AddButton(toolbar, export, "Xuất CSV", ExportReport);
-            AddButton(toolbar, connectionGroups, "Nhóm liên kết", ShowConnectionGroups);
-            AddButton(toolbar, partRelations, "Quan hệ Part (CG2)", ShowPartRelations);
-            AddButton(toolbar, cancel, "Hủy", () => cancelAction());
+            reviewRegionPicker.SelectionChangeCommitted += (s, e) =>
+                OpenReviewRegionAction?.Invoke(reviewRegionPicker.SelectedIndex - 1);
+            reviewControls.Controls.Add(reviewRegionPicker);
+            reviewControls.Controls.Add(reviewProgress);
+            AddButton(reviewControls, reviewOverviewButton, "Toàn Assembly", () => OpenReviewRegionAction?.Invoke(-1));
+            reviewControls.Controls.Add(reviewPointLabel);
+            AddButton(reviewControls, reviewNextButton, "Đi tới điểm chưa xem", () => ReviewStepAction?.Invoke(false));
+            AddButton(reviewControls, reviewSeenButton, "Đánh dấu đã xem", () => ReviewStepAction?.Invoke(true));
+            layout.Controls.Add(reviewControls, 0, 2);
 
-            autoMarkers.Text = "Tự vẽ NG";
+            AddButton(advancedTools, find, "Tìm vị trí", LocateSelected);
+            AddButton(advancedTools, selectedMarkers, "Vẽ sketch dòng đã chọn",
+                () => markAction(SelectedRows().Where(CanMarkSketch).Select(x => x.Id).ToList()));
+            AddButton(advancedTools, allMarkers, "Vẽ sketch NG / Cần xem", () => markAction(null));
+            selectedMarkers.Visible = allMarkers.Visible = false;
+            AddButton(advancedTools, removeLegacy, "Dọn sketch Check Hole", () => RemoveLegacyMarkersAction?.Invoke());
+            AddButton(advancedTools, editRule, "Quản lý quy tắc đã lưu…", OpenIntentEditor);
+            AddButton(advancedTools, hidePreview, "Dọn dấu tạm", () => ClearHolePreviewAction?.Invoke());
+            AddButton(advancedTools, connectionGroups, "Nhóm liên kết", ShowConnectionGroups);
+            AddButton(advancedTools, partRelations, "Quan hệ Part (CG2)", ShowPartRelations);
+
+            autoMarkers.Text = "Tự tạo sketch đỏ/cam";
+            autoMarkers.Visible = false;
             autoMarkers.AutoSize = true;
-            autoMarkers.Checked = true;
             autoMarkers.Font = new Font("Segoe UI", 9F);
             autoMarkers.Margin = new Padding(2, 4, 4, 2);
 
@@ -244,22 +361,20 @@ namespace ADDIN.Commands
             diagnostic.Margin = new Padding(2, 4, 4, 2);
 
             var return3d = new Button();
-            AddButton(toolbar, return3d, "Theo dõi 3D", Show3dControls);
+            AddButton(advancedTools, return3d, "Theo dõi 3D", Show3dControls);
 
-            toolbar.Controls.Add(autoMarkers);
-            toolbar.Controls.Add(diagnostic);
+            advancedTools.Controls.Add(autoMarkers);
+            advancedTools.Controls.Add(diagnostic);
+            advancedTools.Visible = false;
+            layout.Controls.Add(advancedTools, 0, 3);
 
-            var tips = new ToolTip();
-            tips.SetToolTip(autoMarkers, "Tự động tạo sketch đánh dấu NG sau khi kiểm tra xong.");
+            tips.SetToolTip(autoMarkers, "Vẽ sketch 3D thật khi kiểm tra. Sketch sẽ đi theo Assembly khi bạn lưu file.");
             tips.SetToolTip(diagnostic, "Bật đối chiếu chẩn đoán bổ sung và ghi log để kiểm chứng. Không đổi ngưỡng OK/NG.");
-            tips.SetToolTip(filter, "Lọc danh sách theo trạng thái: Tất cả, NG, OK, hoặc Chưa ghép");
+            tips.SetToolTip(filter, "Lọc kết quả kiểm tra");
             tips.SetToolTip(find, "Làm sáng (highlight) và xoay khung nhìn 3D đến lỗ đang chọn");
-            tips.SetToolTip(rerun, "Thực hiện quét và kiểm tra lại cụm assembly");
             tips.SetToolTip(selectedMarkers, "Vẽ sketch đánh dấu các lỗ NG đang chọn trong bảng");
             tips.SetToolTip(allMarkers, "Vẽ sketch đánh dấu toàn bộ các vị trí NG phát hiện được");
-            tips.SetToolTip(export, "Xuất báo cáo kết quả ra file Excel CSV");
             tips.SetToolTip(return3d, "Chuyển sang chế độ xem gọn điều khiển 3D");
-            layout.Controls.Add(toolbar, 0, 1);
 
             grid.Dock = DockStyle.Fill;
             grid.ReadOnly = true;
@@ -273,13 +388,13 @@ namespace ADDIN.Commands
             grid.BorderStyle = BorderStyle.None;
             grid.GridColor = TaiTheme.Divider;
             grid.EnableHeadersVisualStyles = false;
-            grid.ColumnHeadersHeight = 32;
+            grid.ColumnHeadersHeight = 28;
             grid.ColumnHeadersDefaultCellStyle = new DataGridViewCellStyle
             {
                 BackColor = Color.FromArgb(231, 238, 248),
                 ForeColor = TaiTheme.Text,
-                Font = new Font("Segoe UI", 9.5F, FontStyle.Bold),
-                Padding = new Padding(4, 2, 4, 2),
+                Font = new Font("Segoe UI", 9F, FontStyle.Bold),
+                Padding = new Padding(2, 1, 2, 1),
                 WrapMode = DataGridViewTriState.False
             };
             grid.DefaultCellStyle = new DataGridViewCellStyle
@@ -289,51 +404,92 @@ namespace ADDIN.Commands
                 SelectionBackColor = TaiTheme.AccentSoft,
                 SelectionForeColor = TaiTheme.Text,
                 Font = new Font("Segoe UI", 9F),
-                Padding = new Padding(4, 2, 4, 2)
+                Padding = new Padding(2, 1, 2, 1)
             };
-            grid.RowTemplate.Height = 26;
+            grid.RowTemplate.Height = 24;
+            grid.ScrollBars = ScrollBars.Both;
             UIHelper.EnableDoubleBuffer(grid);
 
-            AddColumn("Status", "Trạng thái", 65, 45, DataGridViewContentAlignment.MiddleCenter);
-            AddColumn("Kind", "Loại", 70, 50, DataGridViewContentAlignment.MiddleLeft);
-            AddColumn("ReferenceComponent", "Component chuẩn", 130, 80, DataGridViewContentAlignment.MiddleLeft);
-            AddColumn("ActualComponent", "Component đối ứng", 130, 80, DataGridViewContentAlignment.MiddleLeft);
-            AddColumn("OffsetMm", "Lệch (mm)", 75, 50, DataGridViewContentAlignment.MiddleRight, "0.000");
-            AddColumn("AngleDeg", "Góc (°)", 65, 45, DataGridViewContentAlignment.MiddleRight, "0.000");
-            AddColumn("Reason", "Diễn giải", 180, 90, DataGridViewContentAlignment.MiddleLeft);
+            AddColumn("MarkNumber", "Số", 34, 28, DataGridViewContentAlignment.MiddleCenter);
+            AddColumn("Status", "Trạng thái", 106, 45, DataGridViewContentAlignment.MiddleCenter);
+            AddColumn("Kind", "Loại", 95, 60, DataGridViewContentAlignment.MiddleLeft);
+            AddColumn("ActualComponent", "Component đối ứng", 120, 75, DataGridViewContentAlignment.MiddleLeft);
+            AddColumn("OffsetMm", "Lệch (mm)", 65, 45, DataGridViewContentAlignment.MiddleRight, "0.000");
+            AddColumn("DiameterMm", "Ø (mm)", 55, 45, DataGridViewContentAlignment.MiddleRight, "0.###");
+            AddColumn("ReferenceComponent", "Component chuẩn", 120, 75, DataGridViewContentAlignment.MiddleLeft);
+            AddColumn("PositionMm", "XYZ (mm)", 125, 80, DataGridViewContentAlignment.MiddleLeft);
+            AddColumn("Reason", "Diễn giải", 160, 80, DataGridViewContentAlignment.MiddleLeft);
+            AddColumn("AngleDeg", "Góc (°)", 60, 45, DataGridViewContentAlignment.MiddleRight, "0.000");
+            grid.Columns["Status"].DataPropertyName = "DisplayStatus";
+            grid.Columns["Kind"].DataPropertyName = "DisplayKind";
+            grid.Columns["Kind"].AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
+            SetAdvancedColumnsVisible(false);
+            grid.ColumnHeaderMouseClick += (s, e) =>
+            {
+                if (busy || e.ColumnIndex < 0) return;
+                string property = grid.Columns[e.ColumnIndex].DataPropertyName;
+                sortDescending = property == sortProperty && !sortDescending;
+                sortProperty = property;
+                ApplyFilter();
+            };
 
-            grid.SelectionChanged += (s, e) => UpdateActions();
-            grid.CellDoubleClick += (s, e) => { if (e.RowIndex >= 0) LocateSelected(); };
+            grid.SelectionChanged += (s, e) => { if (!updatingAdvancedLayout) UpdateActions(); };
+            grid.CellMouseClick += (s, e) => { if (e.RowIndex >= 0 && e.Button == MouseButtons.Left) ActivateRow(e.RowIndex, false); };
+            grid.CellDoubleClick += (s, e) => ActivateRow(e.RowIndex, true);
+            grid.KeyDown += (s, e) =>
+            {
+                if (e.KeyCode != Keys.Enter) return;
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+                ActivateRow(grid.CurrentRow?.Index ?? -1, true);
+            };
+            grid.KeyUp += (s, e) =>
+            {
+                if (e.KeyCode == Keys.Up || e.KeyCode == Keys.Down || e.KeyCode == Keys.PageUp
+                    || e.KeyCode == Keys.PageDown || e.KeyCode == Keys.Home || e.KeyCode == Keys.End)
+                    ActivateRow(grid.CurrentRow?.Index ?? -1, false);
+            };
             grid.CellFormatting += (s, e) =>
             {
-                if (e.RowIndex < 0 || e.ColumnIndex != 0) return;
-                string status = Convert.ToString(e.Value);
-                if (status == "NG")
+                if (e.RowIndex < 0 || e.ColumnIndex < 0 || grid.Columns[e.ColumnIndex].Name != "Status") return;
+                var row = grid.Rows[e.RowIndex].DataBoundItem as CheckHoleReportRow;
+                if (row == null) return;
+                switch (CheckHoleUiPolicy.Verdict(row))
                 {
-                    e.CellStyle.ForeColor = TaiTheme.Danger;
-                    e.CellStyle.SelectionForeColor = TaiTheme.Danger;
-                    e.CellStyle.Font = new Font(grid.Font, FontStyle.Bold);
+                    case CheckHoleUiVerdict.Ng: e.CellStyle.ForeColor = TaiTheme.Danger; break;
+                    case CheckHoleUiVerdict.OneSidedOk:
+                    case CheckHoleUiVerdict.MatchedOk: e.CellStyle.ForeColor = TaiTheme.Success; break;
+                    case CheckHoleUiVerdict.Review: e.CellStyle.ForeColor = TaiTheme.Warning; break;
+                    default: e.CellStyle.ForeColor = TaiTheme.TextMuted; break;
                 }
-                else if (status == "OK")
-                {
-                    e.CellStyle.ForeColor = TaiTheme.Success;
-                    e.CellStyle.SelectionForeColor = TaiTheme.Success;
-                }
-                else
-                {
-                    e.CellStyle.ForeColor = TaiTheme.Warning;
-                    e.CellStyle.SelectionForeColor = TaiTheme.Warning;
-                }
+                e.CellStyle.SelectionForeColor = e.CellStyle.ForeColor;
             };
-            layout.Controls.Add(grid, 0, 2);
+            grid.CellToolTipTextNeeded += (s, e) =>
+            {
+                if (e.RowIndex < 0) return;
+                var row = grid.Rows[e.RowIndex].DataBoundItem as CheckHoleReportRow;
+                if (row == null) return;
+                e.ToolTipText = RowDetails(row);
+                if (advancedOpen && row.MissingIntent != null)
+                    e.ToolTipText += Environment.NewLine + row.MissingIntent.Evidence.Coverage;
+            };
+            gridHost.Controls.Add(grid);
+            layout.Controls.Add(gridHost, 0, 4);
 
             footer.AutoSize = true;
             footer.AutoEllipsis = false;
             footer.Font = new Font("Segoe UI", 8.5F);
             footer.ForeColor = TaiTheme.TextMuted;
             footer.Margin = new Padding(0, 6, 0, 0);
-            footer.Text = "Chọn dòng hoặc nhấp đúp để tìm vị trí. Lỗ chưa ghép cần xem xét, chưa được kết luận OK/NG.";
-            layout.Controls.Add(footer, 0, 3);
+            footer.Text = "";
+            var bottom = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 1, RowCount = 2, Margin = Padding.Empty };
+            bottom.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            bottom.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            rowDetails.Visible = false;
+            rowDetails.ForeColor = TaiTheme.TextMuted;
+            bottom.Controls.Add(rowDetails, 0, 0);
+            bottom.Controls.Add(footer, 0, 1);
+            layout.Controls.Add(bottom, 0, 5);
 
             compactLayout.Dock = DockStyle.Fill;
             compactLayout.ColumnCount = 1;
@@ -359,6 +515,7 @@ namespace ADDIN.Commands
             AddButton(navigation, previousIssue, "← Lỗi trước", () => NavigateIssue(-1));
             AddButton(navigation, nextIssue, "Lỗi tiếp →", () => NavigateIssue(1));
             AddButton(navigation, details, "Chi tiết", ShowDetails);
+            AddButton(navigation, openMissing, "Lỗ đối ứng", () => { ShowDetails(); SetAdvancedOpen(true); SelectFilter("Lỗ đối ứng"); });
             AddButton(navigation, compactCancel, "Hủy", () => cancelAction());
             compactLayout.Controls.Add(navigation, 0, 2);
 
@@ -366,20 +523,29 @@ namespace ADDIN.Commands
             compactLayout.Visible = false;
 
             FormClosing += (s, e) => { if (busy) { cancelAction(); e.Cancel = true; } };
+            Disposed += (s, e) => tips.Dispose();
 
             Action updateWrapWidths = () =>
             {
-                int w = Math.Max(100, (detailLayout?.ClientSize.Width ?? ClientSize.Width) - 12);
-                summary.MaximumSize = new Size(w, 0);
+                int w = Math.Max(80, (detailLayout?.ClientSize.Width ?? ClientSize.Width) - (detailLayout?.Padding.Horizontal ?? 4));
                 footer.MaximumSize = new Size(w, 0);
-                compactSummary.MaximumSize = new Size(Math.Max(100, (compactLayout?.ClientSize.Width ?? ClientSize.Width) - 12), 0);
+                rowDetails.MaximumSize = new Size(w, 0);
+                toolbar.MaximumSize = new Size(w, 0);
+                reviewControls.MaximumSize = new Size(w, 0);
+                reviewRegionPicker.Width = Math.Min(232, w - 6);
+                advancedTools.MaximumSize = new Size(w, 0);
+                productionHeader.MaximumSize = new Size(Math.Max(80, detailLayout?.ClientSize.Width ?? ClientSize.Width), 0);
+                compactSummary.MaximumSize = new Size(Math.Max(80, (compactLayout?.ClientSize.Width ?? ClientSize.Width) - 12), 0);
+                currentIssue.MaximumSize = new Size(Math.Max(80, (compactLayout?.ClientSize.Width ?? ClientSize.Width) - 12), 0);
             };
             SizeChanged += (s, e) => updateWrapWidths();
+            updateWrapWidths();
             UpdateActions();
         }
 
         public void Show3dControls()
         {
+            CloseIntentEditor();
             compactMode = true;
             detailLayout.Visible = false;
             compactLayout.Visible = true;
@@ -443,7 +609,7 @@ namespace ADDIN.Commands
                 Width = width,
                 MinimumWidth = minWidth,
                 FillWeight = width,
-                SortMode = DataGridViewColumnSortMode.NotSortable
+                SortMode = DataGridViewColumnSortMode.Programmatic
             };
             column.HeaderCell.Style.Alignment = alignment;
             column.DefaultCellStyle.Alignment = alignment;
@@ -456,37 +622,93 @@ namespace ADDIN.Commands
             busy = value;
             if (message != null)
             {
-                summary.Text = message;
                 compactSummary.Text = message;
                 if (compactMode) compactSummary.Refresh();
-                else summary.Refresh();
+                if (report == null) { productionHeader.SetNotice(message); productionHeader.Refresh(); }
+                else if (message != report.Summary) footer.Text = message;
             }
+            UpdateActions();
+        }
+
+        public void SetPreviewStatus(string message) { footer.Text = message ?? ""; }
+
+        internal void SetRestoreViewAvailable(bool available)
+        {
+            restoreViewAvailable = available;
             UpdateActions();
         }
 
         public void BeginRun()
         {
+            CloseIntentEditor();
             report = null;
+            visibleIntent = null;
+            focusedRow = null;
             issueIndex = -1;
             currentIssue.Text = "";
+            footer.Text = "";
+            productionHeader.SetCounts(null, null);
+            SetReviewProgress(Array.Empty<string>(), -1, 0, 0, null, false, false);
             grid.DataSource = null;
+            if (filter.Items.Count != 0) filter.SelectedIndex = 0;
             SetBusy(true, "Đang kiểm tra lỗ... Nhấn Hủy hoặc ESC để dừng.");
         }
 
         public void SetReport(CheckHoleReport value)
         {
-            bool changedReport = !ReferenceEquals(report, value);
+            bool changedReport = !ReferenceEquals(report, value) || !ReferenceEquals(visibleIntent, value?.MissingIntent);
+            if (!ReferenceEquals(report, value))
+            {
+                focusedRow = null;
+                detailOpen = false;
+                CloseIntentEditor();
+            }
             report = value;
-            summary.Text = value != null ? value.Summary : "";
+            if (value == null) SetReviewProgress(Array.Empty<string>(), -1, 0, 0, null, false, false);
+            visibleIntent = value?.MissingIntent;
+            productionHeader.SetCounts(CheckHoleUiPolicy.FromReport(value),
+                value == null ? null : value.AssemblyTitle + " · " + value.Configuration, value?.IntentRuleNotice, value?.EngineSeconds ?? 0);
             compactSummary.Text = value != null ? value.Summary : "";
+            footer.Text = value?.IntentPreviewStatus ?? "";
             if (changedReport)
             {
                 issueIndex = -1;
-                currentIssue.Text = "Bấm Lỗi tiếp để zoom và nhìn theo trục lỗ."
+                currentIssue.Text = "Bấm Lỗi tiếp để tới vị trí cần kiểm tra."
                     + (TopLevel ? " Có thể kéo cửa sổ này sang bên." : "");
             }
             UpdateFilterItems();
             ApplyFilter();
+        }
+
+        internal void SetReviewProgress(string[] groups, int currentIndex, int viewed, int total,
+            string point, bool canMark, bool canNavigate)
+        {
+            reviewCanMark = canMark;
+            reviewCanNavigate = canNavigate;
+            reviewControls.Visible = total > 0;
+            reviewRegionPicker.BeginUpdate();
+            try
+            {
+                reviewRegionPicker.Items.Clear();
+                reviewRegionPicker.Items.Add("Cần xem theo vùng");
+                reviewRegionPicker.Items.AddRange(groups);
+                reviewRegionPicker.SelectedIndex = currentIndex + 1;
+            }
+            finally { reviewRegionPicker.EndUpdate(); }
+            reviewProgress.Text = viewed + "/" + total + " đã xem";
+            reviewPointLabel.Text = point ?? "";
+            reviewPointLabel.Visible = point != null;
+            reviewOverviewButton.Visible = currentIndex >= 0;
+            reviewSeenButton.Visible = currentIndex >= 0;
+            UpdateReviewActions();
+        }
+
+        private void UpdateReviewActions()
+        {
+            reviewRegionPicker.Enabled = !busy;
+            reviewOverviewButton.Enabled = !busy;
+            reviewNextButton.Enabled = !busy && reviewCanNavigate;
+            reviewSeenButton.Enabled = !busy && reviewCanMark;
         }
 
         private void UpdateFilterItems()
@@ -494,45 +716,38 @@ namespace ADDIN.Commands
             if (report == null)
             {
                 filter.Items.Clear();
-                filter.Items.AddRange(new object[] { "Tất cả", "NG", "OK", "Chưa ghép" });
-                filter.SelectedIndex = 0;
                 return;
             }
 
-            int total = report.Rows.Count;
             int ng = report.Rows.Count(x => x.Status == "NG");
-            int ok = report.Rows.Count(x => x.Status == "OK");
-            int unmerged = report.Rows.Count(x => x.Status == "Chưa ghép");
+            int review = report.MissingIntent?.Review ?? 0;
+            string previous = FilterKey();
 
-            string itemAll = string.Format("Tất cả ({0})", total);
-            string itemNg = string.Format("NG ({0})", ng);
-            string itemOk = string.Format("OK ({0})", ok);
-            string itemUnmerged = string.Format("Chưa ghép ({0})", unmerged);
-
+            bindingFilter = true;
             filter.BeginUpdate();
             try
             {
                 filter.Items.Clear();
-                filter.Items.Add(itemAll);
-                filter.Items.Add(itemNg);
-                filter.Items.Add(itemOk);
-                filter.Items.Add(itemUnmerged);
+                filter.Items.Add("Vấn đề");
+                if (ng > 0) filter.Items.Add("NG (" + ng + ")");
+                if (review > 0) filter.Items.Add("Cần xem (" + review + ")");
+                if (advancedOpen)
+                {
+                    filter.Items.Add("Tất cả (" + report.Rows.Count + ")");
+                    if (report.MissingIntent?.Rows.Count > 0) filter.Items.Add("Lỗ đối ứng (" + report.MissingIntent.Rows.Count + ")");
+                    if (report.MissingIntent?.Unverified > 0) filter.Items.Add("Chưa xác minh (" + report.MissingIntent.Unverified + ")");
+                }
 
-                // Smart selection:
-                // 1. If there are NG rows, select NG so errors are shown first.
-                // 2. If there are NO NG rows, default to "Tất cả" so all rows (e.g. OK + Chưa ghép) are visible and NEVER empty!
-                if (ng > 0)
-                    filter.SelectedIndex = 1; // NG
-                else
-                    filter.SelectedIndex = 0; // Tất cả
+                if (!SelectFilter(previous)) filter.SelectedIndex = 0;
             }
             finally
             {
                 filter.EndUpdate();
+                bindingFilter = false;
             }
         }
 
-        private void ApplyFilter()
+        private void ApplyFilter(bool refreshPreview = false)
         {
             if (report == null)
             {
@@ -541,17 +756,32 @@ namespace ADDIN.Commands
                 return;
             }
 
-            string selected = Convert.ToString(filter.SelectedItem) ?? "";
-            if (selected.StartsWith("NG"))
-                grid.DataSource = report.Rows.Where(x => x.Status == "NG").ToList();
-            else if (selected.StartsWith("OK"))
-                grid.DataSource = report.Rows.Where(x => x.Status == "OK").ToList();
-            else if (selected.StartsWith("Chưa ghép"))
-                grid.DataSource = report.Rows.Where(x => x.Status == "Chưa ghép").ToList();
-            else
-                grid.DataSource = report.Rows.ToList();
+            string selected = FilterKey();
+            IEnumerable<CheckHoleReportRow> rows = report.Rows;
+            if (string.IsNullOrEmpty(selected) || selected == "Vấn đề")
+                rows = rows.Where(x => x.Status == "NG" || x.MissingIntent?.Verdict == MissingHoleVerdict.REVIEW_REQUIRED);
+            else if (selected == "Lỗ đối ứng") rows = rows.Where(x => x.MissingIntent != null);
+            else if (selected == "Cần xem") rows = rows.Where(x => x.MissingIntent?.Verdict == MissingHoleVerdict.REVIEW_REQUIRED);
+            else if (selected != "Tất cả") rows = rows.Where(x => x.Status == selected);
+            var property = sortProperty == null ? null : typeof(CheckHoleReportRow).GetProperty(sortProperty);
+            if (property == null) rows = rows.OrderBy(x => CheckHoleUiPolicy.Priority(CheckHoleUiPolicy.Verdict(x)));
+            else rows = sortDescending ? rows.OrderByDescending(x => property.GetValue(x, null)) : rows.OrderBy(x => property.GetValue(x, null));
+            var visible = rows.ToList();
+            bool lostFocus = focusedRow != null && !visible.Contains(focusedRow);
+            if (lostFocus) focusedRow = null;
+            grid.DataSource = visible;
+            grid.ColumnHeadersVisible = visible.Count > 0;
+            grid.CurrentCell = null;
+            grid.ClearSelection();
+            if (focusedRow != null)
+            {
+                int index = visible.IndexOf(focusedRow);
+                grid.CurrentCell = grid.Rows[index].Cells["Status"];
+                grid.Rows[index].Selected = true;
+            }
 
             UpdateActions();
+            if (lostFocus && refreshPreview && !busy) PreviewSelectionAction?.Invoke(null);
         }
 
         private List<CheckHoleReportRow> SelectedRows()
@@ -562,15 +792,26 @@ namespace ADDIN.Commands
 
         private void UpdateActions()
         {
+            UpdateReviewActions();
             var rows = SelectedRows();
-            find.Enabled = !busy && rows.Count > 0;
-            selectedMarkers.Enabled = !busy && rows.Any(x => x.CanMark);
-            allMarkers.Enabled = !busy && report != null && report.Rows.Any(x => x.CanMark);
-            export.Enabled = !busy && report != null;
+            find.Enabled = !busy && rows.Any(r => r.ActualCenter != null);
+            selectedMarkers.Enabled = !busy && rows.Any(CanMarkSketch);
+            allMarkers.Enabled = !busy && report != null && report.Rows.Any(CanMarkSketch);
+            removeLegacy.Enabled = !busy && report != null && RemoveLegacyMarkersAction != null;
             connectionGroups.Enabled = !busy && report != null && report.ConnectionCoverage != null;
             partRelations.Enabled = !busy && report != null && report.PartRelations != null;
-            rerun.Enabled = !busy;
-            cancel.Enabled = busy;
+            intentRules.Visible = !busy && IntentDecisionAction != null && CanReviewRule(focusedRow);
+            restoreView.Visible = !busy && restoreViewAvailable;
+            editRule.Visible = advancedOpen && !busy && IntentDecisionAction != null && CanManageSavedRule(focusedRow);
+            rowDetails.Visible = !busy && focusedRow != null;
+            rowDetails.Text = focusedRow == null ? "" : detailOpen ? RowDetails(focusedRow)
+                : string.Join(" → ", new[] { focusedRow.ReferenceComponent, focusedRow.ActualComponent }.Where(x => !string.IsNullOrEmpty(x)));
+            tips.SetToolTip(rowDetails, rowDetails.Text);
+            openMissing.Enabled = !busy && report?.MissingIntent?.Rows.Count > 0;
+            hidePreview.Enabled = !busy;
+            productionHeader.SetBusy(busy);
+            advancedTools.Enabled = !busy;
+            filter.Visible = filter.Items.Count > 1;
             filter.Enabled = !busy;
             diagnostic.Enabled = !busy;
             autoMarkers.Enabled = !busy;
@@ -580,10 +821,156 @@ namespace ADDIN.Commands
             compactCancel.Enabled = busy; details.Enabled = !busy;
         }
 
+        private void SetAdvancedOpen(bool open)
+        {
+            if (advancedOpen == open || updatingAdvancedLayout) return;
+            updatingAdvancedLayout = true;
+            detailLayout.SuspendLayout();
+            advancedTools.SuspendLayout();
+            grid.SuspendLayout();
+            try
+            {
+                advancedOpen = open;
+                advancedTools.Visible = open;
+                productionHeader.SetAdvancedOpen(open);
+                SetAdvancedColumnsVisible(open);
+                string previous = FilterKey();
+                UpdateFilterItems();
+                if (previous != FilterKey()) ApplyFilter(true);
+                else UpdateActions();
+            }
+            finally
+            {
+                grid.ResumeLayout(false);
+                advancedTools.ResumeLayout(false);
+                detailLayout.ResumeLayout(true);
+                updatingAdvancedLayout = false;
+            }
+        }
+
+        private void SetAdvancedColumnsVisible(bool visible)
+        {
+            // Opening the tools changes the presentation of the existing rows.
+            // Leave the data source, selection, vertical scroll and sort intact.
+            foreach (string key in new[] { "DiameterMm", "ReferenceComponent", "ActualComponent", "OffsetMm", "AngleDeg", "Reason", "PositionMm" })
+                grid.Columns[key].Visible = visible;
+        }
+
+        private static bool CanMarkSketch(CheckHoleReportRow row)
+        {
+            var verdict = CheckHoleUiPolicy.Verdict(row);
+            if (verdict != CheckHoleUiVerdict.Ng && verdict != CheckHoleUiVerdict.Review) return false;
+            var evidence = row.MissingIntent?.Evidence;
+            return evidence == null ? row.CanMark : evidence.Entry.Valid && evidence.Exit.Valid && evidence.FiniteDiameter;
+        }
+
+        private static bool CanReviewRule(CheckHoleReportRow row)
+        {
+            return row?.MissingIntent?.Evidence.CanApprove == true
+                && CheckHoleUiPolicy.NeedsUserDecision(CheckHoleUiPolicy.Verdict(row));
+        }
+
+        private static bool CanManageSavedRule(CheckHoleReportRow row)
+        {
+            return row?.MissingIntent?.Evidence.CanApprove == true && !string.IsNullOrEmpty(row.MissingIntent.RuleId);
+        }
+
+        private static string RowDetails(CheckHoleReportRow row)
+        {
+            return string.Join(" → ", new[] { row.ReferenceComponent, row.ActualComponent }.Where(x => !string.IsNullOrEmpty(x)))
+                + Environment.NewLine + row.Reason;
+        }
+
+        private void ActivateRow(int index, bool showDetail)
+        {
+            if (busy || index < 0 || index >= grid.Rows.Count) return;
+            var row = grid.Rows[index].DataBoundItem as CheckHoleReportRow;
+            if (row == null) return;
+            bool newRow = !ReferenceEquals(focusedRow, row);
+            focusedRow = row;
+            detailOpen = showDetail;
+            UpdateActions();
+            if (row.ActualCenter != null && (!showDetail || newRow)) findAction(row);
+            else PreviewSelectionAction?.Invoke(row);
+        }
+
         private void LocateSelected()
         {
             CheckHoleReportRow row = SelectedRows().FirstOrDefault();
             if (!busy && row != null) findAction(row);
+        }
+
+        private string FilterKey()
+        {
+            string text = Convert.ToString(filter.SelectedItem) ?? "";
+            int end = text.LastIndexOf(" (", StringComparison.Ordinal);
+            return end < 0 ? text : text.Substring(0, end);
+        }
+
+        private bool SelectFilter(string key)
+        {
+            for (int i = 0; i < filter.Items.Count; i++)
+            {
+                string label = Convert.ToString(filter.Items[i]);
+                if (label == key || label.StartsWith(key + " (", StringComparison.Ordinal)) { filter.SelectedIndex = i; return true; }
+            }
+            return false;
+        }
+
+        private void CloseIntentEditor()
+        {
+            if (intentEditor != null) { gridHost.Controls.Remove(intentEditor); intentEditor.Dispose(); intentEditor = null; }
+            grid.Visible = true;
+        }
+
+        private void OpenIntentEditor()
+        {
+            if (busy || IntentDecisionAction == null) return;
+            bool review = CanReviewRule(focusedRow);
+            if (!review && (!advancedOpen || !CanManageSavedRule(focusedRow))) return;
+            var selected = SelectedRows();
+            if (selected.Count > 100) return;
+            if (!selected.Contains(focusedRow) || selected.Any(r => review ? !CanReviewRule(r) : !CanManageSavedRule(r)))
+                selected = new List<CheckHoleReportRow> { focusedRow };
+            CloseIntentEditor();
+            var ids = selected.Select(r => r.Id).ToArray();
+            var editor = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown,
+                WrapContents = false, AutoScroll = true, Padding = new Padding(6), BackColor = TaiTheme.Surface };
+            intentEditor = editor;
+            int width = Math.Max(130, gridHost.ClientSize.Width - 30);
+            Action<string> label = value => editor.Controls.Add(new Label { Text = value, AutoSize = true, MaximumSize = new Size(width, 0) });
+            label("Duyệt yêu cầu thiết kế cho " + ids.Length + " vị trí đã chọn · " + report.Configuration);
+            foreach (var row in selected)
+                label(row.ReferenceComponent + " → " + row.ActualComponent + " · Ø" + row.DiameterMm?.ToString("0.###", CultureInfo.InvariantCulture) + " · " + row.PositionMm + " mm"
+                    + (row.MissingIntent.RuleId == null ? "" : " · Quy tắc v" + row.MissingIntent.RuleVersion + ": " + row.MissingIntent.Provenance));
+            var decision = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = width };
+            decision.Items.AddRange(new object[] { "Chưa quyết định", "Part đích bắt buộc có lỗ", "Cho phép lỗ một phía", "Hủy quy tắc đã lưu" });
+            decision.SelectedIndex = 0; editor.Controls.Add(decision);
+            label("Nguồn đã đối chiếu (bản vẽ / yêu cầu + phiên bản)");
+            var source = new TextBox { Width = width, MaxLength = 300 }; editor.Controls.Add(source);
+            label("Lý do áp dụng cho tất cả vị trí đã chọn");
+            var reason = new TextBox { Width = width, MaxLength = 500 }; editor.Controls.Add(reason);
+            var confirm = new CheckBox { Text = "Tôi đã đối chiếu nguồn cho vùng chọn", AutoSize = true, MaximumSize = new Size(width, 0) };
+            editor.Controls.Add(confirm);
+            label("Hiệu lực 1 năm, hoặc đến khi model/vị trí đổi. Quy tắc chỉ lưu cho người dùng Windows này.");
+            var buttons = new FlowLayoutPanel { Width = width, AutoSize = true, WrapContents = true };
+            editor.Controls.Add(buttons);
+            var save = new Button { Enabled = false };
+            var notice = new Label { AutoSize = true, MaximumSize = new Size(width, 0) };
+            AddButton(buttons, save, "Lưu quyết định", () =>
+            {
+                if (!confirm.Checked || decision.SelectedIndex <= 0) return;
+                string result = IntentDecisionAction(ids, (MissingHoleDecision)decision.SelectedIndex, source.Text, reason.Text);
+                if (result.StartsWith("Đã", StringComparison.Ordinal)) { CloseIntentEditor(); footer.Text = result; }
+                else notice.Text = result;
+            });
+            AddButton(buttons, new Button(), "Quay lại", CloseIntentEditor);
+            editor.Controls.Add(notice);
+            Action update = () => save.Enabled = !busy && confirm.Checked && decision.SelectedIndex > 0
+                && !string.IsNullOrWhiteSpace(source.Text) && !string.IsNullOrWhiteSpace(reason.Text);
+            confirm.CheckedChanged += (s, e) => update(); decision.SelectedIndexChanged += (s, e) => update();
+            source.TextChanged += (s, e) => update(); reason.TextChanged += (s, e) => update();
+            grid.Visible = false; gridHost.Controls.Add(editor); editor.BringToFront();
         }
 
         // CG1 diagnostic-only. Display does not select Master, change any

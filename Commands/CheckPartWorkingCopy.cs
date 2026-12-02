@@ -14,7 +14,10 @@ namespace ADDIN.Commands
     {
         private static readonly Dictionary<string, string> ownedPaths =
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<string, CheckPartWorkingCopy> ownedCopies =
+            new Dictionary<string, CheckPartWorkingCopy>(StringComparer.OrdinalIgnoreCase);
         private readonly ICheckPartCopyHost host;
+        private readonly bool useSavedAssemblyReferences;
         private ICheckPartCopyDocument document;
         private string directory;
         private string workingPath;
@@ -22,19 +25,51 @@ namespace ADDIN.Commands
         private readonly Dictionary<string, string> sourceHashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private readonly List<string> copyPaths = new List<string>();
         private bool disposed;
+        private bool disposeRequested;
+        private bool allReferencesResolvedDirectly = true;
+        private int liveSiblings;
+        private CheckPartWorkingCopy preparedOwner;
 
-        private CheckPartWorkingCopy(ICheckPartCopyHost host, string sourcePath)
-        { this.host = host; SourcePath = Path.GetFullPath(sourcePath); }
+        private CheckPartWorkingCopy(ICheckPartCopyHost host, string sourcePath, bool useSavedAssemblyReferences)
+        {
+            this.host = host;
+            this.useSavedAssemblyReferences = useSavedAssemblyReferences;
+            SourcePath = Path.GetFullPath(sourcePath);
+        }
 
         public string SourcePath { get; private set; }
         public ModelDoc2 Model { get { return document == null ? null : document.Model; } }
 
-        public static CheckPartWorkingCopy Open(ISldWorks app, string sourcePath, string configuration)
-        { return Open(new SolidWorksCheckPartCopyHost(app), sourcePath, configuration); }
+        public static CheckPartWorkingCopy Open(ISldWorks app, string sourcePath, string configuration,
+            bool useSavedAssemblyReferences = false)
+        { return Open(new SolidWorksCheckPartCopyHost(app), sourcePath, configuration, useSavedAssemblyReferences); }
 
-        internal static CheckPartWorkingCopy Open(ICheckPartCopyHost host, string sourcePath, string configuration)
+        internal static CheckPartWorkingCopy Open(ICheckPartCopyHost host, string sourcePath, string configuration,
+            bool useSavedAssemblyReferences = false)
+        { return Open(host, sourcePath, configuration, null, useSavedAssemblyReferences); }
+
+        internal static CheckPartWorkingCopy OpenSavedConfiguration(ModelDoc2 existing, string configuration)
         {
-            var copy = new CheckPartWorkingCopy(host, sourcePath);
+            RequireWorkingCopy(existing);
+            CheckPartWorkingCopy owner;
+            lock (ownedPaths)
+                if (!ownedCopies.TryGetValue(Path.GetFullPath(existing.GetPathName()), out owner))
+                    throw new InvalidOperationException("Khong tim duoc ban sao tam dang kiem tra.");
+            return OpenSibling(owner, configuration);
+        }
+
+        internal static CheckPartWorkingCopy OpenSibling(CheckPartWorkingCopy owner, string configuration)
+        {
+            if (owner == null || owner.disposed || owner.disposeRequested)
+                throw new InvalidOperationException("Ban sao tam da dong; khong mo them cau hinh.");
+            owner.ValidateSource();
+            return Open(owner.host, owner.SourcePath, configuration, owner, owner.useSavedAssemblyReferences);
+        }
+
+        private static CheckPartWorkingCopy Open(ICheckPartCopyHost host, string sourcePath, string configuration,
+            CheckPartWorkingCopy prepared, bool useSavedAssemblyReferences)
+        {
+            var copy = new CheckPartWorkingCopy(host, sourcePath, useSavedAssemblyReferences);
             try
             {
                 if (!string.Equals(Path.GetExtension(copy.SourcePath), ".SLDPRT", StringComparison.OrdinalIgnoreCase)
@@ -49,7 +84,7 @@ namespace ADDIN.Commands
                 // Copy the dependency graph before opening any model. In-context
                 // assemblies and derived parts must also refer only to our copies.
                 bool hasModelReferences = false;
-                Array dependencies = host.Dependencies(copy.SourcePath) as Array;
+                Array dependencies = prepared == null ? host.Dependencies(copy.SourcePath) as Array : null;
                 if (dependencies != null) foreach (object item in dependencies)
                 {
                     string dependency = Convert.ToString(item);
@@ -64,12 +99,27 @@ namespace ADDIN.Commands
                 copy.directory = Path.Combine(Path.GetTempPath(), "ADDIN_Check", id);
                 Directory.CreateDirectory(copy.directory);
                 copy.workingPath = Path.Combine(copy.directory, "CHECK_" + id + ".SLDPRT");
-                File.Copy(copy.SourcePath, copy.workingPath, false);
+                string inputPath = prepared == null ? copy.SourcePath : prepared.workingPath;
+                File.Copy(inputPath, copy.workingPath, false);
                 copy.copyPaths.Add(copy.workingPath);
-                copy.sourceHash = HashFile(copy.workingPath);
-                if (!string.Equals(copy.sourceHash, HashFile(copy.SourcePath), StringComparison.Ordinal))
+                string copiedHash = HashFile(copy.workingPath);
+                if (!string.Equals(copiedHash, HashFile(inputPath), StringComparison.Ordinal))
                     throw new InvalidOperationException("File part thay doi trong khi tao ban sao; can kiem tra lai.");
-                copy.sourceHashes.Add(copy.SourcePath, copy.sourceHash);
+                if (prepared == null)
+                {
+                    copy.sourceHash = copiedHash;
+                    copy.sourceHashes.Add(copy.SourcePath, copy.sourceHash);
+                }
+                else
+                {
+                    // Clone the already isolated file byte-for-byte. Both saved
+                    // configurations retain the exact same protected references.
+                    // Keep the owner graph alive until the sibling is closed.
+                    copy.sourceHash = prepared.sourceHash;
+                    foreach (var entry in prepared.sourceHashes) copy.sourceHashes.Add(entry.Key, entry.Value);
+                    copy.preparedOwner = prepared;
+                    prepared.liveSiblings++;
+                }
                 if (hasModelReferences) copy.PrepareReferences();
                 File.SetAttributes(copy.workingPath, File.GetAttributes(copy.workingPath) | FileAttributes.ReadOnly);
 
@@ -91,7 +141,11 @@ namespace ADDIN.Commands
                     if (!string.IsNullOrWhiteSpace(configuration)
                         && !string.Equals(copy.document.Configuration, configuration, StringComparison.OrdinalIgnoreCase))
                         throw new InvalidOperationException("Khong mo duoc configuration yeu cau tren ban sao: " + configuration);
-                    lock (ownedPaths) ownedPaths.Add(copy.workingPath, copy.SourcePath);
+                    lock (ownedPaths)
+                    {
+                        ownedPaths.Add(copy.workingPath, copy.SourcePath);
+                        ownedCopies.Add(copy.workingPath, copy);
+                    }
                 }
                 finally
                 {
@@ -116,10 +170,16 @@ namespace ADDIN.Commands
             {
                 if (!string.Equals(entry.Value, HashFile(entry.Key), StringComparison.Ordinal))
                     throw new InvalidOperationException("Model tham chieu goc thay doi trong luc CHECK: " + entry.Key);
-                ICheckPartCopyDocument reference = host.FindOpen(entry.Key);
+                ICheckPartCopyDocument reference = UsesSavedAssembly(entry.Key) ? null : host.FindOpen(entry.Key);
                 if (reference != null && reference.Dirty)
                     throw new InvalidOperationException("Model tham chieu goc co thay doi chua luu: " + entry.Key);
             }
+        }
+
+        private bool UsesSavedAssembly(string path)
+        {
+            return useSavedAssemblyReferences
+                && string.Equals(Path.GetExtension(path), ".SLDASM", StringComparison.OrdinalIgnoreCase);
         }
 
         private sealed class ReferenceNode
@@ -144,7 +204,9 @@ namespace ADDIN.Commands
             while (pending.Count > 0)
             {
                 ReferenceNode node = pending.Dequeue();
-                Array values = host.Dependencies(node.Source) as Array;
+                // Read the saved assembly's links from its unopened copy so
+                // the user's open assembly cannot supply in-memory references.
+                Array values = host.Dependencies(UsesSavedAssembly(node.Source) ? node.Copy : node.Source) as Array;
                 if (values == null) continue;
                 // GetDocumentDependencies2 returns filename/full-path pairs.
                 for (int i = 1; i < values.Length; i += 2)
@@ -154,6 +216,7 @@ namespace ADDIN.Commands
                     string resolved = File.Exists(saved) ? Path.GetFullPath(saved) : null;
                     if (resolved == null)
                     {
+                        allReferencesResolvedDirectly = false;
                         string local = Path.Combine(Path.GetDirectoryName(node.Source), Path.GetFileName(saved));
                         string besideRoot = Path.Combine(Path.GetDirectoryName(SourcePath), Path.GetFileName(saved));
                         if (File.Exists(local)) resolved = Path.GetFullPath(local);
@@ -180,7 +243,7 @@ namespace ADDIN.Commands
                     if (!nodes.TryGetValue(resolved, out target))
                     {
                         if (nodes.Count >= 512) throw new InvalidOperationException("Qua nhieu model tham chieu de kiem tra part doc lap.");
-                        ICheckPartCopyDocument opened = host.FindOpen(resolved);
+                        ICheckPartCopyDocument opened = UsesSavedAssembly(resolved) ? null : host.FindOpen(resolved);
                         if (opened != null && opened.Dirty)
                             throw new InvalidOperationException("Model tham chieu co thay doi chua luu: " + resolved);
                         target = new ReferenceNode { Source = resolved,
@@ -246,12 +309,80 @@ namespace ADDIN.Commands
             using (var hash = SHA256.Create()) return BitConverter.ToString(hash.ComputeHash(stream));
         }
 
+        // Share only the read-only files between the two passes of a combined
+        // check. URA can change its open model, so KEGAKI opens a fresh model.
+        internal sealed class ReuseScope : IDisposable
+        {
+            private const long MaxBytes = 256L * 1024 * 1024;
+            private const int MaxCopies = 64;
+            private readonly Dictionary<string, CheckPartWorkingCopy> copies =
+                new Dictionary<string, CheckPartWorkingCopy>(StringComparer.OrdinalIgnoreCase);
+            private long retainedBytes;
+
+            internal bool TryRetain(CheckPartWorkingCopy copy)
+            {
+                if (!copy.allReferencesResolvedDirectly || copy.sourceHashes.Count < 2
+                    || copies.Count >= MaxCopies || copies.ContainsKey(copy.SourcePath)) return false;
+                try
+                {
+                    long bytes = 0;
+                    foreach (string path in copy.copyPaths) bytes += new FileInfo(path).Length;
+                    if (bytes > MaxBytes - retainedBytes) return false;
+                    copy.host.Close(copy.document.Title);
+                    foreach (string path in copy.copyPaths)
+                        if (copy.host.FindOpen(path) != null) return false;
+                    copy.document = null;
+                    copies.Add(copy.SourcePath, copy);
+                    retainedBytes += bytes;
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    Debug.WriteLine("[CHECK COPY] Could not retain isolated references: " + ex.Message);
+                    return false;
+                }
+            }
+
+            internal CheckPartWorkingCopy Open(ISldWorks app, string path, string configuration)
+            {
+                string key = Path.GetFullPath(path);
+                CheckPartWorkingCopy prepared;
+                if (copies.TryGetValue(key, out prepared))
+                {
+                    copies.Remove(key);
+                    try
+                    {
+                        CheckPartWorkingCopy copy = OpenSibling(prepared, configuration);
+                        Debug.WriteLine("[CHECK COPY] Reused isolated references: " + key);
+                        return copy;
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.WriteLine("[CHECK COPY] Preparing fresh references: " + ex.Message);
+                    }
+                    finally { prepared.Dispose(); }
+                }
+                return CheckPartWorkingCopy.Open(app, path, configuration, useSavedAssemblyReferences: true);
+            }
+
+            public void Dispose()
+            {
+                foreach (CheckPartWorkingCopy copy in copies.Values) copy.Dispose();
+                copies.Clear();
+            }
+        }
+
         public void Dispose()
         {
             if (disposed) return;
+            if (liveSiblings > 0) { disposeRequested = true; return; }
             disposed = true;
             if (!string.IsNullOrWhiteSpace(workingPath))
-                lock (ownedPaths) ownedPaths.Remove(workingPath);
+                lock (ownedPaths)
+                {
+                    ownedPaths.Remove(workingPath);
+                    ownedCopies.Remove(workingPath);
+                }
             try
             {
                 // A failed OpenDoc can return another document. Never close it.
@@ -281,6 +412,13 @@ namespace ADDIN.Commands
                 if (!string.IsNullOrWhiteSpace(directory)) Directory.Delete(directory, false);
             }
             catch (Exception ex) { Debug.WriteLine("[CHECK COPY] Cleanup: " + ex.Message); }
+            if (preparedOwner != null)
+            {
+                CheckPartWorkingCopy owner = preparedOwner;
+                preparedOwner = null;
+                owner.liveSiblings--;
+                if (owner.disposeRequested) owner.Dispose();
+            }
         }
     }
 

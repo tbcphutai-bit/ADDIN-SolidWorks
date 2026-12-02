@@ -16,6 +16,39 @@ namespace ADDIN.Commands.AutoFrameJoint
     {
         // Parse only explicit field prefixes from the already-computed report.
         // Never repeat B-rep analysis simply to display PMP summary.
+        private static string FriendlyResult(bool success,string technical,bool applying)
+        {
+            string value=technical??String.Empty;
+            if(success)
+            {
+                var cover=System.Text.RegularExpressions.Regex.Match(value,@"Frame(?: ngắn)?\s+([AB])\s+che",System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                string coverText=cover.Success?" Frame "+cover.Groups[1].Value.ToUpperInvariant()+" che; khe hở nhỏ nhất 0,10 mm.":" Khe hở nhỏ nhất 0,10 mm.";
+                string message=applying?"Đã tạo vết cắt theo hình xem trước. Các chi tiết chưa được lưu.":
+                    "Đã tạo xem trước."+coverText+" Kiểm tra vết cắt; nhấn dấu tích để áp dụng hoặc dấu X để hủy.";
+                if(!applying&&(value.IndexOf("Mép hở",StringComparison.OrdinalIgnoreCase)>=0||value.IndexOf("còn hở",StringComparison.OrdinalIgnoreCase)>=0||
+                    value.IndexOf("chưa đo",StringComparison.OrdinalIgnoreCase)>=0))
+                    message+=" Có mép chưa được xác nhận che kín; hãy kiểm tra vùng giao.";
+                return message;
+            }
+            if(applying&&(value.IndexOf("ROLLBACK_UNVERIFIED",StringComparison.OrdinalIgnoreCase)>=0||value.IndexOf("chưa xác minh hoàn tác",StringComparison.OrdinalIgnoreCase)>=0))
+                return "Cắt chưa hoàn tất và chưa xác nhận khôi phục được chi tiết. Không lưu thay đổi; hãy kiểm tra và hoàn tác trước khi tiếp tục.";
+            if(value.IndexOf("equal",StringComparison.OrdinalIgnoreCase)>=0||value.IndexOf("bằng nhau",StringComparison.OrdinalIgnoreCase)>=0)
+                return "Hai Frame có chiều dài bằng nhau. Chọn bên che ở mục Bên che khi hai Frame bằng nhau, rồi nhấn Xem trước vết cắt.";
+            if(value.IndexOf("PREVIEW_REQUIRED",StringComparison.OrdinalIgnoreCase)>=0||value.IndexOf("cần Preview",StringComparison.OrdinalIgnoreCase)>=0||
+                value.IndexOf("Preview trước",StringComparison.OrdinalIgnoreCase)>=0)
+                return "Hãy nhấn Xem trước vết cắt và kiểm tra kết quả trước khi nhấn dấu tích để áp dụng.";
+            if(value.IndexOf("PREVIEW_STALE",StringComparison.OrdinalIgnoreCase)>=0||value.IndexOf("source changed",StringComparison.OrdinalIgnoreCase)>=0||
+                value.IndexOf("nguồn đã",StringComparison.OrdinalIgnoreCase)>=0)
+                return "Hình học hoặc lựa chọn đã thay đổi. Nhấn Xem trước vết cắt để kiểm tra lại.";
+            if(value.IndexOf("bận",StringComparison.OrdinalIgnoreCase)>=0||value.IndexOf("busy",StringComparison.OrdinalIgnoreCase)>=0||
+                value.IndexOf("cleanup",StringComparison.OrdinalIgnoreCase)>=0)
+                return "Lệnh đang xử lý. Hãy chờ xong rồi thử lại.";
+            if(!applying&&(value.IndexOf("UNVERIFIED",StringComparison.OrdinalIgnoreCase)>=0||value.IndexOf("UNSUPPORTED",StringComparison.OrdinalIgnoreCase)>=0))
+                return "Chưa xác định được vết cắt phù hợp cho cặp Frame này. Hãy kiểm tra lại vị trí giao; chi tiết chưa được cắt.";
+            return applying?"Chưa hoàn tất cắt. Hãy giữ phiên hiện tại và kiểm tra log Auto Frame Joint.":
+                "Chưa tạo được hình xem trước. Hãy chọn lại hai Frame và thử lại; thông tin lỗi đã được ghi vào log.";
+        }
+
         private static string ReportField(string report, string prefix)
         {
             if (String.IsNullOrEmpty(report)) return String.Empty;
@@ -32,6 +65,7 @@ namespace ADDIN.Commands.AutoFrameJoint
 
         private static AutoFrameJointSelectionPage activePage;
         private static bool opening;
+        internal static bool IsCommandActive => opening || (activePage != null && activePage.IsCommandActive);
 
         public static void Open(ISldWorks app)
         {
@@ -70,8 +104,8 @@ namespace ADDIN.Commands.AutoFrameJoint
                 }
                 sessionStarted = true;
 
-                AutoFrameJointSelectionPage page =
-                    new AutoFrameJointSelectionPage(
+                AutoFrameJointSelectionPage page = null;
+                page = new AutoFrameJointSelectionPage(
                         app,
                         (frameA, frameB) =>
                         {
@@ -133,7 +167,8 @@ namespace ADDIN.Commands.AutoFrameJoint
                             Trace.WriteLine("[AFJ-R52] stage=ENTRY_PREVIEW_END token=" + pageToken.ToString("N") + " success=" + ok + " status=" + status);
                             Trace.WriteLine("[AFJ-CUT-CANDIDATE] " +
                                 (ok ? "SHOW " : "ERROR ") + status);
-                            return status;
+                            page.RecordPreviewOutcome(ok);
+                            return FriendlyResult(ok,status,false);
                         },
                         () =>
                         {
@@ -169,6 +204,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                                 Trace.WriteLine("[AFJ-APPLY-PERF] phase=session_apply ms=" + applyTimer.ElapsedMilliseconds);
                             }
                             Trace.WriteLine("[AFJ-APPLY] ENTRY success=" + applied + " " + status);
+                            status=FriendlyResult(applied,status,true);
                             bool notify = !applied;
                             if (notify)
                             {
@@ -203,6 +239,19 @@ namespace ADDIN.Commands.AutoFrameJoint
                                 }
                             }
                             return status;
+                        },
+                        choice =>
+                        {
+                            string status;bool ok=manager.TrySetEqualLengthCover(pageToken,choice,out status);
+                            Trace.WriteLine("[AFJ-R77] ENTRY_COVER_POLICY choice="+choice+" success="+ok+" "+status);
+                            return ok?null:FriendlyResult(false,status,false);
+                        },
+                        () =>
+                        {
+                            string status;
+                            bool cleared = manager.TryClear(pageToken, out status);
+                            Trace.WriteLine("[AFJ-R52] SELECTION_PREVIEW_HIDE success=" + cleared + " " + status);
+                            return cleared ? null : "Lựa chọn đã đổi. Chưa ẩn được bản xem trước cũ. Đóng Auto Frame Joint rồi mở lại.";
                         });
 
                 activePage = page;

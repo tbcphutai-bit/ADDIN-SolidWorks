@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Windows.Forms;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -98,8 +98,7 @@ namespace ADDIN.Commands
                     int tableType = bomFeature.TableType;
                     if (tableType == (int)swBomType_e.swBomType_TopLevelOnly)
                         return BomCommandContext.Unit;
-                    if (tableType == (int)swBomType_e.swBomType_PartsOnly ||
-                        tableType == (int)swBomType_e.swBomType_Indented)
+                    if (tableType == (int)swBomType_e.swBomType_PartsOnly)
                         return BomCommandContext.Detail;
                 }
             }
@@ -107,6 +106,10 @@ namespace ADDIN.Commands
             {
                 Debug.WriteLine("[BOM LOAD] cannot read BOM table type: " + ex.Message);
             }
+
+            // If the table contains any unit assembly row, treat as Unit BOM context.
+            if (TableContainsUnitRows(table))
+                return BomCommandContext.Unit;
 
             // A non-BOM/custom table is treated as a detail list. This keeps the
             // component checks available while reserving XEP UNIT for a top-level BOM.
@@ -213,10 +216,16 @@ namespace ADDIN.Commands
             int materialCol = FindColumnIndex(swTable, "材質");
             int thicknessCol = FindColumnIndex(swTable, "板厚");
             int gobanCol = FindColumnIndex(swTable, "合番");
+            if (gobanCol < 0)
+                gobanCol = FindColumnIndex(swTable, "台番");
             int qtyCol = FindColumnIndex(swTable, "数量");
             int fileNameCol = FindColumnIndex(swTable, "部品ﾌｧｲﾙ名");
             if (fileNameCol < 0)
                 fileNameCol = FindColumnIndex(swTable, "部品ファイル名");
+            if (fileNameCol < 0)
+                fileNameCol = FindColumnIndex(swTable, "ファイル名");
+            if (fileNameCol < 0)
+                fileNameCol = FindColumnIndex(swTable, "ﾌｧｲﾙ名");
 
             List<string> bomAssemblyPathsToScan = new List<string>();
             List<string> searchDirectories = GetAssemblySearchDirectories(swTable);
@@ -230,12 +239,23 @@ namespace ADDIN.Commands
                     break;
                 string fileName = GetCellText(swTable, r, fileNameCol);
                 string bomBuhinNo = GetCellText(swTable, r, buhinNoCol);
+                string goban = GetCellText(swTable, r, gobanCol);
+
+                // Khi load BOM UNIT: bỏ những file nào thuộc component ra, chỉ load unit
+                if (activeBomContext == BomCommandContext.Unit)
+                {
+                    if (IsComponentOrNonUnitRow(swTable, r, fileName, goban, searchDirectories))
+                    {
+                        Debug.WriteLine("[BOM LOAD] Skip component row in Unit BOM: row=" + r + ", file=" + fileName + ", goban=" + goban);
+                        continue;
+                    }
+                }
 
                 int rowIndex = gridBom.Rows.Add(
                     false,
                     bomBuhinNo,
                     activeBomContext == BomCommandContext.Unit
-                        ? GetCellText(swTable, r, gobanCol)
+                        ? goban
                         : GetCellText(swTable, r, materialCol),
                     activeBomContext == BomCommandContext.Unit
                         ? ""
@@ -250,7 +270,7 @@ namespace ADDIN.Commands
                 {
                     ItemNumber = GetCellText(swTable, r, itemNoCol),
                     PartNumber = bomBuhinNo,
-                    Goban = GetCellText(swTable, r, gobanCol),
+                    Goban = goban,
                     Quantity = GetCellText(swTable, r, qtyCol)
                 };
 
@@ -274,8 +294,15 @@ namespace ADDIN.Commands
                     && string.IsNullOrWhiteSpace(Convert.ToString(gridBom.Rows[rowIndex].Cells[2].Value)))
                 {
                     string componentGoban = GetComponentCustomProperty(rowComponents, "合番");
+                    if (string.IsNullOrWhiteSpace(componentGoban))
+                        componentGoban = GetComponentCustomProperty(rowComponents, "台番");
                     if (!string.IsNullOrWhiteSpace(componentGoban))
+                    {
                         gridBom.Rows[rowIndex].Cells[2].Value = componentGoban;
+                        BomNumberValues tagVals = gridBom.Rows[rowIndex].Cells[1].Tag as BomNumberValues;
+                        if (tagVals != null)
+                            tagVals.Goban = componentGoban;
+                    }
                 }
 
                 // Only BOM UNIT needs recursive assembly enrichment. A detail BOM
@@ -284,6 +311,22 @@ namespace ADDIN.Commands
                     continue;
 
                 string assemblyPath = FindAssemblyPathByFileName(fileName, searchDirectories);
+                if (!IsAssemblyPath(assemblyPath) && rowComponents != null)
+                {
+                    foreach (object item in rowComponents)
+                    {
+                        Component2 comp = item as Component2;
+                        if (comp == null) continue;
+                        string path = "";
+                        try { path = comp.GetPathName(); } catch { }
+                        if (IsAssemblyPath(path))
+                        {
+                            assemblyPath = path;
+                            break;
+                        }
+                    }
+                }
+
                 if (!IsAssemblyPath(assemblyPath))
                     continue;
 
@@ -368,20 +411,29 @@ namespace ADDIN.Commands
                     + ", error=" + ex.Message);
             }
 
-            string fallbackPartPath = GetBomRowPartPath(bomTable, tableRow);
+            string fallbackPath = GetBomRowModelPath(bomTable, tableRow);
             string fallbackSource = "model path";
-            if (string.IsNullOrWhiteSpace(fallbackPartPath))
+            if (string.IsNullOrWhiteSpace(fallbackPath))
             {
-                fallbackPartPath = FindPartPathByFileName(fileName, searchDirectories);
+                if (activeBomContext == BomCommandContext.Unit)
+                {
+                    fallbackPath = FindAssemblyPathByFileName(fileName, searchDirectories);
+                    if (string.IsNullOrWhiteSpace(fallbackPath))
+                        fallbackPath = FindPartPathByFileName(fileName, searchDirectories);
+                }
+                else
+                {
+                    fallbackPath = FindPartPathByFileName(fileName, searchDirectories);
+                }
                 fallbackSource = "file name";
             }
 
-            if (!string.IsNullOrWhiteSpace(fallbackPartPath))
+            if (!string.IsNullOrWhiteSpace(fallbackPath))
             {
-                gridBom.Rows[gridRow].Tag = fallbackPartPath;
+                gridBom.Rows[gridRow].Tag = fallbackPath;
                 Debug.WriteLine(
                     "[BOM LOAD] use " + fallbackSource + " fallback row=" + tableRow
-                    + ", path=" + fallbackPartPath);
+                    + ", path=" + fallbackPath);
             }
             else
             {
@@ -390,6 +442,41 @@ namespace ADDIN.Commands
             }
 
             return null;
+        }
+
+        private string GetBomRowModelPath(
+            IBomTableAnnotation bomTable,
+            int tableRow)
+        {
+            try
+            {
+                string itemNumber;
+                string partNumber;
+                Array paths = bomTable.GetModelPathNames(
+                    tableRow,
+                    out itemNumber,
+                    out partNumber) as Array;
+
+                if (paths == null)
+                    return "";
+
+                foreach (object pathObject in paths)
+                {
+                    string path = Convert.ToString(pathObject ?? "");
+                    if (IsAssemblyPath(path) || IsPartPath(path))
+                    {
+                        return path;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine(
+                    "[BOM LOAD] GetModelPathNames failed row=" + tableRow
+                    + ", error=" + ex.Message);
+            }
+
+            return "";
         }
 
         private string GetBomRowPartPath(
@@ -577,6 +664,166 @@ namespace ADDIN.Commands
 
             string name = Path.GetFileNameWithoutExtension(path) ?? "";
             return name.IndexOf("-02-", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        public bool TableContainsUnitRows(ITableAnnotation table)
+        {
+            if (table == null || table.RowCount <= 1)
+                return false;
+
+            int fileNameCol = FindColumnIndex(table, "部品ﾌｧｲﾙ名");
+            if (fileNameCol < 0)
+                fileNameCol = FindColumnIndex(table, "部品ファイル名");
+            if (fileNameCol < 0)
+                fileNameCol = FindColumnIndex(table, "ファイル名");
+            if (fileNameCol < 0)
+                fileNameCol = FindColumnIndex(table, "ﾌｧｲﾙ名");
+
+            int gobanCol = FindColumnIndex(table, "合番");
+            if (gobanCol < 0)
+                gobanCol = FindColumnIndex(table, "台番");
+
+            List<string> searchDirectories = GetAssemblySearchDirectories(table);
+
+            for (int r = 1; r < table.RowCount; r++)
+            {
+                string fileName = GetCellText(table, r, fileNameCol);
+                string goban = GetCellText(table, r, gobanCol);
+
+                if (IsUnitRow(table, r, fileName, goban, searchDirectories))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private bool IsUnitRow(
+            ITableAnnotation table,
+            int tableRow,
+            string fileName,
+            string goban,
+            List<string> searchDirectories)
+        {
+            return !IsComponentOrNonUnitRow(table, tableRow, fileName, goban, searchDirectories);
+        }
+
+        private bool IsComponentOrNonUnitRow(
+            ITableAnnotation table,
+            int tableRow,
+            string fileName,
+            string goban,
+            List<string> searchDirectories)
+        {
+            string cleanName = (fileName ?? "").Trim();
+
+            // 1. Check Goban / Daiban note: Single part delivery (単品搬入) is definitively a component
+            if (!string.IsNullOrWhiteSpace(goban) && goban.IndexOf("単品", StringComparison.OrdinalIgnoreCase) >= 0)
+                return true;
+
+            // 2. Check naming convention: -04- is always a Part / Component
+            if (cleanName.IndexOf("-04-", StringComparison.OrdinalIgnoreCase) >= 0)
+                return true;
+
+            // 3. Check explicit Part extension
+            if (cleanName.EndsWith(".SLDPRT", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            // 4. Check naming convention: -02- and -03- are Units / Sub-assemblies
+            if (cleanName.IndexOf("-02-", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                cleanName.IndexOf("-03-", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return false;
+            }
+
+            // 5. Check explicit Assembly extension
+            if (cleanName.EndsWith(".SLDASM", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            // 6. Check files on disk via search directories
+            if (!string.IsNullOrWhiteSpace(cleanName))
+            {
+                string assemblyPath = FindAssemblyPathByFileName(cleanName, searchDirectories);
+                if (IsAssemblyPath(assemblyPath))
+                    return false;
+
+                string partPath = FindPartPathByFileName(cleanName, searchDirectories);
+                if (IsPartPath(partPath))
+                    return true;
+            }
+
+            // 7. Check SolidWorks BOM Component API
+            IBomTableAnnotation bomTable = table as IBomTableAnnotation;
+            if (bomTable != null)
+            {
+                try
+                {
+                    object[] comps = bomTable.GetComponents2(tableRow, "") as object[];
+                    if (comps != null && comps.Length > 0)
+                    {
+                        bool anyAssembly = false;
+                        bool anyPart = false;
+                        foreach (object item in comps)
+                        {
+                            Component2 comp = item as Component2;
+                            if (comp == null) continue;
+                            string path = "";
+                            try { path = comp.GetPathName(); } catch { }
+                            if (IsAssemblyPath(path))
+                                anyAssembly = true;
+                            else if (IsPartPath(path))
+                                anyPart = true;
+                            else
+                            {
+                                ModelDoc2 model = null;
+                                try { model = comp.GetModelDoc2() as ModelDoc2; } catch { }
+                                if (model is AssemblyDoc)
+                                    anyAssembly = true;
+                                else if (model is PartDoc)
+                                    anyPart = true;
+                            }
+                        }
+
+                        if (anyAssembly)
+                            return false;
+                        if (anyPart)
+                            return true;
+                    }
+                }
+                catch
+                {
+                }
+
+                try
+                {
+                    string itemNumber, partNumber;
+                    Array paths = bomTable.GetModelPathNames(tableRow, out itemNumber, out partNumber) as Array;
+                    if (paths != null && paths.Length > 0)
+                    {
+                        bool anyAssembly = false;
+                        bool anyPart = false;
+                        foreach (object p in paths)
+                        {
+                            string path = Convert.ToString(p ?? "");
+                            if (IsAssemblyPath(path))
+                                anyAssembly = true;
+                            else if (IsPartPath(path))
+                                anyPart = true;
+                        }
+
+                        if (anyAssembly)
+                            return false;
+                        if (anyPart)
+                            return true;
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            // In Unit BOM context, if it cannot be identified as an assembly/unit,
+            // exclude non-unit / component.
+            return true;
         }
 
         private void AddUniquePath(List<string> paths, string path)
@@ -1428,8 +1675,16 @@ namespace ADDIN.Commands
             return text.Trim();
         }
 
+        public void ClearCache()
+        {
+            componentPropertyCache.Clear();
+            assemblyPathCache.Clear();
+        }
+
         public void ClearBomGrid(DataGridView gridBom)
         {
+            CloseSilentlyOpenedDocuments();
+            ClearCache();
             if (gridBom == null)
                 return;
 

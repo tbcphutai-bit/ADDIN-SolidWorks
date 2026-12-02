@@ -2342,7 +2342,6 @@ namespace ADDIN
             this.btnRepair3DSpline.Text = "REPAIR 3D\r\nSPLINE";
             this.btnRepair3DSpline.TextImageRelation = System.Windows.Forms.TextImageRelation.ImageBeforeText;
             this.btnRepair3DSpline.UseVisualStyleBackColor = false;
-            this.btnRepair3DSpline.Click += new System.EventHandler(this.btnRepair3DSpline_Click);
             // 
             // btnEdgeToEqualSpline
             // 
@@ -2371,7 +2370,6 @@ namespace ADDIN
             this.btnEdgeToEqualSpline.Text = "AUTO\r\nSPLINE";
             this.btnEdgeToEqualSpline.TextImageRelation = System.Windows.Forms.TextImageRelation.ImageBeforeText;
             this.btnEdgeToEqualSpline.UseVisualStyleBackColor = false;
-            this.btnEdgeToEqualSpline.Click += new System.EventHandler(this.btnEdgeToEqualSpline_Click);
             // 
             // btnMirrorPart
             // 

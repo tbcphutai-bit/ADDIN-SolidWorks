@@ -16,6 +16,8 @@ namespace ADDIN
         private bool makeHoleActionsOnly;
         private readonly Dictionary<Control, bool> makeHoleTaskPaneLocks = new Dictionary<Control, bool>();
         private bool makeHolePatternQueued, makeHolePatternPosted, makeHoleWaitingForWizardClose;
+        private bool makeHoleStartingNativePattern, makeHoleNativePatternActive, makeHoleNativePatternCanceled, makeHoleNativeResetPending;
+        private bool makeHoleWizardCanceled;
         private ModelDoc2 pendingMakeHoleModel, pendingMakeHolePart;
         private Component2 pendingMakeHoleComponent;
         private string pendingMakeHoleConfiguration;
@@ -24,6 +26,7 @@ namespace ADDIN
 
         private void ShowNativeMakeHolePage()
         {
+            if (makeHoleNativePatternActive || makeHoleNativeResetPending) return;
             try
             {
                 if (swApp == null) throw new InvalidOperationException("Chưa kết nối SOLIDWORKS.");
@@ -68,7 +71,8 @@ namespace ADDIN
                         }
                     },
                     work => BeginInvoke((Action)(() => { if (!IsDisposed && !Disposing && !solidWorksClosing) work(); })),
-                    UpdateNativeMakeHole, ResetNativeMakeHole, SetMakeHoleUpdateButtonState);
+                    UpdateNativeMakeHole, ResetNativeMakeHole, SetMakeHoleUpdateButtonState)
+                { RunCompletion = CompleteAddinCommand };
                 nativeMakeHolePage.Show();
                 if (nativeMakeHolePage != null && nativeMakeHolePage.IsOpen)
                 {
@@ -135,17 +139,16 @@ namespace ADDIN
         private void ResetMakeHolePendingWork()
         {
             if (solidWorksClosing || swApp == null || IsDisposed || Disposing) return;
-            bool cancelHoleWizard = false;
+            bool cancelNativeMakeHole = false;
             try
             {
-                // Cancel only a Hole Wizard launched by this captured Make Hole
-                // continuation, in the same document/part/configuration.
-                if (nativeMakeHolePage == null && makeHoleWaitingForWizardClose &&
-                    makeHoleCommand != null && makeHoleCommand.HasPendingHybridPattern && PendingMakeHoleContextMatches())
+                // Cancel only a native step started by this Make Hole workflow.
+                if (nativeMakeHolePage == null && (makeHoleWaitingForWizardClose || makeHoleNativePatternActive) &&
+                    makeHoleCommand != null && PendingMakeHoleContextMatches())
                 {
                     int command; string title; bool uiActive;
                     swApp.GetRunningCommandInfo(out command, out title, out uiActive);
-                    cancelHoleWizard = uiActive && command == 39;
+                    cancelNativeMakeHole = uiActive && (makeHoleNativePatternActive ? command == 362 : command == 39);
                 }
             }
             catch (System.Runtime.InteropServices.COMException ex) { System.Diagnostics.Debug.WriteLine("[MAKE HOLE RESET] " + ex.Message); }
@@ -153,13 +156,14 @@ namespace ADDIN
             // Clear first: the native Cancel event must not queue the Pattern step.
             makeHoleCommand?.ResetPendingCommand();
             ClearPendingMakeHoleContext();
-            if (cancelHoleWizard)
+            makeHoleNativeResetPending = cancelNativeMakeHole;
+            if (cancelNativeMakeHole)
             {
                 // swCommands_PmCancel = -1 (standard native PropertyManager Cancel).
                 try
                 {
                     if (!swApp.RunCommand(-1, ""))
-                        System.Diagnostics.Debug.WriteLine("[MAKE HOLE RESET] Native Hole Wizard Cancel was unavailable.");
+                        System.Diagnostics.Debug.WriteLine("[MAKE HOLE RESET] Native command Cancel was unavailable.");
                 }
                 catch (System.Runtime.InteropServices.COMException ex) { System.Diagnostics.Debug.WriteLine("[MAKE HOLE RESET] " + ex.Message); }
                 catch (System.Runtime.InteropServices.InvalidComObjectException ex) { System.Diagnostics.Debug.WriteLine("[MAKE HOLE RESET] " + ex.Message); }
@@ -267,6 +271,10 @@ namespace ADDIN
         }
         private void ClearPendingMakeHoleContext()
         {
+            makeHoleNativePatternActive = false;
+            makeHoleNativePatternCanceled = false;
+            makeHoleNativeResetPending = false;
+            makeHoleWizardCanceled = false;
             makeHolePatternQueued = false;
             makeHoleWaitingForWizardClose = false;
             pendingMakeHoleModel = null; pendingMakeHolePart = null; pendingMakeHoleComponent = null; pendingMakeHoleConfiguration = null;
@@ -296,11 +304,15 @@ namespace ADDIN
         }
         private int OnMakeHoleCommandCloseNotify(int command, int reason)
         {
+            if (!solidWorksClosing && command == 362 && reason == -1 &&
+                (makeHoleStartingNativePattern || makeHoleNativePatternActive))
+                makeHoleNativePatternCanceled = true;
             // 39 is the Hole Wizard command used by LenhMakeHole.RunCommand.
             // Do not read model geometry or open a page from a native command callback.
             if (!solidWorksClosing && command == 39 && makeHoleWaitingForWizardClose)
             {
                 makeHoleWaitingForWizardClose = false;
+                makeHoleWizardCanceled = reason == -1; // swCommands_PmCancel
                 if (pendingMakeHoleModel != null && makeHoleCommand != null && makeHoleCommand.HasPendingHybridPattern)
                     makeHolePatternQueued = true;
             }
@@ -308,18 +320,24 @@ namespace ADDIN
         }
         private int OnMakeHoleIdleNotify()
         {
+            if ((makeHoleNativePatternActive || makeHoleNativeResetPending) && !solidWorksClosing && swApp != null)
+            {
+                RunAddinCommand("Make hole", CheckNativeMakeHolePatternFinished, AddinCommandGroup.MakeHole, false);
+                return 0;
+            }
             if (!makeHolePatternQueued || makeHolePatternPosted || solidWorksClosing || IsDisposed || Disposing || !IsHandleCreated || swApp == null) return 0;
             if (nativeMakeHolePage != null || nativeModelCommandPage != null || (autoSplinePage != null && autoSplinePage.IsOpen)) return 0;
             try
             {
                 if (!MakeHolePatternUiIsFree()) return 0;
                 makeHolePatternQueued = false;
-                if (!PendingMakeHoleContextMatches()) return 0;
                 makeHolePatternPosted = true;
                 BeginInvoke((Action)(() =>
                 {
                     makeHolePatternPosted = false;
-                    if (!solidWorksClosing && !IsDisposed && !Disposing && PendingMakeHoleContextMatches()) RunPendingMakeHolePattern();
+                    if (!solidWorksClosing && !IsDisposed && !Disposing &&
+                        !RunAddinCommand("Make hole", RunPendingMakeHolePattern, AddinCommandGroup.MakeHole, false))
+                        makeHolePatternQueued = makeHoleCommand != null && makeHoleCommand.HasPendingHybridPattern;
                 }));
             }
             catch (Exception ex) { makeHolePatternQueued = false; System.Diagnostics.Debug.WriteLine("[MAKE HOLE PATTERN] " + ex.Message); }
@@ -334,7 +352,15 @@ namespace ADDIN
                 (autoSplinePage != null && autoSplinePage.IsOpen) || makeHoleCommand == null || !makeHoleCommand.HasPendingHybridPattern) return;
             try
             {
-                if (PendingMakeHoleContextMatches() && MakeHolePatternUiIsFree() && makeHoleCommand.CanContinuePendingHoleWizard())
+                if (makeHoleWizardCanceled || !PendingMakeHoleContextMatches() || !makeHoleCommand.CanContinuePendingHoleWizard())
+                {
+                    // The source document changed or the user closed the wizard
+                    // without creating its seed. There is no Pattern to resume.
+                    makeHoleCommand.ResetPendingCommand();
+                    ClearPendingMakeHoleContext();
+                    UpdateMakeHolePatternButton();
+                }
+                else if (MakeHolePatternUiIsFree())
                     ContinueNativeMakeHolePattern();
             }
             catch (Exception ex)
@@ -369,12 +395,34 @@ namespace ADDIN
                     }, null, null, ResetNativeMakeHole, SetMakeHoleUpdateButtonState,
                     ContinueNativeMakeHolePattern,
                     () => PendingMakeHoleContextMatches() && makeHoleCommand != null && makeHoleCommand.HasPendingHybridPattern,
-                    makeHoleCommand.PendingPatternSummary);
+                    makeHoleCommand.PendingPatternSummary)
+                { RunCompletion = CompleteAddinCommand };
                 nativeMakeHolePage.Show();
                 if (nativeMakeHolePage != null && nativeMakeHolePage.IsOpen) { ShowMakeHoleActions(); LockOtherMakeHoleTaskPaneCommands(this); }
             }
             catch (Exception ex) { DismissNativeMakeHolePage(); System.Diagnostics.Debug.WriteLine("[MAKE HOLE PATTERN] " + ex.Message); }
         }
+        private void CheckNativeMakeHolePatternFinished()
+        {
+            try
+            {
+                if (!MakeHolePatternUiIsFree()) return;
+                if (makeHoleNativePatternCanceled) makeHoleCommand?.ResetPendingCommand();
+                if (makeHoleCommand?.HasPatternEquationMonitor == true) return;
+                ClearPendingMakeHoleContext();
+                ShowMakeHoleActions();
+                UpdateMakeHolePatternButton();
+            }
+            catch (System.Runtime.InteropServices.COMException ex)
+            {
+                System.Diagnostics.Debug.WriteLine("[MAKE HOLE PATTERN] " + ex.Message);
+            }
+            catch (System.Runtime.InteropServices.InvalidComObjectException)
+            {
+                ClearPendingMakeHoleContext();
+            }
+        }
+
         private void ContinueNativeMakeHolePattern()
         {
             if (!PendingMakeHoleContextMatches()) return;

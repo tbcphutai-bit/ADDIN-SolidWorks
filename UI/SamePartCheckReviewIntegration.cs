@@ -15,8 +15,9 @@ namespace ADDIN
 
         private void ShowSamePartCheckReview(SamePartCheckResult result)
         {
-            if (drawingBomCommandInProgress || result == null || result.CheckedCount == 0) return;
+            if (drawingBomCommandInProgress) return;
             if (samePartReviewForm != null && !samePartReviewForm.IsDisposed) samePartReviewForm.Close();
+            if (result == null || result.CheckedCount == 0) return;
             string excelDir = !string.IsNullOrWhiteSpace(result.OutputDirectory)
                 ? result.OutputDirectory
                 : "";

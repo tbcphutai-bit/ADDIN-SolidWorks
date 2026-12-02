@@ -18,7 +18,7 @@ namespace ADDIN
                 Kind=ModernButtonKind.Tile,Icon=TaiIcon.BendFlat,Tone=ModernButtonTone.Accent,
                 Size=new Size(180,44),AutoSize=false,Enabled=false,TabIndex=32
             };
-            btnCheckBendMinimum.Click+=(s,e)=>{
+            BindAddinCommand(btnCheckBendMinimum, (s, e) => {
                 if(!CanRunModelMacro(btnCheckBendMinimum))return;
                 if (bendCheckWindow != null && !bendCheckWindow.IsDisposed)
                 {
@@ -36,7 +36,7 @@ namespace ADDIN
                     bendCheckWindow.Show();
                 }
                 catch (Exception ex) { System.Windows.Forms.MessageBox.Show(this, ex.Message, "Check chấn"); }
-            };
+            });
             tabModelMacroPage.Controls.Add(btnCheckBendMinimum);
             SetBomCommandToolTip(btnCheckBendMinimum,"CHECK CHẤN\nPart / component đã chọn; không chọn thì toàn bộ Assembly. Kích thước phủ bì · bảng tra Excel trong Settings.");
         }

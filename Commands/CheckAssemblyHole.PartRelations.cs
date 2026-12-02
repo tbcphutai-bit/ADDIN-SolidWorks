@@ -38,6 +38,10 @@ namespace ADDIN.Commands
         public string Reason { get; set; }
         // Actual BREP solid-body ray intersection evidence. Not an NG verdict.
         public string MaterialEvidence { get; set; }
+        internal string IntentHint { get; set; }
+        internal string IntentHitBody { get; set; }
+        internal bool IntentUniqueAdjacentSlab { get; set; }
+        internal int IntentSameSlabProbes { get; set; }
         // CG2.3 — read-only assembly-space slab snapshots, metres.
         // Internal data is not part of production CSV or NG.
         public double[] Cg23EntryWorldM { get; set; }
@@ -87,6 +91,7 @@ namespace ADDIN.Commands
         public string Cg22HitEntryWorldMm { get; set; }
         public string Cg22HitExitWorldMm { get; set; }
         public string Cg22EntryNormalWorld { get; set; }
+        internal double[] OverlayEntryNormalWorld, OverlayExitNormalWorld;
         public double? Cg22AbsoluteNormalDotAxis { get; set; }
         public double? Cg22IncidenceDeg { get; set; }
         public string Cg22GeometryStatus { get; set; }
@@ -99,6 +104,7 @@ namespace ADDIN.Commands
 
     internal sealed class CheckHoleCg2Report
     {
+        internal readonly Dictionary<string, double[]> OverlayBounds = new Dictionary<string, double[]>(StringComparer.OrdinalIgnoreCase);
         public int TotalOccurrenceCount;
         public int EligibleComponentCount;
         public int ComponentsWithBounds;
@@ -226,6 +232,7 @@ namespace ADDIN.Commands
                     }
                     boxes.Add(b);
                     indexed.Add(occurrence, b);
+                    report.OverlayBounds[occurrence] = raw;
                     if (!byOccurrence.ContainsKey(occurrence))
                         report.ComponentsWithoutDetectedHoles++;
                 }

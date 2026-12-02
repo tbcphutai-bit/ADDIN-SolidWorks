@@ -257,7 +257,7 @@ namespace ADDIN.Commands
             return true;
         }
 
-        private double NormalizeAngleToNearestHorizontal(double angle)
+        internal static double NormalizeAngleToNearestHorizontal(double angle)
         {
             while (angle > Math.PI / 2.0)
                 angle -= Math.PI;

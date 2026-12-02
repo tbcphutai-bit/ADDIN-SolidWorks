@@ -7160,8 +7160,18 @@ namespace ADDIN.Commands
             return value * 1000.0 / viewScale;
         }
 
+        private bool kadaiSection;
+
+        internal void RunForKadaiSection(double offsetMm)
+        {
+            kadaiSection = true;
+            try { RunNative(offsetMm, false); }
+            finally { kadaiSection = false; }
+        }
+
         private void Msg(string text, swMessageBoxIcon_e icon)
         {
+            if (kadaiSection) throw new InvalidOperationException(text);
             swApp.SendMsgToUser2(text, (int)icon, (int)swMessageBoxBtn_e.swMbOk);
         }
 

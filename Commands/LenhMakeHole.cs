@@ -1,4 +1,4 @@
-#define DEBUG
+﻿#define DEBUG
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -400,6 +400,9 @@ namespace ADDIN.Commands
         private int pendingPaintRenamePollCount;
 
         public bool HasPendingHybridPattern => pendingHybridPattern;
+        internal bool StartedNativeCurvePattern => curvePatternCommandStarted;
+        internal bool HasPatternEquationMonitor => pendingPatternEquationTimer != null;
+        internal Action<Action> RunDeferredWork { get; set; }
 
         public LenhMakeHole(ISldWorks app)
         {
@@ -1286,14 +1289,27 @@ namespace ADDIN.Commands
                     return false;
                 }
 
-                string patternDimensionName = GetPatternCountDimensionName(patternFeature);
-                if (string.IsNullOrWhiteSpace(patternDimensionName))
+                try
+                {
+                    if (patternFeature.IsSuppressed())
+                    {
+                        return false;
+                    }
+                }
+                catch
+                {
+                }
+
+                if (currentPitchMm <= 0.001 && trackedPatternPitchMm <= 0.001)
                 {
                     return false;
                 }
 
-                string equation = FindEquationByLeftSide(ownerModel, patternDimensionName);
-                return TryParsePatternLengthReference(equation, out _, out _);
+                // Enable Update hole for any active Curve Pattern selected on the
+                // FeatureManager tree (both equal-spaced Make Hole patterns and
+                // non-equal-spaced / LibraryFeature patterns), matching
+                // MakeHolePropertyManagerPage.ValidateUpdate.
+                return true;
             }
             catch (Exception ex)
             {
@@ -1410,32 +1426,46 @@ namespace ADDIN.Commands
                 MessageBox.Show(selectionError, "Update Hole", MessageBoxButtons.OK, MessageBoxIcon.Asterisk);
                 return false;
             }
-            string patternDimensionName = GetPatternCountDimensionName(patternFeature);
+
+            double pitchMm = Math.Max(0.001, newPitchMm);
+            bool isEqualSpaced = IsCurvePatternEqualSpaced(patternFeature);
+            Dimension targetDimObj;
+            string patternDimensionName = ResolveCurvePatternTargetDimension(ownerModel, patternFeature, isEqualSpaced, out targetDimObj);
             if (string.IsNullOrWhiteSpace(patternDimensionName))
             {
                 patternDimensionName = "D1@" + SafeFeatureName(patternFeature);
-                Debug.WriteLine("[MAKE HOLE] Update pattern count dimension fallback=" + patternDimensionName);
+                Debug.WriteLine("[MAKE HOLE] Update pattern dimension fallback=" + patternDimensionName);
             }
             else
             {
-                Debug.WriteLine("[MAKE HOLE] Update pattern count dimension=" + patternDimensionName);
+                Debug.WriteLine("[MAKE HOLE] Update pattern dimension=" + patternDimensionName + ", equalSpaced=" + isEqualSpaced);
             }
+
             string currentEquation = FindEquationByLeftSide(ownerModel, patternDimensionName);
             string fallbackPatternDimensionName = "D1@" + SafeFeatureName(patternFeature);
             if (string.IsNullOrWhiteSpace(currentEquation) && !string.Equals(patternDimensionName, fallbackPatternDimensionName, StringComparison.OrdinalIgnoreCase))
             {
-                currentEquation = FindEquationByLeftSide(ownerModel, fallbackPatternDimensionName);
-                if (!string.IsNullOrWhiteSpace(currentEquation))
+                string fallbackEq = FindEquationByLeftSide(ownerModel, fallbackPatternDimensionName);
+                if (!string.IsNullOrWhiteSpace(fallbackEq))
                 {
+                    currentEquation = fallbackEq;
                     patternDimensionName = fallbackPatternDimensionName;
                     Debug.WriteLine("[MAKE HOLE] Update found equation by fallback dimension=" + patternDimensionName);
                 }
             }
-            double pitchMm = Math.Max(0.001, newPitchMm);
+
             double currentLengthMm = 0.0;
             string patternSketchName = null;
             bool parsedExistingEquation = TryParsePatternLengthReference(currentEquation, out var lengthReference, out var lengthReferenceIsExpression);
-            Debug.WriteLine("[MAKE HOLE] Update existing equation. found=" + (!string.IsNullOrWhiteSpace(currentEquation)) + ", parsed=" + parsedExistingEquation + ", equation=" + (currentEquation ?? ""));
+            Debug.WriteLine("[MAKE HOLE] Update existing equation. equalSpaced=" + isEqualSpaced + ", found=" + (!string.IsNullOrWhiteSpace(currentEquation)) + ", parsed=" + parsedExistingEquation + ", equation=" + (currentEquation ?? ""));
+
+            // Non-equal-spaced Curve Pattern (e.g. LibraryFeature with Spacing equation or direct D1Spacing):
+            // Never write an instance-count formula into a linear spacing dimension!
+            if (!isEqualSpaced)
+            {
+                return UpdateUnequalSpacedCurvePattern(ownerModel, patternFeature, patternDimensionName, targetDimObj, currentEquation, parsedExistingEquation, lengthReference, lengthReferenceIsExpression, pitchMm);
+            }
+
             if (!parsedExistingEquation)
             {
                 currentLengthMm = GetSelectedPatternPathLengthMm(ownerModel, patternFeature, out patternSketchName);
@@ -1481,21 +1511,7 @@ namespace ADDIN.Commands
                 trackedPatternPitchMm = pitchMm;
                 trackedPatternLengthReference = lengthReference;
                 trackedPatternLengthReferenceIsExpression = lengthReferenceIsExpression;
-                try
-                {
-                    IEquationMgr equationManager = ownerModel.GetEquationMgr() as IEquationMgr;
-                    equationManager?.EvaluateAll();
-                }
-                catch
-                {
-                }
-                try
-                {
-                    ownerModel.EditRebuild3();
-                }
-                catch
-                {
-                }
+                RebuildEquationsAndModel(ownerModel);
                 Debug.WriteLine("[MAKE HOLE] Update selected Make Hole ok. pattern=" + trackedPatternFeatureName + ", lengthReference=" + lengthReference + ", numericLength=" + lengthReferenceIsExpression + ", currentLength=" + currentLengthMm.ToString("0.###", CultureInfo.InvariantCulture) + "mm, newPitch=" + trackedPatternPitchMm.ToString("0.###", CultureInfo.InvariantCulture) + "mm");
                 string lengthMessage = lengthReferenceIsExpression
                     ? (", Length=" + currentLengthMm.ToString("0.###", CultureInfo.InvariantCulture) + " mm")
@@ -1505,6 +1521,308 @@ namespace ADDIN.Commands
             }
             MessageBox.Show("Update Make Hole Pattern that bai.", "Update Hole", MessageBoxButtons.OK, MessageBoxIcon.Exclamation);
             return false;
+        }
+
+        private bool UpdateUnequalSpacedCurvePattern(ModelDoc2 ownerModel, Feature patternFeature, string spacingDimensionName,
+            Dimension spacingDimObj, string currentEquation, bool parsedExistingEquation, string lengthReference,
+            bool lengthReferenceIsExpression, double pitchMm)
+        {
+            string patternSketchName;
+            double currentLengthMm = GetSelectedPatternPathLengthMm(ownerModel, patternFeature, out patternSketchName);
+            bool updated = false;
+            string detailMessage;
+
+            if (parsedExistingEquation)
+            {
+                if (lengthReferenceIsExpression && currentLengthMm > 0.001)
+                {
+                    lengthReference = currentLengthMm.ToString("0.###", CultureInfo.InvariantCulture);
+                }
+                string spacingEquation = BuildPatternSpacingEquation(spacingDimensionName, lengthReference, pitchMm, lengthReferenceIsExpression);
+                updated = AddOrUpdateEquation(ownerModel, spacingEquation);
+                Debug.WriteLine("[MAKE HOLE] Update spacing equation. pattern=" + SafeFeatureName(patternFeature) + ", ok=" + updated + ", equation=" + spacingEquation);
+                detailMessage = lengthReferenceIsExpression
+                    ? (", Length=" + currentLengthMm.ToString("0.###", CultureInfo.InvariantCulture) + " mm")
+                    : ", giu nguyen tham chieu chieu dai";
+            }
+            else if (!string.IsNullOrWhiteSpace(currentEquation))
+            {
+                string directEquation = "\"" + spacingDimensionName + "\" = " +
+                    Math.Round(pitchMm, 3, MidpointRounding.AwayFromZero).ToString("0.###", CultureInfo.InvariantCulture);
+                updated = AddOrUpdateEquation(ownerModel, directEquation);
+                Debug.WriteLine("[MAKE HOLE] Update direct spacing equation. pattern=" + SafeFeatureName(patternFeature) + ", ok=" + updated + ", equation=" + directEquation);
+                detailMessage = ", cap nhat truc tiep buoc lo (Spacing)";
+            }
+            else
+            {
+                if (spacingDimObj != null)
+                {
+                    try
+                    {
+                        spacingDimObj.SystemValue = pitchMm / 1000.0;
+                        updated = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.WriteLine("[MAKE HOLE] Set spacing SystemValue failed: " + ex.Message);
+                    }
+                }
+                if (!updated)
+                {
+                    try
+                    {
+                        var data = patternFeature.GetDefinition() as CurveDrivenPatternFeatureData;
+                        if (data != null && data.AccessSelections(ownerModel, null))
+                        {
+                            try
+                            {
+                                data.D1Spacing = pitchMm / 1000.0;
+                                updated = patternFeature.ModifyDefinition(data, ownerModel, null);
+                            }
+                            finally
+                            {
+                                try { data.ReleaseSelectionAccess(); } catch { }
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.WriteLine("[MAKE HOLE] Set D1Spacing failed: " + ex.Message);
+                    }
+                }
+                detailMessage = ", cap nhat truc tiep buoc lo (Spacing)";
+            }
+
+            if (updated)
+            {
+                EnsureSufficientPatternInstances(ownerModel, patternFeature, currentLengthMm, pitchMm);
+                trackedPatternSketchName = patternSketchName;
+                trackedPatternFeatureName = SafeFeatureName(patternFeature);
+                trackedPatternCountDimensionName = spacingDimensionName;
+                trackedPatternLengthMm = currentLengthMm;
+                trackedPatternPitchMm = pitchMm;
+                trackedPatternLengthReference = lengthReference;
+                trackedPatternLengthReferenceIsExpression = lengthReferenceIsExpression;
+                RebuildEquationsAndModel(ownerModel);
+                MessageBox.Show("Da update " + trackedPatternFeatureName + ".\r\nPitch=" +
+                    pitchMm.ToString("0.###", CultureInfo.InvariantCulture) + " mm" + detailMessage + ".",
+                    "Update Hole", MessageBoxButtons.OK, MessageBoxIcon.Asterisk);
+                return true;
+            }
+
+            MessageBox.Show("Update Curve Pattern that bai.", "Update Hole", MessageBoxButtons.OK, MessageBoxIcon.Exclamation);
+            return false;
+        }
+
+        private void EnsureSufficientPatternInstances(ModelDoc2 ownerModel, Feature patternFeature, double lengthMm, double pitchMm)
+        {
+            if (ownerModel == null || patternFeature == null || lengthMm <= 0.001 || pitchMm <= 0.001) return;
+            try
+            {
+                var data = patternFeature.GetDefinition() as CurveDrivenPatternFeatureData;
+                if (data == null || data.D1IsEqualSpaced) return;
+                int needed = Math.Max(2, (int)Math.Ceiling(lengthMm / pitchMm) + 1);
+                if (data.D1InstanceCount >= needed) return;
+                if (data.AccessSelections(ownerModel, null))
+                {
+                    try
+                    {
+                        data.D1InstanceCount = needed;
+                        patternFeature.ModifyDefinition(data, ownerModel, null);
+                        Debug.WriteLine("[MAKE HOLE] Increased D1InstanceCount to " + needed + " for " + SafeFeatureName(patternFeature));
+                    }
+                    finally
+                    {
+                        try { data.ReleaseSelectionAccess(); } catch { }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("[MAKE HOLE] EnsureSufficientPatternInstances failed: " + ex.Message);
+            }
+        }
+
+        private void RebuildEquationsAndModel(ModelDoc2 ownerModel)
+        {
+            try
+            {
+                IEquationMgr equationManager = ownerModel.GetEquationMgr() as IEquationMgr;
+                equationManager?.EvaluateAll();
+            }
+            catch { }
+            try
+            {
+                ownerModel.EditRebuild3();
+            }
+            catch { }
+        }
+
+        private bool IsCurvePatternEqualSpaced(Feature patternFeature)
+        {
+            if (patternFeature == null) return true;
+            try
+            {
+                var data = patternFeature.GetDefinition() as CurveDrivenPatternFeatureData;
+                if (data != null) return data.D1IsEqualSpaced;
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("[MAKE HOLE] Read D1IsEqualSpaced failed: " + ex.Message);
+            }
+            return true;
+        }
+
+        private static double SafeDimensionSystemValue(Dimension dimension)
+        {
+            if (dimension == null) return double.NaN;
+            try { return dimension.SystemValue; }
+            catch { return double.NaN; }
+        }
+
+        private string ResolveCurvePatternTargetDimension(ModelDoc2 ownerModel, Feature patternFeature, bool wantCountDimension, out Dimension matchedDimension)
+        {
+            matchedDimension = null;
+            if (patternFeature == null) return null;
+
+            double expectedSpacingM = double.NaN;
+            int expectedCount = -1;
+            try
+            {
+                var patData = patternFeature.GetDefinition() as CurveDrivenPatternFeatureData;
+                if (patData != null)
+                {
+                    expectedSpacingM = patData.D1Spacing;
+                    expectedCount = patData.D1InstanceCount;
+                }
+            }
+            catch { }
+
+            var candidates = new List<Dimension>();
+            var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            Action<Dimension> addCandidate = dim =>
+            {
+                if (dim == null) return;
+                string norm = GetEquationDimensionName(dim);
+                if (!string.IsNullOrWhiteSpace(norm) && seenNames.Add(norm))
+                    candidates.Add(dim);
+            };
+
+            try
+            {
+                for (DisplayDimension dd = patternFeature.GetFirstDisplayDimension() as DisplayDimension;
+                    dd != null; dd = patternFeature.GetNextDisplayDimension(dd) as DisplayDimension)
+                {
+                    addCandidate(dd.GetDimension2(0) as Dimension);
+                }
+            }
+            catch { }
+
+            foreach (string paramName in new[] { "D1", "D2", "D3", "D4" })
+            {
+                try { addCandidate(patternFeature.Parameter(paramName) as Dimension); }
+                catch { }
+            }
+
+            // Note: In SolidWorks CurvePattern, IDimension.GetType() can report InstanceCount (D1)
+            // as swLinearDimension and Spacing (D3) as swDimensionTypeUnknown. Match against the
+            // actual D1InstanceCount / D1Spacing values from CurveDrivenPatternFeatureData!
+            Func<Dimension, bool> matchesTargetRole = dim =>
+            {
+                double val = SafeDimensionSystemValue(dim);
+                if (double.IsNaN(val)) return false;
+                if (wantCountDimension)
+                {
+                    if (expectedCount > 0 && Math.Abs(val - expectedCount) <= 1e-4)
+                        return true;
+                }
+                else
+                {
+                    if (!double.IsNaN(expectedSpacingM) && expectedSpacingM > 1e-7 &&
+                        Math.Abs(val - expectedSpacingM) <= Math.Max(1e-5, expectedSpacingM * 1e-4))
+                        return true;
+                }
+                return false;
+            };
+
+            // Pass 1: dimension matching target role that ALREADY has an equation in EquationMgr.
+            foreach (Dimension dim in candidates)
+            {
+                if (!matchesTargetRole(dim)) continue;
+                string name = GetEquationDimensionName(dim);
+                if (!string.IsNullOrWhiteSpace(FindEquationByLeftSide(ownerModel, name)))
+                {
+                    matchedDimension = dim;
+                    return name;
+                }
+            }
+
+            // Pass 2: dimension matching target role (even without an existing equation).
+            foreach (Dimension dim in candidates)
+            {
+                if (!matchesTargetRole(dim)) continue;
+                matchedDimension = dim;
+                return GetEquationDimensionName(dim);
+            }
+
+            // Pass 3: existing equation on this pattern feature in EquationMgr.
+            string featureEqDim = FindFeatureEquationDimensionName(ownerModel, SafeFeatureName(patternFeature));
+            if (!string.IsNullOrWhiteSpace(featureEqDim))
+            {
+                foreach (Dimension dim in candidates)
+                {
+                    if (string.Equals(GetEquationDimensionName(dim), featureEqDim, StringComparison.OrdinalIgnoreCase))
+                    {
+                        matchedDimension = dim;
+                        break;
+                    }
+                }
+                return featureEqDim;
+            }
+
+            // Pass 4: standard parameter fallback (D1 for count, D3/D2 for spacing).
+            string[] fallbackPrefixes = wantCountDimension ? new[] { "D1@" } : new[] { "D3@", "D2@", "D1@" };
+            foreach (string prefix in fallbackPrefixes)
+            {
+                foreach (Dimension dim in candidates)
+                {
+                    string name = GetEquationDimensionName(dim);
+                    if (!string.IsNullOrWhiteSpace(name) && name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        matchedDimension = dim;
+                        return name;
+                    }
+                }
+            }
+
+            if (candidates.Count > 0)
+            {
+                matchedDimension = candidates[0];
+                return GetEquationDimensionName(candidates[0]);
+            }
+            return null;
+        }
+
+        private string FindFeatureEquationDimensionName(ModelDoc2 model, string featureName)
+        {
+            model = GetMakeHoleOwnerModel(model);
+            if (model == null || string.IsNullOrWhiteSpace(featureName)) return null;
+            string suffix = "@" + featureName;
+            try
+            {
+                IEquationMgr equationMgr = model.GetEquationMgr() as IEquationMgr;
+                int count = equationMgr?.GetCount() ?? 0;
+                for (int i = 0; i < count; i++)
+                {
+                    string equation = Convert.ToString(equationMgr.Equation[i], CultureInfo.InvariantCulture);
+                    string left = ExtractNormalizedEquationLeftSide(equation);
+                    if (!string.IsNullOrWhiteSpace(left) && left.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                        return left;
+                }
+            }
+            catch { }
+            return null;
         }
 
         private bool TryUpdateSelectedPatternCountEquation(ModelDoc2 model, Feature patternFeature, string patternDimensionName, double pitchMm, string lengthReference, bool lengthReferenceIsExpression)
@@ -1636,14 +1954,36 @@ namespace ADDIN.Commands
             return result;
         }
 
+        private static string NormalizeEquationDimensionName(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            string text = raw.Trim().Trim('"').Trim();
+            int firstAt = text.IndexOf('@');
+            if (firstAt > 0)
+            {
+                int secondAt = text.IndexOf('@', firstAt + 1);
+                if (secondAt > firstAt)
+                    text = text.Substring(0, secondAt);
+            }
+            return text.Trim();
+        }
+
+        private static string ExtractNormalizedEquationLeftSide(string equation)
+        {
+            if (string.IsNullOrWhiteSpace(equation)) return null;
+            int eqIndex = equation.IndexOf('=');
+            if (eqIndex <= 0) return null;
+            return NormalizeEquationDimensionName(equation.Substring(0, eqIndex));
+        }
+
         private string FindEquationByLeftSide(ModelDoc2 model, string dimensionName)
         {
             model = GetMakeHoleOwnerModel(model);
-            if (model == null || string.IsNullOrWhiteSpace(dimensionName))
+            string normalizedTarget = NormalizeEquationDimensionName(dimensionName);
+            if (model == null || string.IsNullOrWhiteSpace(normalizedTarget))
             {
                 return null;
             }
-            string leftSide = "\"" + dimensionName + "\"";
             try
             {
                 IEquationMgr equationMgr = model.GetEquationMgr() as IEquationMgr;
@@ -1651,7 +1991,9 @@ namespace ADDIN.Commands
                 for (int i = 0; i < count; i++)
                 {
                     string equation = Convert.ToString(equationMgr.Equation[i], CultureInfo.InvariantCulture);
-                    if (!string.IsNullOrWhiteSpace(equation) && equation.TrimStart().StartsWith(leftSide, StringComparison.OrdinalIgnoreCase))
+                    string leftNormalized = ExtractNormalizedEquationLeftSide(equation);
+                    if (!string.IsNullOrWhiteSpace(leftNormalized) &&
+                        string.Equals(leftNormalized, normalizedTarget, StringComparison.OrdinalIgnoreCase))
                     {
                         Debug.WriteLine("[MAKE HOLE] Selected pattern equation found: " + equation);
                         return equation;
@@ -1720,6 +2062,31 @@ namespace ADDIN.Commands
             {
                 Debug.WriteLine("[MAKE HOLE] Selected pattern path from parent sketch=" + parentSketchLengthMm.ToString("0.###", CultureInfo.InvariantCulture) + "mm, pattern=" + SafeFeatureName(patternFeature) + ", sketch=" + (sketchName ?? ""));
                 return parentSketchLengthMm;
+            }
+            try
+            {
+                var patData = patternFeature.GetDefinition() as CurveDrivenPatternFeatureData;
+                if (patData != null && patData.AccessSelections(model, null))
+                {
+                    try
+                    {
+                        double dirLengthMm = GetPatternPathObjectLengthMm(patData.D1Direction, out var dirSketchName);
+                        if (dirLengthMm > 0.001)
+                        {
+                            sketchName = dirSketchName;
+                            Debug.WriteLine("[MAKE HOLE] Selected pattern path from D1Direction=" + dirLengthMm.ToString("0.###", CultureInfo.InvariantCulture) + "mm, sketch=" + (sketchName ?? ""));
+                            return dirLengthMm;
+                        }
+                    }
+                    finally
+                    {
+                        try { patData.ReleaseSelectionAccess(); } catch { }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("[MAKE HOLE] Read D1Direction length failed: " + ex.Message);
             }
             if (string.Equals(trackedPatternFeatureName, SafeFeatureName(patternFeature), StringComparison.OrdinalIgnoreCase))
             {
@@ -5516,7 +5883,7 @@ namespace ADDIN.Commands
                         }
                     }
                     Debug.WriteLine("[MAKE HOLE] HoleWizard face-only diagnostic also returned null.");
-                    TryStartHoleWizardCommand(model, face, holePoints);
+                    TryStartHoleWizardCommand(model, face, options.UsePlanarHoleWizard);
                 }
                 return feature;
             }
@@ -5657,8 +6024,9 @@ namespace ADDIN.Commands
             }
         }
 
-        private bool TryStartHoleWizardCommand(ModelDoc2 model, Face2 face, List<SketchPoint> holePoints)
+        private bool TryStartHoleWizardCommand(ModelDoc2 model, Face2 face, bool usePlanarHoleWizard)
         {
+            holeWizardCommandStarted = false;
             if (model == null)
             {
                 return false;
@@ -5666,10 +6034,10 @@ namespace ADDIN.Commands
             try
             {
                 model.ClearSelection2(All: true);
-                // A planar face must be preselected before opening Hole Wizard.
-                // With no face, SOLIDWORKS starts 3D positioning and disables slots.
+                // Leave the selection empty for the original 3D placement flow.
+                // A face preselected here locks Hole Wizard to planar placement.
                 bool planarFaceSelected = false;
-                if (IsPlanarFace(face))
+                if (usePlanarHoleWizard && IsPlanarFace(face))
                 {
                     try
                     {
@@ -5685,7 +6053,9 @@ namespace ADDIN.Commands
                     }
                 }
                 bool result = (holeWizardCommandStarted = model.Extension.RunCommand(39, "Hole Wizard"));
-                Debug.WriteLine("[MAKE HOLE] RunCommand HoleWizard. started=" + result + ", planarFaceSelected=" + planarFaceSelected);
+                Debug.WriteLine("[MAKE HOLE] RunCommand HoleWizard. started=" + result
+                    + ", requestedMode=" + (usePlanarHoleWizard ? "2D/Slot" : "3D")
+                    + ", planarFaceSelected=" + planarFaceSelected);
                 return result;
             }
             catch (Exception ex)
@@ -5721,7 +6091,7 @@ namespace ADDIN.Commands
                     ? null : Guid.NewGuid().ToString("N");
                 pendingPaintRename = !string.IsNullOrWhiteSpace(pendingPaintFeatureName);
                 Debug.WriteLine("[MAKE HOLE] Hybrid pending. count=" + pendingPatternCount + ", spacing=" + (pendingPatternSpacing * 1000.0).ToString("0.###", CultureInfo.InvariantCulture) + "mm, sketch=" + pendingPatternSketchName + ", lengthDim=" + pendingPatternLengthDimensionName + ", featureCountBefore=" + ((featureNamesBeforeHoleWizard != null) ? featureNamesBeforeHoleWizard.Count : 0));
-                bool started = TryStartHoleWizardCommand(model, face, null);
+                bool started = TryStartHoleWizardCommand(model, face, options.UsePlanarHoleWizard);
                 Debug.WriteLine("[MAKE HOLE] Hybrid open HoleWizard. started=" + started + ", paint=" + pendingPaintRename + ", paintName=" + (pendingPaintFeatureName ?? ""));
                 if (started)
                 {
@@ -6031,7 +6401,7 @@ namespace ADDIN.Commands
             }
             try
             {
-                string text = dimension.GetNameForSelection();
+                string text = NormalizeEquationDimensionName(dimension.GetNameForSelection());
                 if (!string.IsNullOrWhiteSpace(text))
                 {
                     return text;
@@ -6042,7 +6412,7 @@ namespace ADDIN.Commands
             }
             try
             {
-                string text2 = dimension.FullName;
+                string text2 = NormalizeEquationDimensionName(dimension.FullName);
                 if (!string.IsNullOrWhiteSpace(text2))
                 {
                     return text2;
@@ -6545,6 +6915,12 @@ namespace ADDIN.Commands
 
         private void PendingPatternEquationTimer_Tick(object sender, EventArgs e)
         {
+            if (RunDeferredWork == null) RunPendingPatternEquationStep();
+            else RunDeferredWork(RunPendingPatternEquationStep);
+        }
+
+        private void RunPendingPatternEquationStep()
+        {
             pendingPatternEquationPollCount++;
             try
             {
@@ -6629,6 +7005,12 @@ namespace ADDIN.Commands
         }
 
         private void PendingPaintRenameTimer_Tick(object sender, EventArgs e)
+        {
+            if (RunDeferredWork == null) RunPendingPaintRenameStep();
+            else RunDeferredWork(RunPendingPaintRenameStep);
+        }
+
+        private void RunPendingPaintRenameStep()
         {
             pendingPaintRenamePollCount++;
             try
@@ -6940,6 +7322,23 @@ namespace ADDIN.Commands
             return "=IIF((" + text2 + "/ROUND(" + text2 + "/" + text + ",0))<=" + text + ",ROUND(" + text2 + "/" + text + "+1,0),ROUND(" + text2 + "/" + text + "+2,0))";
         }
 
+        private string BuildPatternSpacingEquation(string patternDimensionName, string lengthDimensionName, double maxPitchMm, bool lengthReferenceIsExpression)
+        {
+            string formula = BuildPatternSpacingUiFormula(lengthDimensionName, maxPitchMm, lengthReferenceIsExpression).TrimStart('=');
+            return "\"" + patternDimensionName + "\" = " + formula;
+        }
+
+        private string BuildPatternSpacingUiFormula(string lengthDimensionName, double maxPitchMm, bool lengthReferenceIsExpression)
+        {
+            if (string.IsNullOrWhiteSpace(lengthDimensionName) || maxPitchMm <= 1E-06)
+            {
+                return "";
+            }
+            string pitch = Math.Round(maxPitchMm, 3, MidpointRounding.AwayFromZero).ToString("0.###", CultureInfo.InvariantCulture);
+            string len = FormatPatternLengthReference(lengthDimensionName, lengthReferenceIsExpression);
+            return "=IIF((" + len + "/" + pitch + ")-(int(" + len + "/" + pitch + "))=0," + pitch + "," + len + "/int((" + len + "/" + pitch + ")+1))";
+        }
+
         private string FormatPatternLengthReference(string lengthReference)
         {
             return FormatPatternLengthReference(lengthReference, pendingPatternLengthIsExpression);
@@ -6972,7 +7371,7 @@ namespace ADDIN.Commands
                 {
                     return false;
                 }
-                string value = equation.Split('=')[0].Trim();
+                string targetLeft = ExtractNormalizedEquationLeftSide(equation);
                 int num = 0;
                 try
                 {
@@ -6991,7 +7390,9 @@ namespace ADDIN.Commands
                     catch
                     {
                     }
-                    if (!string.IsNullOrWhiteSpace(text) && text.TrimStart().StartsWith(value, StringComparison.OrdinalIgnoreCase))
+                    string existingLeft = ExtractNormalizedEquationLeftSide(text);
+                    if (!string.IsNullOrWhiteSpace(existingLeft) && !string.IsNullOrWhiteSpace(targetLeft) &&
+                        string.Equals(existingLeft, targetLeft, StringComparison.OrdinalIgnoreCase))
                     {
                         equationMgr.Equation[i] = equation;
                         TryRebuildEquations(equationMgr, model);
@@ -9500,6 +9901,7 @@ namespace ADDIN.Commands
             }
 
             FacePlaneFrame frame = CreateFacePlaneFrame(sourceFace);
+            PreserveRepairBoundaryEdges(candidates);
 
             foreach (RepairHoleLoopCandidate candidate in candidates)
             {
@@ -9512,9 +9914,14 @@ namespace ADDIN.Commands
                     || fillFeature == null
                     || !IsPoint(center))
                 {
-                    Debug.WriteLine("[REPAIR HOLE] STOP: Fill Surface creation failed for candidate index=" + candidate.Index);
+                    Debug.WriteLine("[REPAIR HOLE] STOP: complete patch unavailable for loop #" + candidate.Index);
+                    if (fillFeature != null)
+                    {
+                        fillFeatures.Add(fillFeature);
+                    }
                     CleanupFailedRepairHole(model, null, null, fillFeatures);
-                    message = "Khong tao duoc Fill Surface cho loop #" + candidate.Index + ". Repair Hole da dung.";
+                    message = "Không tạo được mặt vá kín cho vòng biên lỗ #" + candidate.Index
+                        + " (" + candidate.Edges.Count + " cạnh). Repair Hole đã dừng.";
                     return false;
                 }
 
@@ -13500,6 +13907,7 @@ namespace ADDIN.Commands
                 // IMPORTANT TREE ORDER:
                 // FlatPattern is already suppressed here. Fill Surface and RH-P are
                 // created now, so they are placed before FlatPattern in the tree.
+                PreserveRepairBoundaryEdges(geometries.Select(geometry => geometry.FoldedCandidate));
                 foreach (FoldedRepairCandidateGeometry geometry in geometries)
                 {
                     if (!TryCreateRepairFillSurfaceCenter(
@@ -13511,7 +13919,11 @@ namespace ADDIN.Commands
                         || fillFeature == null
                         || !IsPoint(center))
                     {
-                        message = "Không tạo được folded Fill Surface cho loop #"
+                        if (fillFeature != null)
+                        {
+                            fillFeatures.Add(fillFeature);
+                        }
+                        message = "Không tạo được mặt vá kín trên trạng thái folded cho vòng biên lỗ #"
                             + geometry.SourceCandidate.Index.ToString(CultureInfo.InvariantCulture)
                             + ".";
                         return false;
@@ -14562,6 +14974,7 @@ namespace ADDIN.Commands
             // Build all associative references before any topology-changing operation.
             // This is the part we must NOT optimize away: RH-P follows the original
             // hole geometry when the sheet-metal part changes later.
+            PreserveRepairBoundaryEdges(mappedGroups.SelectMany(group => group.Candidates));
             List<List<Feature>> groupFillFeatures = new List<List<Feature>>();
             List<List<Feature>> groupPointFeatures = new List<List<Feature>>();
             List<List<double[]>> groupDirections = new List<List<double[]>>();
@@ -15281,10 +15694,8 @@ namespace ADDIN.Commands
             {
                 return false;
             }
-            fillFeature = TryCreateRepairFillSurface(model, candidate.Edges);
-            if (fillFeature == null)
+            if (!TryCreateRepairFillSurface(model, candidate, out fillFeature))
             {
-                Debug.WriteLine("[REPAIR HOLE] loop " + candidate.Index + " fill surface=null");
                 return false;
             }
             fillFeature.Name = "RH-F" + candidate.Index;
@@ -15303,131 +15714,203 @@ namespace ADDIN.Commands
             return false;
         }
 
-        private Feature TryCreateRepairFillSurface(ModelDoc2 model, List<Edge> edges)
+        private void PreserveRepairBoundaryEdges(IEnumerable<RepairHoleLoopCandidate> candidates)
         {
-            if (model == null || edges == null || edges.Count == 0)
+            // Inserting the earlier reference surfaces can rebuild the part.
+            // Keep the original rim entities live for later loops and wall lookup.
+            foreach (RepairHoleLoopCandidate candidate in candidates)
             {
-                return null;
+                for (int i = 0; i < candidate.Edges.Count; i++)
+                {
+                    try
+                    {
+                        if (candidate.Edges[i] is Entity edge && !edge.IsSafe &&
+                            edge.GetSafeEntity() is Edge safeEdge)
+                        {
+                            candidate.Edges[i] = safeEdge;
+                        }
+                    }
+                    catch (Exception ex) when (ex is COMException || ex is InvalidComObjectException)
+                    {
+                        Debug.WriteLine("[REPAIR HOLE] Could not retain edge of loop #" + candidate.Index + ": " + ex.Message);
+                    }
+                }
             }
+        }
+
+        private bool TryCreateRepairFillSurface(ModelDoc2 model, RepairHoleLoopCandidate candidate, out Feature surface)
+        {
+            surface = null;
+            List<Edge> edges = candidate.Edges;
+            var boundarySamples = new List<double[]>();
+            const int samplesPerEdge = 9;
+            for (int i = 0; i < edges.Count; i++)
+            {
+                try
+                {
+                    List<double[]> samples = SampleRepairEdge(edges[i], samplesPerEdge, allowBoxFallback: false);
+                    if (samples.Count == samplesPerEdge && samples.All(IsFinitePoint))
+                    {
+                        boundarySamples.AddRange(samples);
+                        continue;
+                    }
+                }
+                catch (Exception ex) when (ex is COMException || ex is InvalidComObjectException)
+                {
+                    Debug.WriteLine("[REPAIR HOLE] Could not sample repair boundary edge: " + ex.Message);
+                }
+
+                Debug.WriteLine("[REPAIR HOLE] loop #" + candidate.Index + ": unable to read the actual curve of boundary edge " + (i + 1));
+                return false;
+            }
+
             FeatureManager featureManager = model.FeatureManager;
-            object[] array = edges.Cast<object>().ToArray();
-            DispatchWrapper[] array2 = edges.Select((Edge edge) => new DispatchWrapper(edge)).ToArray();
-            try
+            object[] boundary = edges.Cast<object>().ToArray();
+            DispatchWrapper[] dispatchBoundary = edges.Select(edge => new DispatchWrapper(edge)).ToArray();
+            int[] contact = Enumerable.Repeat((int)swContactType_e.swContact, edges.Count).ToArray();
+            var attempts = new (string Name, Func<Feature> Insert)[] {
+                ("Fill selected edges", () => SelectCompleteRepairBoundary(model, edges, 0) ? featureManager.InsertFillSurface(2) : null),
+                ("Fill edge array", () => featureManager.InsertFillSurface2(2, 0, boundary, null, null, null)),
+                ("Fill dispatch array", () => featureManager.InsertFillSurface2(2, 0, dispatchBoundary, null, null, null)),
+                ("Fill marked contact edges", () => SelectCompleteRepairBoundary(model, edges, 1)
+                    ? featureManager.InsertFillSurface2(2, 0, dispatchBoundary, contact, null, null)
+                    : null),
+                ("Fill marked edges", () => SelectCompleteRepairBoundary(model, edges, 1) ? featureManager.InsertFillSurface(2) : null),
+                ("Planar Surface", () => InsertRepairPlanarSurface(model, edges))
+            };
+
+            foreach (var attempt in attempts)
             {
-                model.ClearSelection2(All: true);
-                bool flag = false;
-                foreach (Edge edge in edges)
+                try
                 {
-                    if (SelectEdge(edge, flag))
+                    model.ClearSelection2(All: true);
+                    surface = attempt.Insert();
+                    if (surface != null && CoversRepairBoundary(surface, boundarySamples))
                     {
-                        flag = true;
+                        Debug.WriteLine("[REPAIR HOLE] loop #" + candidate.Index + ": " + attempt.Name
+                            + " accepted; " + edges.Count + " boundary edges verified.");
+                        return true;
                     }
+
+                    Debug.WriteLine("[REPAIR HOLE] loop #" + candidate.Index + ": " + attempt.Name
+                        + (surface == null ? " returned no feature." : " did not cover the full boundary."));
                 }
-                if (flag)
+                catch (Exception ex) when (ex is COMException || ex is InvalidComObjectException)
                 {
-                    Feature feature = featureManager.InsertFillSurface(2) as Feature;
-                    Debug.WriteLine("[REPAIR HOLE] InsertFillSurface selected loop result=" + ((feature == null) ? "null" : SafeFeatureName(feature)));
-                    if (feature != null)
+                    Debug.WriteLine("[REPAIR HOLE] loop #" + candidate.Index + ": " + attempt.Name + " failed: " + ex.Message);
+                }
+                finally
+                {
+                    model.ClearSelection2(All: true);
+                }
+
+                if (surface != null)
+                {
+                    // Never continue with another patch while a rejected feature
+                    // is still present. Return it to the caller for batch cleanup.
+                    if (!DiscardRejectedRepairSurface(model, surface))
                     {
-                        return feature;
+                        return false;
                     }
+                    surface = null;
                 }
-                else
+            }
+
+            return false;
+        }
+
+        private bool SelectCompleteRepairBoundary(ModelDoc2 model, List<Edge> edges, int mark)
+        {
+            var selection = (SelectionMgr)model.SelectionManager;
+            SelectData data = selection.CreateSelectData();
+            data.Mark = mark;
+            for (int i = 0; i < edges.Count; i++)
+            {
+                if (!(edges[i] is Entity edge) || !edge.Select4(i != 0, data))
                 {
-                    Debug.WriteLine("[REPAIR HOLE] FillSurface selected loop boundary selected=False");
+                    Debug.WriteLine("[REPAIR HOLE] boundary edge " + (i + 1) + "/" + edges.Count
+                        + " failed to select, mark=" + mark);
+                    return false;
                 }
             }
-            catch (Exception ex)
+
+            int selected = selection.GetSelectedObjectCount2(mark);
+            if (selected != edges.Count || selection.GetSelectedObjectCount2(-1) != edges.Count)
             {
-                Debug.WriteLine("[REPAIR HOLE] InsertFillSurface selected loop failed: " + ex.GetType().Name + " - " + ex.Message);
+                Debug.WriteLine("[REPAIR HOLE] incomplete boundary selection: " + selected + "/" + edges.Count
+                    + ", mark=" + mark);
+                return false;
             }
-            finally
+            return true;
+        }
+
+        private Feature InsertRepairPlanarSurface(ModelDoc2 model, List<Edge> edges)
+        {
+            if (!SelectCompleteRepairBoundary(model, edges, 1))
             {
-                model.ClearSelection2(All: true);
-            }
-            try
-            {
-                Feature feature2 = featureManager.InsertFillSurface2(2, 0, array, null, null, null) as Feature;
-                Debug.WriteLine("[REPAIR HOLE] InsertFillSurface2 direct result=" + ((feature2 == null) ? "null" : SafeFeatureName(feature2)));
-                if (feature2 != null)
-                {
-                    return feature2;
-                }
-            }
-            catch (Exception ex2)
-            {
-                Debug.WriteLine("[REPAIR HOLE] InsertFillSurface2 direct failed: " + ex2.GetType().Name + " - " + ex2.Message);
-            }
-            try
-            {
-                Feature feature3 = featureManager.InsertFillSurface2(2, 0, array2, null, null, null) as Feature;
-                Debug.WriteLine("[REPAIR HOLE] InsertFillSurface2 wrapped result=" + ((feature3 == null) ? "null" : SafeFeatureName(feature3)));
-                if (feature3 != null)
-                {
-                    return feature3;
-                }
-            }
-            catch (Exception ex3)
-            {
-                Debug.WriteLine("[REPAIR HOLE] InsertFillSurface2 wrapped failed: " + ex3.GetType().Name + " - " + ex3.Message);
-            }
-            try
-            {
-                model.ClearSelection2(All: true);
-                bool flag2 = false;
-                foreach (Edge edge2 in edges)
-                {
-                    if (SelectEdge(edge2, flag2))
-                    {
-                        flag2 = true;
-                    }
-                }
-                if (!flag2)
-                {
-                    Debug.WriteLine("[REPAIR HOLE] FillSurface normal boundary selected=False");
-                }
-                else
-                {
-                    Feature feature4 = featureManager.InsertFillSurface(2) as Feature;
-                    Debug.WriteLine("[REPAIR HOLE] InsertFillSurface selection result=" + ((feature4 == null) ? "null" : SafeFeatureName(feature4)));
-                    if (feature4 != null)
-                    {
-                        return feature4;
-                    }
-                }
-            }
-            catch (Exception ex4)
-            {
-                Debug.WriteLine("[REPAIR HOLE] InsertFillSurface selection failed: " + ex4.GetType().Name + " - " + ex4.Message);
-            }
-            finally
-            {
-                model.ClearSelection2(All: true);
-            }
-            try
-            {
-                model.ClearSelection2(All: true);
-                bool flag3 = false;
-                foreach (Edge edge3 in edges)
-                {
-                    if (SelectEdgeWithMark(edge3, flag3, 1))
-                    {
-                        flag3 = true;
-                    }
-                }
-                Debug.WriteLine("[REPAIR HOLE] FillSurface marked boundary selected=" + flag3);
-                if (!flag3)
-                {
-                    return null;
-                }
-                Feature feature5 = featureManager.InsertFillSurface(2) as Feature;
-                Debug.WriteLine("[REPAIR HOLE] InsertFillSurface marked selection result=" + ((feature5 == null) ? "null" : SafeFeatureName(feature5)));
-                return feature5;
-            }
-            catch (Exception ex5)
-            {
-                Debug.WriteLine("[REPAIR HOLE] InsertFillSurface marked selection failed: " + ex5.GetType().Name + " - " + ex5.Message);
                 return null;
+            }
+
+            // The edges come from one inner loop of the selected planar face.
+            // This creates a reference surface linked to those same model edges.
+            var extension = model.Extension;
+            Feature previous = extension.GetLastFeatureAdded();
+            if (!model.InsertPlanarRefSurface())
+            {
+                return null;
+            }
+
+            Feature added = extension.GetLastFeatureAdded();
+            return added != null && !AreSameEntities(previous, added) ? added : null;
+        }
+
+        private bool CoversRepairBoundary(Feature feature, List<double[]> boundarySamples)
+        {
+            List<Face2> faces = GetFeatureFaces(feature);
+            if (faces.Count != 1)
+            {
+                return false;
+            }
+
+            Face2 patch = faces[0];
+            var body = patch.GetBody() as Body2;
+            if (body == null || body.GetType() != (int)swBodyType_e.swSheetBody || patch.GetLoopCount() != 1)
+            {
+                return false;
+            }
+
+            // Closest point is evaluated on the trimmed face. Probe each rim
+            // segment so a feature spanning only part of the opening is rejected.
+            const double boundaryToleranceM = 0.000005; // 0.005 mm
+            foreach (double[] point in boundarySamples)
+            {
+                double[] closest = patch.GetClosestPointOn(point[0], point[1], point[2]) as double[];
+                if (!IsFinitePoint(closest) || Distance(point, closest) > boundaryToleranceM)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static bool IsFinitePoint(double[] point)
+        {
+            return point != null && point.Length >= 3 &&
+                !double.IsNaN(point[0]) && !double.IsInfinity(point[0]) &&
+                !double.IsNaN(point[1]) && !double.IsInfinity(point[1]) &&
+                !double.IsNaN(point[2]) && !double.IsInfinity(point[2]);
+        }
+
+        private bool DiscardRejectedRepairSurface(ModelDoc2 model, Feature surface)
+        {
+            try
+            {
+                return surface.Select2(false, 0) && model.Extension.DeleteSelection2(0);
+            }
+            catch (Exception ex) when (ex is COMException || ex is InvalidComObjectException)
+            {
+                Debug.WriteLine("[REPAIR HOLE] Could not remove rejected surface: " + ex.Message);
+                return false;
             }
             finally
             {
@@ -16161,7 +16644,7 @@ namespace ADDIN.Commands
             return false;
         }
 
-        private List<double[]> SampleRepairEdge(Edge edge, int count)
+        private List<double[]> SampleRepairEdge(Edge edge, int count, bool allowBoxFallback = true)
         {
             List<double[]> list = new List<double[]>();
             if (edge?.GetCurve() is Curve curve)
@@ -16217,7 +16700,7 @@ namespace ADDIN.Commands
                     }
                 }
             }
-            if (list.Count == 0)
+            if (allowBoxFallback && list.Count == 0)
             {
                 list.AddRange(GetRepairEdgeBoxPoints(edge));
             }

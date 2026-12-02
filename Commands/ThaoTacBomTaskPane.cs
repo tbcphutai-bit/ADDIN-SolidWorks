@@ -9,9 +9,36 @@ using SolidWorks.Interop.sldworks;
 
 namespace ADDIN.Commands
 {
-    public class ThaoTacBomTaskPane
+    public partial class ThaoTacBomTaskPane
     {
         public BomCommandContext LoadedBomContext { get; private set; }
+        public string LoadedDocumentTitle { get; private set; } = "";
+        public string LoadedDocumentPath { get; private set; } = "";
+
+        public bool EnsureRootDocumentActive()
+        {
+            if (swApp == null || string.IsNullOrWhiteSpace(LoadedDocumentTitle))
+                return false;
+
+            try
+            {
+                ModelDoc2 current = swApp.ActiveDoc as ModelDoc2;
+                if (current != null && string.Equals(current.GetTitle(), LoadedDocumentTitle, StringComparison.OrdinalIgnoreCase))
+                    return true;
+
+                int errors = 0;
+                ModelDoc2 activated = swApp.ActivateDoc3(
+                    LoadedDocumentTitle,
+                    false,
+                    (int)SolidWorks.Interop.swconst.swRebuildOnActivation_e.swDontRebuildActiveDoc,
+                    ref errors) as ModelDoc2;
+                return activated != null;
+            }
+            catch
+            {
+                return false;
+            }
+        }
 
         private readonly ISldWorks swApp;
         private readonly BomLoader bomLoader;
@@ -20,6 +47,7 @@ namespace ADDIN.Commands
         private readonly Label lblStatus;
         private readonly ProgressBar progressBar;
         private readonly Control invoker;
+        private SamePartBomScope samePartBomScope;
         private HashSet<int> pendingCheckboxRows;
         private bool pendingDragCheckboxGroup;
         private bool dragEventsConfigured;
@@ -71,6 +99,7 @@ namespace ADDIN.Commands
             ResetDragSelection();
             InvalidateDfTkCache();
             LoadedBomContext = BomCommandContext.None;
+            samePartBomScope = null;
             ConfigureGridForContext(BomCommandContext.None);
             if (bomLoader == null)
             {
@@ -86,8 +115,14 @@ namespace ADDIN.Commands
                 return;
             }
 
+            ModelDoc2 activeDoc = swApp?.ActiveDoc as ModelDoc2;
+            LoadedDocumentTitle = activeDoc != null ? (activeDoc.GetTitle() ?? "") : "";
+            LoadedDocumentPath = activeDoc != null ? (activeDoc.GetPathName() ?? "") : "";
             LoadedBomContext = bomLoader.GetBomCommandContext(swTable);
             ConfigureGridForContext(LoadedBomContext);
+            SamePartBomScope sourceScope = LoadedBomContext == BomCommandContext.Detail
+                ? SamePartBomScope.FromTable(swApp?.ActiveDoc as ModelDoc2, swTable)
+                : null;
 
             // Avoid measuring and repainting every row while COM data is loaded.
             gridBom.SuspendLayout();
@@ -103,6 +138,7 @@ namespace ADDIN.Commands
                 chkSelectAll.Checked = true;
                 SetAllChecked(true);
                 SortGridByBuhinNoAscending();
+                samePartBomScope = sourceScope;
             }
             finally
             {
@@ -153,10 +189,13 @@ namespace ADDIN.Commands
 
         public void ClearBom()
         {
+            samePartBomScope = null;
             ResetDragSelection();
             InvalidateDfTkCache();
             bomLoader?.ClearBomGrid(gridBom);
             LoadedBomContext = BomCommandContext.None;
+            LoadedDocumentTitle = "";
+            LoadedDocumentPath = "";
             ConfigureGridForContext(BomCommandContext.None);
             lblStatus.Text = "Đã xóa bảng BOM.";
         }
@@ -419,6 +458,8 @@ namespace ADDIN.Commands
                 return false;
             }
 
+            EnsureRootDocumentActive();
+            bomLoader?.ClearCache();
             cancelRequested = false;
             checkInProgress = true;
             KetQuaSoSanhDfTk result = null;
@@ -449,6 +490,8 @@ namespace ADDIN.Commands
                 return;
             }
 
+            EnsureRootDocumentActive();
+            bomLoader?.ClearCache();
             cancelRequested = false;
             checkInProgress = true;
             UraOmoteCheckResult result = null;
@@ -476,6 +519,8 @@ namespace ADDIN.Commands
                 return;
             }
 
+            EnsureRootDocumentActive();
+            bomLoader?.ClearCache();
             cancelRequested = false;
             checkInProgress = true;
             KegakiCheckResult result = null;
@@ -506,6 +551,8 @@ namespace ADDIN.Commands
                 return;
             }
 
+            EnsureRootDocumentActive();
+            bomLoader?.ClearCache();
             cancelRequested = false;
             checkInProgress = true;
             RoundHoleCheckResult result = null;
@@ -541,6 +588,8 @@ namespace ADDIN.Commands
                 return null;
             }
 
+            EnsureRootDocumentActive();
+            bomLoader?.ClearCache();
             if (toleranceOptions == null)
                 toleranceOptions = new SamePartToleranceOptions();
 
@@ -553,7 +602,10 @@ namespace ADDIN.Commands
                 CheckSamePartRunner runner = new CheckSamePartRunner(
                     swApp,
                     gridBom,
-                    toleranceOptions);
+                    toleranceOptions)
+                {
+                    BomScope = samePartBomScope
+                };
                 result = runner.Run(BeginProgress, UpdateProgress, IsCancelRequested);
             }
             finally
@@ -579,6 +631,9 @@ namespace ADDIN.Commands
                 lblStatus.Text = "Chưa kết nối SOLIDWORKS.";
                 return;
             }
+
+            EnsureRootDocumentActive();
+            bomLoader?.ClearCache();
             if (options == null)
                 options = CombinedCheckOptions.All();
             // DF/TK is an independent command and is never part of this combined check.
@@ -591,6 +646,8 @@ namespace ADDIN.Commands
             CombinedCheckResult combined = new CombinedCheckResult();
             int totalSteps = options.SelectedCount;
             int currentStep = 0;
+            using (var copies = options.CheckUraOmote && options.CheckKegaki
+                ? new CheckPartWorkingCopy.ReuseScope() : null)
             try
             {
                 if (options.CheckUraOmote && !combined.Canceled && !IsCancelRequested())
@@ -598,7 +655,7 @@ namespace ADDIN.Commands
                     currentStep++;
                     lblStatus.Text = "CHECK URA/KEGAKI " + currentStep + "/" + totalSteps
                         + ": đang kiểm tra \u30A6\u30E9\u8868...";
-                    combined.UraOmote = new CheckUraOmoteRunner(swApp, gridBom)
+                    combined.UraOmote = new CheckUraOmoteRunner(swApp, gridBom) { WorkingCopies = copies }
                         .Run(BeginProgress, UpdateProgress, IsCancelRequested);
                 }
 
@@ -607,7 +664,7 @@ namespace ADDIN.Commands
                     currentStep++;
                     lblStatus.Text = "CHECK URA/KEGAKI " + currentStep + "/" + totalSteps
                         + ": đang kiểm tra KEGAKI...";
-                    combined.Kegaki = new CheckKegakiRunner(swApp, gridBom)
+                    combined.Kegaki = new CheckKegakiRunner(swApp, gridBom) { WorkingCopies = copies }
                         .Run(BeginProgress, UpdateProgress, IsCancelRequested);
                 }
             }
@@ -639,9 +696,10 @@ namespace ADDIN.Commands
                 return;
             }
 
-            ExcelCombinedCheckExporter.Export(combined, gridBom);
-            lblStatus.Text = "CHECK URA/KEGAKI xong. Đã xuất Excel gồm "
-                + (totalSteps + 1) + " sheet.";
+            HighlightCombinedRows(combined);
+            AutoFitBomGrid();
+
+            ShowSheetCheckReview(combined.UraOmote, combined.Kegaki, combined.Canceled || IsCancelRequested());
         }
 
         public void InvalidateDfTkCache()
@@ -832,35 +890,10 @@ namespace ADDIN.Commands
 
         private void ShowCheckResult(KetQuaSoSanhDfTk result)
         {
+            if (result == null) { lblStatus.Text = "Không có kết quả CHECK DF/TK."; return; }
             WriteCheckDebugResult(result);
-
-            if (result.Canceled)
-            {
-                lblStatus.Text = "Đã dừng CHECK DF/TK. Đã xử lý: " + result.ProcessedCount + "/" + result.CheckedCount;
-                return;
-            }
-
-            if (result.CheckedCount == 0)
-            {
-                lblStatus.Text = "Chưa tick chi tiết nào để CHECK DF/TK.";
-                return;
-            }
-
-            if (result.DiffResults.Count == 0)
-            {
-                string message = "Không có chi tiết nào khác nhau.";
-                if (result.SkippedCount > 0)
-                    message += " Bỏ qua " + result.SkippedCount + " dòng không có đường dẫn Part.";
-                if (result.CheckLogs.Count > 0)
-                    message += " Có " + result.CheckLogs.Count + " dòng log kiểm tra.";
-
-                lblStatus.Text = message;
-                MessageBox.Show(message, "Kết quả kiểm tra", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
-            }
-
-            ExcelDfTkExporter.Export(result.DiffResults, result.CheckLogs);
-            lblStatus.Text = "CHECK DF/TK xong. Đã chọn: " + result.CheckedCount + ", khác nhau: " + result.DiffResults.Count;
+            if (result.CheckedCount == 0) { lblStatus.Text = "Chưa tick chi tiết nào để CHECK DF/TK."; return; }
+            ShowDfTkCheckReview(result);
         }
 
         private void ShowUraOmoteResult(UraOmoteCheckResult result)
@@ -883,22 +916,7 @@ namespace ADDIN.Commands
                 return;
             }
 
-            ExcelUraOmoteExporter.Export(result.Results);
-
-            int ngCount = 0;
-            int checkCount = 0;
-            foreach (UraOmoteRowResult row in result.Results)
-            {
-                if (row.Status == "NG")
-                    ngCount++;
-                else if (row.Status == "CHECK")
-                    checkCount++;
-            }
-
-            lblStatus.Text = "Check ウラ 表 xong. Đã chọn: " + result.CheckedCount
-                + ", NG: " + ngCount
-                + ", CHECK: " + checkCount
-                + ", bỏ qua: " + result.SkippedCount;
+            ShowSheetCheckReview(result, null);
         }
 
         private void ShowKegakiResult(KegakiCheckResult result)
@@ -922,27 +940,7 @@ namespace ADDIN.Commands
                 return;
             }
 
-            ExcelKegakiExporter.Export(result.Results);
-
-            int ngCount = 0;
-            int checkCount = 0;
-            int overrideCount = 0;
-            foreach (KegakiBendResult row in result.Results)
-            {
-                if (row.Status == "NG")
-                    ngCount++;
-                else if (row.Status == "CHECK")
-                    checkCount++;
-
-                if (row.IsOverride)
-                    overrideCount++;
-            }
-
-            lblStatus.Text = "CHECK KEGAKI xong. Đã chọn: " + result.CheckedCount
-                + ", bend override: " + overrideCount
-                + ", NG: " + ngCount
-                + ", CHECK: " + checkCount
-                + ", bỏ qua: " + result.SkippedCount;
+            ShowSheetCheckReview(null, result);
         }
 
         private void ShowRoundResult(RoundHoleCheckResult result)
@@ -1026,7 +1024,7 @@ namespace ADDIN.Commands
 
             if (result.CheckedCount == 0)
             {
-                lblStatus.Text = "Chưa tick chi tiết nào để CHECK SAME PART.";
+                lblStatus.Text = result.Message ?? "Chưa tick chi tiết nào để CHECK SAME PART.";
                 return;
             }
 
@@ -1039,14 +1037,9 @@ namespace ADDIN.Commands
             int sameFlat = result.Groups.Count(group => group.Status == "SAME FLAT");
             int mirrorCheck = result.Groups.Count(group => group.Status == "CHECK MIRROR");
 
-            string message = "CHECK SAME PART xong. Nhóm trùng 100%: " + sameFull
-                + (sameTolerance > 0 ? ", trong dung sai: " + sameTolerance : "")
-                + ", trùng hình học: " + sameGeometry
-                + ", trùng phôi: " + sameFlat
-                + ", mirror: " + mirrorCheck
-                + (snapshot.NoMatchCount > 0 ? ", chưa tìm thấy nhóm trùng: " + snapshot.NoMatchCount : "")
-                + ", chưa xác minh: " + snapshot.NotVerifiedCount
-                + ", lỗi: " + snapshot.ErrorCount + ". Bấm 'Xuất Excel...' trong bảng kết quả để lưu file.";
+            string message = $"CHECK SAME PART đã duyệt {snapshot.ProcessedRows}/{snapshot.CheckedRows} dòng BOM, "
+                + $"bỏ qua {snapshot.ExcludedCount} tham chiếu ngoài phạm vi. "
+                + "Xem kết quả và đường dẫn từng tệp trong cửa sổ Check Same Part.";
 
             if (!string.IsNullOrWhiteSpace(result.DebugLogPath))
                 message += " Debug: " + result.DebugLogPath;
@@ -1058,7 +1051,8 @@ namespace ADDIN.Commands
                 + " groups=" + snapshot.GroupCount + " full=" + sameFull + " tol=" + sameTolerance
                 + " geo=" + sameGeometry + " flat=" + sameFlat + " mirror=" + mirrorCheck
                 + " unverified=" + snapshot.NotVerifiedCount + " errors=" + snapshot.ErrorCount
-                + " noMatch=" + snapshot.NoMatchCount + " rows=" + snapshot.Rows.Count);
+                + " noMatch=" + snapshot.NoMatchCount + " rows=" + snapshot.Rows.Count
+                + " excluded=" + snapshot.ExcludedCount);
         }
 
         private void WriteCheckDebugResult(KetQuaSoSanhDfTk result)

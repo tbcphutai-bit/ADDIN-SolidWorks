@@ -12,6 +12,7 @@ namespace ADDIN.UI
         internal string SizeText = "4.2";
         internal string Direction = "Curve Flow";
         internal string HoleLabel = "";
+        internal bool UsePlanarHoleWizard;
         internal double EdgeOffsetMm = 20;
         internal double LeftOffsetMm = 50;
         internal double RightOffsetMm = 50;
@@ -58,6 +59,7 @@ namespace ADDIN.UI
             options = new MakeHoleOptions
             {
                 HoleType = slot ? "Loose" : "Circle", LooseType = loose,
+                UsePlanarHoleWizard = UsePlanarHoleWizard,
                 Direction = Direction, DiameterMm = diameter,
                 EdgeOffsetMm = EdgeOffsetMm, LeftOffsetMm = LeftOffsetMm,
                 RightOffsetMm = RightOffsetMm, PitchMm = PitchMm,

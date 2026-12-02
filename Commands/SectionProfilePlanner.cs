@@ -528,6 +528,9 @@ namespace ADDIN.Commands
 
         private static Plan BuildLoop(List<Step> loop, object selectedSource, double tolerance)
         {
+            Plan singleArcStrip = BuildSingleArcStrip(loop, selectedSource, tolerance);
+            if (singleArcStrip != null) return singleArcStrip;
+
             var caps = new List<int>();
             for (int i = 0; i < loop.Count; i++)
             {
@@ -697,6 +700,94 @@ namespace ADDIN.Commands
             if (plan.DimensionArcs.Count > 0) plan.Shape += " + tangent R";
             return plan;
         }
+
+        private static Plan BuildSingleArcStrip(List<Step> loop, object selectedSource, double tolerance)
+        {
+            if (loop.Count != 4 || !loop[0].Curve.IsArc || loop[1].Curve.IsArc
+                || !loop[2].Curve.IsArc || loop[3].Curve.IsArc)
+                return null;
+
+            // The loop starts on the picked edge. Validate its opposite skin and
+            // both thickness caps using only the boundary of this strip.
+            Curve picked = loop[0].Curve;
+            Curve opposite = loop[2].Curve;
+            if (!ReferenceEquals(picked.Source, selectedSource))
+                return null;
+
+            double thickness = SingleArcStripThickness(picked, opposite, tolerance);
+            if (thickness <= 0) return null;
+            double capTolerance = Math.Max(25 * tolerance, .15 * thickness);
+            if (Math.Abs((loop[1].End - loop[1].Start).Length - thickness) > capTolerance
+                || Math.Abs((loop[3].End - loop[3].Start).Length - thickness) > capTolerance)
+                return null;
+
+            return MakeSingleArcStripPlan(loop.Select(step => step.Curve), picked, thickness);
+        }
+
+        internal static Plan BuildSingleArcStripWithMissingCap(List<Curve> curves, object selectedSource,
+            double geometryTolerance, double endpointTolerance)
+        {
+            // A section view may omit one end cap. Confirm the remaining cap and
+            // both radial endpoint pairs before measuring the real picked arc.
+            if (curves.Count != 3 || curves.Count(c => c.IsArc) != 2) return null;
+            Curve picked = curves.FirstOrDefault(c => c.IsArc && ReferenceEquals(c.Source, selectedSource));
+            if (picked == null) return null;
+            Curve opposite = curves.First(c => c.IsArc && c != picked);
+            double thickness = SingleArcStripThickness(picked, opposite, geometryTolerance);
+            if (thickness <= 0) return null;
+
+            double oppositeRadius = (opposite.A - opposite.Center).Length;
+            Point expectedStart = opposite.Center + (picked.A - picked.Center).Unit * oppositeRadius;
+            Point expectedEnd = opposite.Center + (picked.B - picked.Center).Unit * oppositeRadius;
+            bool sameOrder = (opposite.A - expectedStart).Length <= endpointTolerance;
+            Point oppositeStart = sameOrder ? opposite.A : opposite.B;
+            Point oppositeEnd = sameOrder ? opposite.B : opposite.A;
+            if ((oppositeStart - expectedStart).Length > endpointTolerance
+                || (oppositeEnd - expectedEnd).Length > endpointTolerance)
+                return null;
+
+            Curve cap = curves.First(c => !c.IsArc);
+            if (!ConnectsArcStripEnds(cap, picked.A, oppositeStart, endpointTolerance)
+                && !ConnectsArcStripEnds(cap, picked.B, oppositeEnd, endpointTolerance))
+                return null;
+
+            return MakeSingleArcStripPlan(curves, picked, thickness);
+        }
+
+        private static bool ConnectsArcStripEnds(Curve cap, Point picked, Point opposite, double tolerance)
+        {
+            return ((cap.A - picked).Length <= tolerance && (cap.B - opposite).Length <= tolerance)
+                || ((cap.B - picked).Length <= tolerance && (cap.A - opposite).Length <= tolerance);
+        }
+
+        private static double SingleArcStripThickness(Curve picked, Curve opposite, double tolerance)
+        {
+            double pickedSweep = Math.Abs(picked.SweepAngleRadians);
+            double oppositeSweep = Math.Abs(opposite.SweepAngleRadians);
+            double pickedRadius = (picked.A - picked.Center).Length;
+            double oppositeRadius = (opposite.A - opposite.Center).Length;
+            double thickness = Math.Abs(pickedRadius - oppositeRadius);
+            if (!(pickedRadius > tolerance && oppositeRadius > tolerance && thickness > tolerance)
+                || !(pickedSweep > 0 && oppositeSweep > 0)
+                || Math.Abs(pickedSweep - oppositeSweep) > .01
+                || (picked.Center - opposite.Center).Length > 20 * tolerance)
+                return 0;
+            return thickness;
+        }
+
+        private static Plan MakeSingleArcStripPlan(IEnumerable<Curve> boundary, Curve picked, double thickness)
+        {
+            var plan = new Plan
+            {
+                Shape = "Single curved strip / clicked arc",
+                SelectedContour = "clicked-arc",
+                Thickness = thickness
+            };
+            plan.Boundary.AddRange(boundary);
+            plan.DimensionArcs.Add(picked);
+            return plan;
+        }
+
         private static bool NeedsCurvedSection(List<Step> path)
         {
             return path.Where((s, i) => s.Curve.IsArc && (i == 0 || i == path.Count - 1 ||

@@ -31,8 +31,8 @@ namespace ADDIN
             panelModelCommands.Controls.Add(btnMarkFeature);
             panelModelCommands.Controls.Add(btnShowMarks);
             panelModelCommands.Controls.Add(lstMarkInfo);
-            btnMarkFeature.Click += (sender, args) => ShowMarkFeaturePage();
-            btnShowMarks.Click += (sender, args) => ShowMarksOnModel();
+            BindAddinCommand(btnMarkFeature, (sender, args) => ShowMarkFeaturePage());
+            BindAddinCommand(btnShowMarks, (sender, args) => ShowMarksOnModel());
             UpdateMarkInfo();
         }
 

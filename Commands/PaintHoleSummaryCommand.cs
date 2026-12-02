@@ -398,6 +398,7 @@ namespace ADDIN.Commands
                     HoleLabel = label,
                     FamilyId = family.FamilyId ?? "",
                     DiameterMm = family.DiameterMm,
+                    SlotLengthMm = family.SlotLengthMm,
                     Source = source,
                     Configuration = configuration,
                     FeatureName = SafeFeatureName(representative),
@@ -408,6 +409,33 @@ namespace ADDIN.Commands
                     Quantity = family.PhysicalHoleCount * Math.Max(1, multiplier),
                     IsPattern = family.Patterns.Count > 0
                 };
+                foreach (Feature rootFeature in family.Roots)
+                {
+                    string rootName = SafeFeatureName(rootFeature);
+                    if (!string.IsNullOrWhiteSpace(rootName) && !record.RootFeatureNames.Contains(rootName))
+                        record.RootFeatureNames.Add(rootName);
+                }
+                foreach (Feature patternFeature in family.Patterns)
+                {
+                    string patternName = SafeFeatureName(patternFeature);
+                    if (string.IsNullOrWhiteSpace(patternName)) continue;
+                    if (resolver.IsBodyPattern(patternFeature))
+                    {
+                        if (!record.BodyPatternNames.Contains(patternName))
+                            record.BodyPatternNames.Add(patternName);
+                    }
+                    else if (resolver.PatternFamilyCount(patternFeature) > 1 ||
+                        resolver.PatternHasNonHoleSeeds(patternFeature))
+                    {
+                        if (!record.SharedPatternNames.Contains(patternName))
+                            record.SharedPatternNames.Add(patternName);
+                    }
+                    else
+                    {
+                        if (!record.PatternFeatureNames.Contains(patternName))
+                            record.PatternFeatureNames.Add(patternName);
+                    }
+                }
                 records.Add(record);
                 Debug.WriteLine("[HOLE SCAN] Feature=" + record.FeatureName + ", Type=" + record.FeatureType +
                     ", Label=" + label + ", Quantity=" + record.Quantity + ", Source=" + source);
@@ -676,6 +704,7 @@ namespace ADDIN.Commands
             public string HoleLabel;
             public string FamilyId;
             public double? DiameterMm;
+            public double? SlotLengthMm;
             public string Configuration;
             public string Source;
             public int Quantity;
@@ -685,10 +714,19 @@ namespace ADDIN.Commands
             public string PartNumber;
             public string ComponentName;
             public string PartPath;
+            public List<string> RootFeatureNames = new List<string>();
+            public List<string> PatternFeatureNames = new List<string>();
+            public List<string> SharedPatternNames = new List<string>();
+            public List<string> BodyPatternNames = new List<string>();
 
             public HoleRecord Clone()
             {
-                return (HoleRecord)MemberwiseClone();
+                var copy = (HoleRecord)MemberwiseClone();
+                copy.RootFeatureNames = new List<string>(RootFeatureNames);
+                copy.PatternFeatureNames = new List<string>(PatternFeatureNames);
+                copy.SharedPatternNames = new List<string>(SharedPatternNames);
+                copy.BodyPatternNames = new List<string>(BodyPatternNames);
+                return copy;
             }
         }
     }

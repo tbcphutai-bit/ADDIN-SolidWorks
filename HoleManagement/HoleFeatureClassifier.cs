@@ -130,6 +130,23 @@ namespace ADDIN.HoleManagement
             return result;
         }
 
+        public static bool IsBodyPattern(Feature feature)
+        {
+            if (feature == null) return false;
+            try
+            {
+                object definition = feature.GetDefinition();
+                var linear = definition as LinearPatternFeatureData;
+                if (linear != null) return linear.BodyPattern;
+                var curve = definition as CurveDrivenPatternFeatureData;
+                if (curve != null) return curve.BodyPattern;
+                var circular = definition as CircularPatternFeatureData;
+                if (circular != null) return circular.BodyPattern;
+            }
+            catch (Exception ex) { Debug.WriteLine("[HOLE FAMILY] BodyPattern check failed: " + ex.Message); }
+            return false;
+        }
+
         public static int GetPatternInstances(Feature feature)
         {
             try
@@ -137,12 +154,18 @@ namespace ADDIN.HoleManagement
                 object definition = feature.GetDefinition();
                 var linear = definition as LinearPatternFeatureData;
                 if (linear != null)
-                    return Math.Max(1, TwoDirection(linear.D1TotalInstances, linear.D2TotalInstances,
+                {
+                    int d2 = linear.GetD2AxisType() != 0 ? linear.D2TotalInstances : 1;
+                    return Math.Max(1, TwoDirection(linear.D1TotalInstances, d2,
                         linear.D2PatternSeedOnly) - linear.GetSkippedItemCount());
+                }
                 var curve = definition as CurveDrivenPatternFeatureData;
                 if (curve != null)
-                    return Math.Max(1, TwoDirection(curve.D1InstanceCount, curve.D2InstanceCount,
+                {
+                    int d2 = curve.Dir2Specified ? curve.D2InstanceCount : 1;
+                    return Math.Max(1, TwoDirection(curve.D1InstanceCount, d2,
                         curve.D2PatternSeedOnly) - curve.GetSkippedItemCount());
+                }
                 var circular = definition as CircularPatternFeatureData;
                 if (circular != null)
                     return Math.Max(1, (circular.TotalInstances2 > 0 ? circular.TotalInstances2 : circular.TotalInstances)

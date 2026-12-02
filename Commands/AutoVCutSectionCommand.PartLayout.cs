@@ -8,22 +8,6 @@ namespace ADDIN.Commands
 {
     internal sealed partial class AutoVCutSectionCommand
     {
-        private sealed class PartSectionMember
-        {
-            internal string Name;
-            internal bool Vertical;
-            internal AssemblySectionLayout Annotations;
-            internal List<PartSectionMarkLayout> Marks;
-        }
-
-        private static bool SamePartSectionScope(string path, string config,
-            string otherPath, string otherConfig)
-        {
-            return !string.IsNullOrWhiteSpace(path) && !string.IsNullOrWhiteSpace(otherPath) &&
-                string.Equals(path, otherPath, StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(config ?? "", otherConfig ?? "", StringComparison.OrdinalIgnoreCase);
-        }
-
         private static SolidWorks.Interop.sldworks.View GetPartSectionBase(
             SolidWorks.Interop.sldworks.View view)
         {
@@ -35,23 +19,6 @@ namespace ADDIN.Commands
                 view = view.GetBaseView() as SolidWorks.Interop.sldworks.View;
             }
             return null;
-        }
-
-        private bool SamePartSectionBase(SolidWorks.Interop.sldworks.View candidate,
-            SolidWorks.Interop.sldworks.View parent)
-        {
-            var root = GetPartSectionBase(candidate);
-            var model = root == null ? null : root.ReferencedDocument as ModelDoc2;
-            var expected = parent.ReferencedDocument as ModelDoc2;
-            if (model == null || expected == null || model.GetType() != (int)swDocumentTypes_e.swDocPART)
-                return false;
-            string path = expected.GetPathName();
-            if (!string.IsNullOrWhiteSpace(path))
-                return SamePartSectionScope(path, parent.ReferencedConfiguration,
-                    model.GetPathName(), root.ReferencedConfiguration);
-            return app.IsSame(model, expected) == (int)swObjectEquality.swObjectSame &&
-                string.Equals(parent.ReferencedConfiguration, root.ReferencedConfiguration,
-                    StringComparison.OrdinalIgnoreCase);
         }
 
         private static double[] GetPartProfileBounds(SolidWorks.Interop.sldworks.View view)
@@ -105,9 +72,8 @@ namespace ADDIN.Commands
             return IsPositiveAssemblySize(width) && IsPositiveAssemblySize(height);
         }
 
-        // All cap calculations use unbroken geometry. A protected jog in one
-        // section limits the entire group's scale, never just that section.
-        private static double GetPartCommonScaleCap(SolidWorks.Interop.sldworks.View view,
+        // Fit only the new section, using its own unbroken geometry and jogs.
+        private static double GetPartSectionScaleCap(SolidWorks.Interop.sldworks.View view,
             bool vertical, double chosen, double targetWidth, double targetHeight)
         {
             var profile = GetDisplayedSegments(view);
@@ -135,7 +101,7 @@ namespace ADDIN.Commands
             return cap;
         }
 
-        private SolidWorks.Interop.sldworks.View SynchronizePartSectionLayout(
+        private SolidWorks.Interop.sldworks.View FinalizePartSectionLayout(
             ModelDoc2 drawing, DrawingDoc drawingDoc, SolidWorks.Interop.sldworks.View section,
             SolidWorks.Interop.sldworks.View parent, bool verticalCut, List<VCutBendInfo> relevant,
             bool hasUra, bool omoteVisible, out bool omoteVerified, out int blocks,
@@ -146,42 +112,17 @@ namespace ADDIN.Commands
             Sheet sheet = drawingDoc.GetCurrentSheet() as Sheet;
             double sheetWidth = 0, sheetHeight = 0, unitWidth, unitHeight;
             if (sheet == null || !TryGetPartUnitSize(parent, out unitWidth, out unitHeight))
-                throw new InvalidOperationException("Không đọc được kích thước chi tiết để tính tỉ lệ chung.");
+                throw new InvalidOperationException("Không đọc được kích thước chi tiết để tính tỉ lệ mặt cắt.");
             sheet.GetSize(ref sheetWidth, ref sheetHeight);
-            var members = new List<PartSectionMember>();
-            for (var view = drawingDoc.GetFirstView() as SolidWorks.Interop.sldworks.View;
-                view != null; view = view.GetNextView() as SolidWorks.Interop.sldworks.View)
-            {
-                if (view.GetSection() == null || !SamePartSectionBase(view, parent)) continue;
-                // Unbreak/scale/rebreak may replace the temporary cut body.
-                // Remove our generated symbol before that topology changes;
-                // it is recreated on the final visible skin below.
-                RemoveOwnedOmoteMarks(drawing, view);
-                members.Add(new PartSectionMember { Name = view.GetName2(),
-                    Annotations = view.GetName2() == newName ? null : CaptureAssemblySectionLayout(view) });
-            }
-            if (!members.Any(m => m.Name == newName))
-                throw new InvalidOperationException("Không xác định được nhóm mặt cắt của chi tiết.");
-            members = members.OrderBy(m => m.Name, StringComparer.Ordinal).ToList();
-            foreach (var member in members)
-            {
-                var view = UnbreakAssemblySectionView(drawing, drawingDoc, FindSectionView(drawingDoc, member.Name));
-                double[] box = GetPartProfileBounds(view);
-                member.Vertical = member.Name == newName ? verticalCut : box != null && box[3] - box[1] > box[2] - box[0];
-                member.Marks = CapturePartSectionMarks(view);
-            }
+            section = UnbreakAssemblySectionView(drawing, drawingDoc, section);
+            var marks = CapturePartSectionMarks(section);
+            double targetWidth, targetHeight;
+            PartSectionLayoutPlanner.GetTargets(sheetWidth, sheetHeight, verticalCut, out targetWidth, out targetHeight);
             double chosen = PartSectionLayoutPlanner.CalculatePreferredScale(unitWidth, unitHeight, sheetWidth, sheetHeight);
-            if (!IsPositiveAssemblySize(chosen)) throw new InvalidOperationException("Không tính được tỉ lệ chung.");
+            if (!IsPositiveAssemblySize(chosen)) throw new InvalidOperationException("Không tính được tỉ lệ mặt cắt.");
             for (int capPass = 0; capPass < 3; capPass++)
             {
-                double cap = chosen;
-                foreach (var member in members)
-                {
-                    double targetWidth, targetHeight;
-                    PartSectionLayoutPlanner.GetTargets(sheetWidth, sheetHeight, member.Vertical, out targetWidth, out targetHeight);
-                    cap = Math.Min(cap, GetPartCommonScaleCap(FindSectionView(drawingDoc, member.Name),
-                        member.Vertical, chosen, targetWidth, targetHeight));
-                }
+                double cap = GetPartSectionScaleCap(section, verticalCut, chosen, targetWidth, targetHeight);
                 double reduced = PartSectionLayoutPlanner.RoundScale(cap, true);
                 if (Math.Abs(reduced - chosen) < 1e-9) break;
                 chosen = reduced;
@@ -191,19 +132,12 @@ namespace ADDIN.Commands
             var notes = new List<string>();
             for (int pass = 0; pass < 5 && !placed; pass++)
             {
-                foreach (var member in members)
-                {
-                    var view = UnbreakAssemblySectionView(drawing, drawingDoc, FindSectionView(drawingDoc, member.Name));
-                    view.UseParentScale = false; view.UseSheetScale = 0; view.ScaleDecimal = chosen;
-                }
+                section = UnbreakAssemblySectionView(drawing, drawingDoc, FindSectionView(drawingDoc, newName));
+                section.UseParentScale = false; section.UseSheetScale = 0; section.ScaleDecimal = chosen;
                 drawing.EditRebuild3();
-                foreach (var member in members)
-                {
-                    var view = FindSectionView(drawingDoc, member.Name);
-                    string restored = RestorePartSectionMarks(view, member.Marks);
-                    if (!string.IsNullOrWhiteSpace(restored)) notes.Add(restored);
-                }
                 section = FindSectionView(drawingDoc, newName);
+                string restored = RestorePartSectionMarks(section, marks);
+                if (!string.IsNullOrWhiteSpace(restored)) notes.Add(restored);
                 omoteVerified = hasUra && EnsureOmoteDisplaySide(drawing, section, section.GetSection() as DrSection, omoteVisible);
                 if (!inserted)
                 {
@@ -216,28 +150,23 @@ namespace ADDIN.Commands
                     }
                     inserted = true;
                     drawing.EditRebuild3();
-                    members.First(m => m.Name == newName).Marks = CapturePartSectionMarks(section);
+                    marks = CapturePartSectionMarks(section);
                 }
-                var sizes = new List<PartSectionLayoutSize>();
-                double fit = 1;
-                foreach (var member in members)
-                {
-                    double targetWidth, targetHeight;
-                    PartSectionLayoutPlanner.GetTargets(sheetWidth, sheetHeight, member.Vertical, out targetWidth, out targetHeight);
-                    string ignored;
-                    var view = AutoBreakSectionView(drawing, drawingDoc, FindSectionView(drawingDoc, member.Name),
-                        member.Vertical, member.Name == newName ? relevant : new List<VCutBendInfo>(),
-                        member.Vertical ? targetHeight : targetWidth, out ignored, true);
-                    double[] box = view.GetOutline() as double[];
-                    if (box == null || box.Length < 4) throw new InvalidOperationException("Không đo được giới hạn mặt cắt.");
-                    sizes.Add(new PartSectionLayoutSize { Name = member.Name, Vertical = member.Vertical,
-                        Width = box[2] - box[0], Height = box[3] - box[1] });
-                    fit = Math.Min(fit, Math.Min(targetWidth / (box[2] - box[0]), targetHeight / (box[3] - box[1])));
-                }
+                string breakNotice;
+                section = AutoBreakSectionView(drawing, drawingDoc, section, verticalCut, relevant,
+                    verticalCut ? targetHeight : targetWidth, out breakNotice, true);
+                if (!string.IsNullOrWhiteSpace(breakNotice)) notes.Add(breakNotice);
+                double[] outline = section.GetOutline() as double[];
+                if (outline == null || outline.Length < 4) throw new InvalidOperationException("Không đo được giới hạn mặt cắt.");
+                var sizes = new[] { new PartSectionLayoutSize { Name = newName, Vertical = verticalCut,
+                    Width = outline[2] - outline[0], Height = outline[3] - outline[1] } };
+                double fit = Math.Min(1, Math.Min(targetWidth / sizes[0].Width, targetHeight / sizes[0].Height));
                 var occupied = new List<double[]>();
+                // Existing views are read only as placement obstacles. Never
+                // rescale, unbreak, move or recreate their OMOTE/groove marks.
                 for (var view = drawingDoc.GetFirstView() as SolidWorks.Interop.sldworks.View;
                     view != null; view = view.GetNextView() as SolidWorks.Interop.sldworks.View)
-                    if (!members.Any(m => m.Name == view.GetName2()) && view.ReferencedDocument != null)
+                    if (view.GetName2() != newName && view.ReferencedDocument != null)
                     {
                         double[] box = view.GetOutline() as double[];
                         if (box != null && box.Length >= 4) occupied.Add(box);
@@ -247,16 +176,10 @@ namespace ADDIN.Commands
                     sheetWidth, sheetHeight, occupied, out centers);
                 if (placed)
                 {
-                    foreach (var member in members)
-                    {
-                        var view = FindSectionView(drawingDoc, member.Name);
-                        if (member.Annotations != null) RestoreAssemblySectionLayout(view, member.Annotations);
-                        double[] box = view.GetOutline() as double[], position = view.Position as double[];
-                        double[] center = centers[member.Name];
-                        view.RemoveAlignment();
-                        view.Position = new[] { position[0] + center[0] - (box[0] + box[2]) / 2,
-                            position[1] + center[1] - (box[1] + box[3]) / 2 };
-                    }
+                    double[] position = section.Position as double[], center = centers[newName];
+                    section.RemoveAlignment();
+                    section.Position = new[] { position[0] + center[0] - (outline[0] + outline[2]) / 2,
+                        position[1] + center[1] - (outline[1] + outline[3]) / 2 };
                     drawing.EditRebuild3();
                 }
                 else
@@ -267,22 +190,17 @@ namespace ADDIN.Commands
                 }
             }
             section = FindSectionView(drawingDoc, newName);
-            foreach (var member in members)
-            {
-                if (Math.Abs(FindSectionView(drawingDoc, member.Name).ScaleDecimal - section.ScaleDecimal) > 1e-9)
-                    throw new InvalidOperationException("Chưa đồng bộ đủ tỉ lệ các mặt cắt; hãy kiểm tra bản vẽ.");
-                string markNotice;
-                if (!UpdatePartOmoteSurfaceMark(drawing, drawingDoc,
-                    FindSectionView(drawingDoc, member.Name), out markNotice))
-                    notes.Add(member.Name + ": " + markNotice);
-            }
+            // Insert the triangle once on the final new section. Nothing is
+            // retained or subscribed for later flips, rebuilds or manual edits.
+            string markNotice;
+            if (!UpdatePartOmoteSurfaceMark(drawing, drawingDoc, section, out markNotice))
+                notes.Add(markNotice);
             drawing.EditRebuild3();
-            Log("PART SECTION LAYOUT shared=" + FormatSectionScale(section.ScaleDecimal) +
-                " unitMm=(" + Mm(unitWidth) + "," + Mm(unitHeight) + ") sections=" + members.Count +
+            Log("PART SECTION LAYOUT view=" + newName + " scale=" + FormatSectionScale(section.ScaleDecimal) +
+                " unitMm=(" + Mm(unitWidth) + "," + Mm(unitHeight) + ")" +
                 " placed=" + placed + " sheet=" + sheet.GetName());
             if (!placed) notes.Add("Chưa tìm được bố trí không chồng lấn; hãy kiểm tra khoảng trống trên tờ.");
-            notice = "Đã đồng bộ " + members.Count + " mặt cắt cùng chi tiết/configuration: " +
-                FormatSectionScale(section.ScaleDecimal) + (notes.Count == 0 ? "" : "\n" + string.Join("\n", notes.Distinct()));
+            notice = string.Join("\n", notes.Distinct());
             return section;
         }
     }

@@ -450,7 +450,15 @@ namespace ADDIN.UI
                 manager.GetSelectedObjectCount2(SecondEdgeMark) != 1
                     ? null : manager.GetSelectedObject6(1, SecondEdgeMark) as Edge;
         }
+        internal Action<Action> RunCompletion { get; set; }
+
         public void AfterClose()
+        {
+            if (RunCompletion == null) FinishAfterClose();
+            else RunCompletion(FinishAfterClose);
+        }
+
+        private void FinishAfterClose()
         {
             closing = true;
             shown = false;

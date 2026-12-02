@@ -29,6 +29,15 @@ namespace ADDIN.Commands
         private volatile bool cg25GlEnabled;
         private int cg25GlFrames;
         private int cg25GlCandidateId;
+        private volatile IntentOverlay cg25IntentOverlay;
+
+        private sealed class IntentOverlay
+        {
+            public double[][] Centers;
+            public double[] Radii;
+            public float R, G, B;
+            public Color[] Colors;
+        }
 
         private sealed class Cg25ControlResult
         {
@@ -208,6 +217,7 @@ namespace ADDIN.Commands
                         "Assembly hiện tại không khớp báo cáo. Chạy Check Hole lại.");
                 if (!(model is AssemblyDoc))
                     return Cg25PreviewFailure(candidateId, "NOT_ASSEMBLY", "Chỉ dùng Preview trên Assembly.");
+                ValidateReportState();
 
                 CheckHoleCg2ExpectedHoleRow row = lastReport.PartRelations.ExpectedHoleCandidates
                     .FirstOrDefault(x => x != null && x.Id == candidateId);
@@ -219,7 +229,7 @@ namespace ADDIN.Commands
                         "Candidate chưa có Entry/Exit hợp lệ.");
 
                 // Important: remove any previous render-event connection BEFORE reattaching.
-                Cg25ClearCandidatePreview();
+                ClearHolePreview();
 
                 // An OpenGL BufferSwapNotify view uses the TOP LEVEL model's axes.
                 // Do NOT transform the points to target Component2 local axes.
@@ -275,6 +285,73 @@ namespace ADDIN.Commands
                 xyz[1] * 1000, xyz[2] * 1000);
         }
 
+        public void ClearHolePreview() { ClearHolePreview("Clear"); }
+
+        private void ClearHolePreview(string reason)
+        {
+            if (lastReport != null) lastReport.IntentPreviewStatus = null;
+            bool attached = cg25GlView != null;
+            Cg25ClearCandidatePreview();
+            ClearProductionOverlay(reason);
+            if (!attached) return;
+            try
+            {
+                var active = swApp == null ? null : swApp.ActiveDoc as ModelDoc2;
+                if (active != null && reportModel != null && active.Equals(reportModel)) active.GraphicsRedraw2();
+            }
+            catch { /* viewport may be closing */ }
+        }
+
+        private string ShowConfirmedMissingPreview(IEnumerable<MissingHoleResult> rows)
+        {
+            return Cg25ShowIntentMarks(rows.Where(x => x.Verdict == MissingHoleVerdict.MISSING_HOLE_NG).ToArray());
+        }
+
+        private string Cg25ShowIntentMarks(MissingHoleResult[] rows)
+        {
+            try
+            {
+                ValidateReportState();
+                Cg25ClearCandidatePreview();
+                if (rows.Length == 0 || rows.Any(r => !lastReport.MissingIntent.Rows.Contains(r))) return "Không có vị trí Preview hợp lệ.";
+                var list = rows.Where(r => r.Evidence.Position.Valid).Take(128).ToArray();
+                if (list.Length == 0) return "Chưa có tọa độ hợp lệ để Preview.";
+                // Callers pass either one selected row or only confirmed NG rows.
+                // A mixed snapshot must never share the red NG style.
+                bool red = list.All(r => r.Verdict == MissingHoleVerdict.MISSING_HOLE_NG);
+                bool review = list.All(r => r.Verdict == MissingHoleVerdict.REVIEW_REQUIRED);
+                bool ok = list.All(r => r.Verdict == MissingHoleVerdict.ONE_SIDED_OK);
+                var frame = new IntentOverlay
+                {
+                    Centers = list.Select(r => r.Evidence.Entry.Valid ? r.Evidence.Entry.Array() : r.Evidence.Position.Array()).ToArray(),
+                    Radii = list.Select(r => Math.Max(0.0015, Math.Min(0.005, r.Evidence.DiameterMm * 0.0004))).ToArray(),
+                    R = red ? 1f : review ? 1f : ok ? 0.25f : 0.58f,
+                    G = red ? 0.08f : review ? 0.68f : ok ? 0.88f : 0.64f,
+                    B = red ? 0.08f : review ? 0.10f : ok ? 0.30f : 0.74f
+                };
+                ModelView view = reportModel.IActiveView;
+                if (view == null) return "Chưa có viewport. Dùng Tìm vị trí khi khung 3D mở.";
+                cg25GlView = view;
+                cg25GlFrames = 0;
+                cg25IntentOverlay = frame;
+                view.BufferSwapNotify += Cg25GlBufferSwap;
+                view.DestroyNotify2 += Cg25GlViewDestroy;
+                cg25GlEnabled = true;
+                reportModel.GraphicsRedraw2();
+                int frames = System.Threading.Interlocked.CompareExchange(ref cg25GlFrames, 0, 0);
+                Debug.WriteLine("[CHECK HOLE INTENT PREVIEW] points=" + list.Length + ", confirmedRed=" + red + ", frames=" + frames);
+                string count = list.Length.ToString(CultureInfo.InvariantCulture) + (list.Length < rows.Length ? "/" + rows.Length : "");
+                return frames > 0 ? "Đã hiện " + count + " dấu tạm trên 3D."
+                    : "Đã gắn " + count + " dấu tạm. Nếu viewport không vẽ OpenGL, dùng Tìm vị trí để zoom và chọn Part.";
+            }
+            catch (Exception ex)
+            {
+                ClearHolePreview();
+                Debug.WriteLine("[CHECK HOLE INTENT PREVIEW] " + ex.GetType().Name);
+                return "Không hiện được dấu tạm; dùng Tìm vị trí để kiểm tra trên 3D.";
+            }
+        }
+
         // Gently detach managed event handlers while a viewport is alive.
         // Never call Hide or Marshal.FinalReleaseComObject on SOLIDWORKS COM objects.
         private void Cg25ClearCandidatePreview()
@@ -284,6 +361,7 @@ namespace ADDIN.Commands
             cg25GlView = null;
             cg25GlEntry = null;
             cg25GlExit = null;
+            cg25IntentOverlay = null;
             cg25GlCandidateId = 0;
             if (previous != null)
             {
@@ -304,6 +382,7 @@ namespace ADDIN.Commands
             cg25GlView = null;
             cg25GlEntry = null;
             cg25GlExit = null;
+            cg25IntentOverlay = null;
             cg25GlCandidateId = 0;
             Debug.WriteLine("[CG25][FIX2_VIEW_DESTROY] DestroyType=" + destroyType);
             return 0;
@@ -314,7 +393,8 @@ namespace ADDIN.Commands
             if (!cg25GlEnabled) return 0;
             double[] entry = cg25GlEntry;
             double[] exit = cg25GlExit;
-            if (entry == null || exit == null) return 0;
+            IntentOverlay intent = cg25IntentOverlay;
+            if (intent == null && (entry == null || exit == null)) return 0;
 
             // Only draw when SOLIDWORKS actually has an OpenGL rendering context.
             // Some Enhanced Graphics / DirectX modes may not deliver this callback.
@@ -332,6 +412,21 @@ namespace ADDIN.Commands
                 Cg25GlBegin(0x0001u); // GL_LINES
                 begun = true;
 
+                if (intent != null)
+                {
+                    Cg25GlColor3f(intent.R, intent.G, intent.B);
+                    for (int i = 0; i < intent.Centers.Length; i++)
+                    {
+                        if (intent.Colors != null)
+                        {
+                            Color color = intent.Colors[i];
+                            Cg25GlColor3f(color.R / 255f, color.G / 255f, color.B / 255f);
+                        }
+                        Cg25GlCross(intent.Centers[i], intent.Radii[i]);
+                    }
+                }
+                else
+                {
                 // Green marker is larger than orange, so two points 2 mm apart
                 // remain distinguishable even in a face-normal view.
                 Cg25GlColor3f(0.2f, 1.0f, 0.2f);
@@ -342,6 +437,7 @@ namespace ADDIN.Commands
                 Cg25GlColor3f(1.0f, 1.0f, 1.0f);
                 Cg25GlVertex3d(entry[0], entry[1], entry[2]);
                 Cg25GlVertex3d(exit[0], exit[1], exit[2]);
+                }
                 Cg25GlEnd();
                 begun = false;
                 int rendered = System.Threading.Interlocked.Increment(ref cg25GlFrames);

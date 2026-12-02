@@ -86,7 +86,7 @@ namespace ADDIN
             {
                 btnDxfSource = CreateCheckDxfButton("btnDxfSource");
                 btnDxfSource.Click -= btnCheckDxf_Click;
-                btnDxfSource.Click += (s, e) => ChooseDxfSourceDirectory();
+                BindAddinCommand(btnDxfSource, (s, e) => ChooseDxfSourceDirectory());
                 btnDxfSource.Text = "THƯ MỤC DXF";
                 btnDxfSource.Enabled = false;
                 btnDxfSource.Visible = false;
@@ -96,7 +96,7 @@ namespace ADDIN
             {
                 btnStandaloneCurveMacro = CreateCheckDxfButton("btnStandaloneCurveMacro");
                 btnStandaloneCurveMacro.Click -= btnCheckDxf_Click;
-                btnStandaloneCurveMacro.Click += (s, e) => RunStandaloneCurveMacro();
+                BindAddinCommand(btnStandaloneCurveMacro, (s, e) => RunStandaloneCurveMacro());
                 btnStandaloneCurveMacro.Text = "CHECK ĐƯỜNG";
                 btnStandaloneCurveMacro.Subtitle = "Macro rời Drawing / DXF";
                 btnStandaloneCurveMacro.Visible = false;
@@ -124,7 +124,7 @@ namespace ADDIN
                 SubtitleColor = Color.FromArgb(70, 95, 130),
                 Font = new Font("Segoe UI", 8.25F, FontStyle.Bold), TabIndex = 30
             };
-            button.Click += btnCheckDxf_Click;
+            BindAddinCommand(button, btnCheckDxf_Click);
             return button;
         }
 

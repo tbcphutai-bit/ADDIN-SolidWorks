@@ -160,14 +160,13 @@ namespace ADDIN.Commands
                     drawing.EditRebuild3();
                 }
 
-                string scaleNotice = SynchronizeAssemblySectionScales(drawing, drawingDoc, section, parent);
+                ApplyAssemblySectionScale(drawingDoc, section, parent);
                 drawing.EditRebuild3();
 
                 bool sideVerified = EnsureAssemblyOuterSide(drawing, section, drSection,
                     outer, omoteVisible);
                 int dimensions = AddAssemblySectionDimensions(drawing, drawingDoc, section,
                     outer.ComponentKey, outsideMinimum, out string dimensionNotice);
-                if (!string.IsNullOrWhiteSpace(scaleNotice)) dimensionNotice += "\n" + scaleNotice;
                 string breakNotice;
                 string parentName = parent.GetName2();
                 section = AutoBreakAssemblySectionView(drawing, drawingDoc, section,
@@ -518,70 +517,27 @@ namespace ADDIN.Commands
                     RemapAssemblyAnnotation(annotation.Y, layout.Bounds[1], layout.Bounds[3], bounds[1], bounds[3]), 0);
         }
 
-        private string SynchronizeAssemblySectionScales(ModelDoc2 drawing, DrawingDoc drawingDoc,
+        private void ApplyAssemblySectionScale(DrawingDoc drawingDoc,
             SolidWorks.Interop.sldworks.View section, SolidWorks.Interop.sldworks.View parent)
         {
             double width, height, depth;
             Sheet sheet = drawingDoc.GetCurrentSheet() as Sheet;
             if (sheet == null || !TryGetAssemblyUnitSize(parent, out width, out height, out depth))
-                throw new InvalidOperationException("Không đọc được kích thước unit để tính tỉ lệ chung.");
+                throw new InvalidOperationException("Không đọc được kích thước unit để tính tỉ lệ mặt cắt.");
             double sheetWidth = 0, sheetHeight = 0;
             sheet.GetSize(ref sheetWidth, ref sheetHeight);
             double chosen = CalculateAssemblyUnitSectionScale(width, height, depth,
                 sheetWidth, sheetHeight);
             if (!IsPositiveAssemblySize(chosen))
-                throw new InvalidOperationException("Không tính được tỉ lệ chung cho mặt cắt Assembly.");
-            ModelDoc2 unit = parent.ReferencedDocument as ModelDoc2;
-            string unitPath = unit.GetPathName(), config = parent.ReferencedConfiguration;
-            var changed = new List<SolidWorks.Interop.sldworks.View>();
-            var resized = new HashSet<string>(StringComparer.Ordinal);
-            var layouts = new Dictionary<string, AssemblySectionLayout>(StringComparer.Ordinal);
-            var notices = new List<string>();
-            for (var view = drawingDoc.GetFirstView() as SolidWorks.Interop.sldworks.View;
-                view != null; view = view.GetNextView() as SolidWorks.Interop.sldworks.View)
-            {
-                if (view.GetSection() == null) continue;
-                ModelDoc2 referenced = view.ReferencedDocument as ModelDoc2;
-                if (referenced == null || !SameAssemblySectionUnit(unitPath, config,
-                    referenced.GetPathName(), view.ReferencedConfiguration)) continue;
-                if (Math.Abs(view.ScaleDecimal - chosen) > 1e-9)
-                {
-                    resized.Add(view.GetName2());
-                    if (view.GetName2() != section.GetName2())
-                        layouts.Add(view.GetName2(), CaptureAssemblySectionLayout(view));
-                }
-                view.UseParentScale = false;
-                view.UseSheetScale = 0;
-                if (resized.Contains(view.GetName2())) view.ScaleDecimal = chosen;
-                changed.Add(view);
-            }
-            drawing.EditRebuild3();
-            foreach (var existing in changed.Where(v => v.GetName2() != section.GetName2() &&
-                resized.Contains(v.GetName2())))
-            {
-                // Existing dimensions and cut direction remain associative.
-                // Old break locations must be replanned at the common scale.
-                var oldSection = UnbreakAssemblySectionView(drawing, drawingDoc, existing);
-                oldSection.UpdateViewDisplayGeometry();
-                double[] oldBox = oldSection.GetOutline() as double[];
-                if (oldBox == null || oldBox.Length < 4) continue;
-                bool vertical = oldBox[3] - oldBox[1] > oldBox[2] - oldBox[0];
-                string ignored;
-                oldSection = AutoBreakAssemblySectionView(drawing, drawingDoc, oldSection,
-                    vertical, out ignored, parent);
-                if (!string.IsNullOrWhiteSpace(ignored))
-                {
-                    Log("ASSEMBLY SCALE existing view: " + ignored);
-                    notices.Add(oldSection.GetName2() + ": " + ignored);
-                }
-                // Keep the user's existing placement and reposition only the
-                // dimension text that SOLIDWORKS leaves in unbroken coordinates.
-                RestoreAssemblySectionLayout(oldSection, layouts[oldSection.GetName2()]);
-            }
-            Log("ASSEMBLY SCALE shared=" + FormatSectionScale(chosen) +
+                throw new InvalidOperationException("Không tính được tỉ lệ mặt cắt Assembly.");
+            // Scale the newly created section only. Existing sections retain
+            // their own scales, break locations, dimensions and placement.
+            section.UseParentScale = false;
+            section.UseSheetScale = 0;
+            section.ScaleDecimal = chosen;
+            Log("ASSEMBLY SCALE view=" + section.GetName2() + " scale=" + FormatSectionScale(chosen) +
                 " unitMm=(" + Mm(width) + "," + Mm(height) + "," + Mm(depth) + ")" +
-                " sectionCount=" + changed.Count + " sheet=" + sheet.GetName());
-            return string.Join("\n", notices);
+                " sheet=" + sheet.GetName());
         }
 
         private static SolidWorks.Interop.sldworks.View UnbreakAssemblySectionView(

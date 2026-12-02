@@ -22,9 +22,11 @@ namespace ADDIN.Commands
         public int ProcessedCount { get; set; }
         public int SkippedCount { get; set; }
         public bool Canceled { get; set; }
+        public string AssemblyPath { get; set; } = "";
         public string DebugLogPath { get; set; }
         public List<SamePartGroupResult> Groups { get; } = new List<SamePartGroupResult>();
         public List<SamePartItemResult> Errors { get; } = new List<SamePartItemResult>();
+        public List<SamePartItemResult> ExcludedItems { get; } = new List<SamePartItemResult>();
         // Items successfully read but not assigned to a similarity group.
         public List<SamePartItemResult> UnmatchedItems { get; } = new List<SamePartItemResult>();
         public HashSet<int> HighlightRowIndexes { get; } = new HashSet<int>();
@@ -164,8 +166,90 @@ namespace ADDIN.Commands
         public string PartPath { get; set; }
         public string AssemblyPath { get; set; }
         public string Configuration { get; set; }
+        public bool HasComponentReference { get; set; }
         public string Material { get; set; }
         public string Thickness { get; set; }
+    }
+
+    internal sealed class SamePartBomScope
+    {
+        private readonly string bomDocumentPath;
+        internal string AssemblyPath { get; }
+        internal string AssemblyDirectory { get; }
+
+        private SamePartBomScope(string documentPath, string assemblyPath)
+        {
+            bomDocumentPath = documentPath;
+            AssemblyPath = assemblyPath;
+            AssemblyDirectory = Path.GetDirectoryName(assemblyPath);
+        }
+
+        internal static SamePartBomScope FromTable(ModelDoc2 document, ITableAnnotation table)
+        {
+            try
+            {
+                string documentPath = NormalizeFilePath(document?.GetPathName());
+                var bom = table as IBomTableAnnotation;
+                var feature = bom?.BomFeature as BomFeature;
+                string assemblyPath = NormalizeFilePath(feature?.GetReferencedModelName());
+                if (documentPath.Length == 0 ||
+                    !string.Equals(Path.GetExtension(assemblyPath), ".SLDASM", StringComparison.OrdinalIgnoreCase))
+                    return null;
+                if (document is AssemblyDoc &&
+                    !string.Equals(documentPath, assemblyPath, StringComparison.OrdinalIgnoreCase))
+                    return null;
+
+                return new SamePartBomScope(documentPath, assemblyPath);
+            }
+            catch (COMException)
+            {
+                return null;
+            }
+        }
+
+        internal bool MatchesDocument(ModelDoc2 document)
+        {
+            try
+            {
+                string path = NormalizeFilePath(document?.GetPathName());
+                return string.Equals(path, bomDocumentPath, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(path, AssemblyPath, StringComparison.OrdinalIgnoreCase);
+            }
+            catch (COMException)
+            {
+                return false;
+            }
+        }
+
+        internal string GetExclusionReason(SamePartCheckTarget target, string normalizedPartPath)
+        {
+            if (!target.HasComponentReference)
+                return "BOM thiếu liên kết component đã xác minh.";
+            if (normalizedPartPath.Length == 0)
+                return "Component thiếu đường dẫn tuyệt đối.";
+            if (!string.Equals(Path.GetExtension(normalizedPartPath), ".SLDPRT", StringComparison.OrdinalIgnoreCase))
+                return "Phạm vi so sánh chỉ gồm tệp chi tiết SLDPRT.";
+            if (!string.Equals(Path.GetDirectoryName(normalizedPartPath), AssemblyDirectory, StringComparison.OrdinalIgnoreCase))
+                return "Tệp chi tiết nằm ngoài thư mục của assembly nguồn.";
+            if (string.IsNullOrWhiteSpace(target.Configuration))
+                return "BOM thiếu cấu hình tham chiếu của component.";
+            return "";
+        }
+
+        internal static string NormalizeFilePath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return "";
+            try
+            {
+                path = path.Trim();
+                string root = Path.GetPathRoot(path);
+                // A drive-relative path or a path rooted on the current drive is not fully qualified.
+                return root != null && root.Length > 2 ? Path.GetFullPath(path) : "";
+            }
+            catch (ArgumentException) { return ""; }
+            catch (NotSupportedException) { return ""; }
+            catch (PathTooLongException) { return ""; }
+        }
     }
 
     public sealed class CheckSamePartRunner
@@ -175,6 +259,7 @@ namespace ADDIN.Commands
         private readonly SamePartToleranceOptions toleranceOptions;
         private readonly List<string> debugLines = new List<string>();
         private string topLevelAssemblyPath = "";
+        internal SamePartBomScope BomScope { get; set; }
 
         public CheckSamePartRunner(
             ISldWorks app,
@@ -193,23 +278,33 @@ namespace ADDIN.Commands
         {
             SamePartCheckResult result = new SamePartCheckResult();
             debugLines.Clear();
-            ModelDoc2 originalDocument = swApp == null ? null : swApp.ActiveDoc as ModelDoc2;
-            topLevelAssemblyPath = GetAssemblyPath(originalDocument);
+            if (swApp == null || gridBom == null)
+                return result;
+
+            ModelDoc2 originalDocument = swApp.ActiveDoc as ModelDoc2;
+            SamePartBomScope scope = BomScope;
+            if (scope == null || !scope.MatchesDocument(originalDocument))
+            {
+                result.Message = "CHECK SAME PART cần BOM chi tiết của assembly đang kiểm tra. "
+                    + "Mở bản vẽ có BOM của assembly rồi bấm Cập nhật BOM.";
+                return result;
+            }
+
+            result.AssemblyPath = scope.AssemblyPath;
+            topLevelAssemblyPath = scope.AssemblyPath;
             bool oldCommandInProgress = false;
             Dictionary<string, SamePartItemResult> processedTargets =
                 new Dictionary<string, SamePartItemResult>(StringComparer.OrdinalIgnoreCase);
+            var excludedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             List<SamePartItemResult> items = new List<SamePartItemResult>();
 
             try
             {
-                if (swApp == null || gridBom == null)
-                    return result;
-
                 oldCommandInProgress = swApp.CommandInProgress;
                 swApp.CommandInProgress = true;
                 result.CheckedCount = CountCheckedRows();
                 progressStarted?.Invoke(result.CheckedCount);
-                Log("===== RUN START ===== rows=" + result.CheckedCount);
+                Log("===== RUN START ===== rows=" + result.CheckedCount + ", assembly=" + scope.AssemblyPath);
 
                 foreach (DataGridViewRow row in gridBom.Rows)
                 {
@@ -238,11 +333,25 @@ namespace ADDIN.Commands
                             break;
                         }
 
-                        string key = ((target.PartPath ?? "").Trim() + "|" +
-                            (target.Configuration ?? "").Trim()).ToUpperInvariant();
-                        if (key == "|")
+                        string partPath = SamePartBomScope.NormalizeFilePath(target.PartPath);
+                        string exclusion = scope.GetExclusionReason(target, partPath);
+                        if (exclusion.Length != 0)
+                        {
+                            string excludedKey = row.Index + "|" + (partPath.Length == 0 ? target.PartPath : partPath)
+                                + "|" + target.Configuration + "|" + exclusion;
+                            if (excludedKeys.Add(excludedKey))
+                            {
+                                var skipped = CreateItemResult(target);
+                                skipped.Error = exclusion;
+                                result.ExcludedItems.Add(skipped);
+                                result.SkippedCount++;
+                                Log($"SKIP OUT_OF_SCOPE | BOM={target.BuhinNo} | {target.PartPath} | {exclusion}");
+                            }
                             continue;
+                        }
 
+                        target.PartPath = partPath;
+                        string key = partPath + "|" + target.Configuration.Trim();
                         SamePartItemResult existingItem;
                         if (processedTargets.TryGetValue(key, out existingItem))
                         {
@@ -251,7 +360,6 @@ namespace ADDIN.Commands
                         }
 
                         SamePartItemResult item = CheckTarget(target, isCancellationRequested);
-                        AddAssemblyPath(item, target.AssemblyPath);
                         processedTargets[key] = item;
                         if (!string.IsNullOrWhiteSpace(item.Error))
                         {
@@ -271,7 +379,7 @@ namespace ADDIN.Commands
                 }
 
                 if (!result.Canceled)
-                    BuildGroups(items, result);
+                    BuildGroups(items, result, isCancellationRequested);
             }
             catch (OperationCanceledException)
             {
@@ -279,20 +387,20 @@ namespace ADDIN.Commands
             }
             finally
             {
+                foreach (SamePartItemResult item in processedTargets.Values)
+                    ReleaseNativeBodies(item);
                 try { swApp.CommandInProgress = oldCommandInProgress; } catch { }
                 RestoreDocument(originalDocument);
                 Log("===== RUN END ===== processed=" + result.ProcessedCount
                     + ", groups=" + result.Groups.Count + ", errors=" + result.Errors.Count
-                    + ", canceled=" + result.Canceled);
+                    + ", canceled=" + result.Canceled + ", excluded=" + result.ExcludedItems.Count);
                 result.DebugLogPath = SaveDebugLog();
             }
 
             return result;
         }
 
-        private SamePartItemResult CheckTarget(
-            SamePartCheckTarget target,
-            Func<bool> isCancellationRequested)
+        private static SamePartItemResult CreateItemResult(SamePartCheckTarget target)
         {
             SamePartItemResult item = new SamePartItemResult
             {
@@ -308,7 +416,14 @@ namespace ADDIN.Commands
                 ThicknessKey = NormalizeThickness(target.Thickness)
             };
             AddAssemblyPath(item, target.AssemblyPath);
+            return item;
+        }
 
+        private SamePartItemResult CheckTarget(
+            SamePartCheckTarget target,
+            Func<bool> isCancellationRequested)
+        {
+            SamePartItemResult item = CreateItemResult(target);
             string partPath = (target.PartPath ?? "").Trim();
             if (partPath.Length == 0 || !File.Exists(partPath) ||
                 !string.Equals(Path.GetExtension(partPath), ".SLDPRT", StringComparison.OrdinalIgnoreCase))
@@ -362,10 +477,12 @@ namespace ADDIN.Commands
                 }
 
                 item.Configuration = sourceConfiguration;
-                part.ForceRebuild3(false);
+                if (!part.ForceRebuild3(false))
+                {
+                    item.Error = "Không dựng lại được mô hình 3D sau chấn.";
+                    return item;
+                }
                 ThrowIfCanceled(isCancellationRequested);
-                item.FoldedSignature = GeometrySignatureBuilder.Create(part, isCancellationRequested);
-                item.FoldedCandidateSignature = GeometrySignatureBuilder.CreateCandidate(part, isCancellationRequested);
                 item.FoldedBroadSignature = GeometrySignatureBuilder.CreateBroad(
                     part,
                     isCancellationRequested,
@@ -374,16 +491,6 @@ namespace ADDIN.Commands
                 item.FoldedBroadSummary = foldedBroadSummary;
                 item.FoldedBroadMetrics = foldedBroadMetrics;
                 item.FoldedGeometry = SamePartGeometryVerifier.Capture(part);
-                item.FoldedOrientationSignature = GeometrySignatureBuilder.CreateOrientation(part, isCancellationRequested);
-                item.FoldedChiralitySignature = GeometrySignatureBuilder.CreateChirality(part, isCancellationRequested);
-                GeometrySignatureBuilder.CreateFeatureDiagnostics(
-                    part,
-                    out string mirrorSignature,
-                    out string operationSignature,
-                    out string featureTrace);
-                item.FeatureMirrorSignature = mirrorSignature;
-                item.FeatureOperationSignature = operationSignature;
-                item.FeatureTrace = featureTrace;
 
                 string flatConfiguration = FindFlatConfiguration(part, sourceConfiguration);
                 if (flatConfiguration.Length == 0 || !TryShowConfiguration(part, flatConfiguration))
@@ -393,10 +500,12 @@ namespace ADDIN.Commands
                 }
 
                 item.FlatConfiguration = flatConfiguration;
-                part.ForceRebuild3(false);
+                if (!part.ForceRebuild3(false))
+                {
+                    item.Error = "Không dựng lại được cấu hình phôi trải.";
+                    return item;
+                }
                 ThrowIfCanceled(isCancellationRequested);
-                item.FlatSignature = GeometrySignatureBuilder.Create(part, isCancellationRequested);
-                item.FlatCandidateSignature = GeometrySignatureBuilder.CreateCandidate(part, isCancellationRequested);
                 item.FlatBroadSignature = GeometrySignatureBuilder.CreateBroad(
                     part,
                     isCancellationRequested,
@@ -408,35 +517,25 @@ namespace ADDIN.Commands
                 item.FlatProfileMetrics = GeometrySignatureBuilder.CreateFlatProfileMetrics(
                     part,
                     isCancellationRequested,
-                    out string flatProfileExact,
-                    out string flatProfileCandidate,
+                    out _,
+                    out _,
                     out string flatProfileSummary);
                 item.FlatProfileSummary = flatProfileSummary;
-                item.FlatOrientationSignature = GeometrySignatureBuilder.CreateOrientation(part, isCancellationRequested);
-                item.FlatChiralitySignature = GeometrySignatureBuilder.CreateChirality(part, isCancellationRequested);
 
-                if (item.FoldedSignature.Length == 0 || item.FlatSignature.Length == 0)
+                if (item.FoldedGeometry.InvalidReason.Length > 0 || item.FlatGeometry.InvalidReason.Length > 0)
                 {
-                    item.Error = "Khong tao duoc chu ky hinh hoc cua chi tiet.";
-                    item.TechnicalDetails = item.Error;
-                    item.UnverifiedReasonFriendly = "Không tạo được chữ ký hình học của chi tiết.";
-                }
-                else if (item.FoldedGeometry == null || item.FlatGeometry == null ||
-                    item.FoldedGeometry.InvalidReason.Length > 0 ||
-                    item.FlatGeometry.InvalidReason.Length > 0)
-                {
-                    item.Error = "KHONG DU DU LIEU HINH HOC: Folded="
-                        + (item.FoldedGeometry == null ? "null" : item.FoldedGeometry.InvalidReason)
-                        + "; Flat="
-                        + (item.FlatGeometry == null ? "null" : item.FlatGeometry.InvalidReason);
-                    item.TechnicalDetails = item.Error;
-                    item.UnverifiedReasonFriendly = SamePartReportV2Snapshot.GetFriendlyUnverifiedReason(item.Error);
+                    item.TechnicalDetails = "KHONG DU DU LIEU HINH HOC: Folded="
+                        + item.FoldedGeometry.InvalidReason + "; Flat=" + item.FlatGeometry.InvalidReason;
+                    item.UnverifiedReasonFriendly = SamePartReportV2Snapshot.GetFriendlyUnverifiedReason(item.TechnicalDetails);
+                    if (!item.FoldedGeometry.CanCompare || !item.FlatGeometry.CanCompare)
+                        item.Error = item.TechnicalDetails;
                 }
                 LogItem(item);
                 return item;
             }
             catch (OperationCanceledException)
             {
+                ReleaseNativeBodies(item);
                 throw;
             }
             catch (Exception ex)
@@ -459,580 +558,168 @@ namespace ADDIN.Commands
             }
         }
 
-        private void PopulateGroupExplanations(SamePartGroupResult group)
+        private static void ReleaseNativeBodies(SamePartItemResult item)
         {
-            if (group == null) return;
-            string status = group.Status ?? "";
-            string mat = string.Join(", ", group.Items.Select(x => x.Material).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct(StringComparer.OrdinalIgnoreCase));
-            string thk = string.Join(", ", group.Items.Select(x => x.Thickness).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct(StringComparer.OrdinalIgnoreCase));
-            if (string.IsNullOrEmpty(mat)) mat = "Theo mô hình";
-            if (string.IsNullOrEmpty(thk)) thk = "Theo mô hình";
-
-            switch (status)
-            {
-                case "SAME FULL":
-                    group.VerificationStatus = "VERIFIED_SAME";
-                    group.FlatCheckStatus = "VERIFIED_SAME";
-                    group.FoldedCheckStatus = "VERIFIED_SAME";
-                    group.MeaningExplanation = "Các chi tiết trong nhóm này giống nhau hoàn toàn về hình học 3D, biên dạng phôi trải, vật liệu và bề dày tôn.";
-                    group.ComparisonExplanation = "Cùng vật liệu (" + mat + "), cùng bề dày (" + thk + " mm). Toàn bộ hình học 3D và phôi trải phẳng trùng khớp tuyệt đối.";
-                    group.NextStepGuidance = "Có thể quản lý chung một mã chi tiết hoặc gộp danh mục sản xuất. Cần kiểm tra yêu cầu bản vẽ trước khi dùng chung quy trình gia công.";
-                    break;
-
-                case "SAME TOLERANCE":
-                    group.VerificationStatus = "VERIFIED_SAME";
-                    group.FlatCheckStatus = "VERIFIED_SAME";
-                    group.FoldedCheckStatus = "VERIFIED_SAME";
-                    string tolStr = group.AppliedToleranceMm.HasValue ? group.AppliedToleranceMm.Value.ToString("F3", CultureInfo.InvariantCulture) + " mm" : "dung sai quy định";
-                    string devStr = group.ActualDeviationMm.HasValue ? group.ActualDeviationMm.Value.ToString("F4", CultureInfo.InvariantCulture) + " mm" : "trong giới hạn";
-                    group.MeaningExplanation = "Các chi tiết giống nhau về hình học và phôi trải trong phạm vi dung sai cho phép (" + tolStr + ").";
-                    group.ComparisonExplanation = "Cùng vật liệu (" + mat + ") và bề dày (" + thk + " mm). Sai lệch hình học thực tế đo được là " + devStr + " (nằm trong dung sai " + tolStr + ").";
-                    group.NextStepGuidance = "Kiểm tra dung sai lắp ghép và yêu cầu kỹ thuật của cụm chi tiết trước khi quyết định dùng thay thế cho nhau.";
-                    break;
-
-                case "SAME GEOMETRY":
-                    group.VerificationStatus = "VERIFIED_SAME";
-                    group.FlatCheckStatus = "VERIFIED_SAME";
-                    group.FoldedCheckStatus = "VERIFIED_SAME";
-                    group.MeaningExplanation = "Các chi tiết có hình dạng hình học 3D hoàn toàn giống nhau nhưng khác nhau về vật liệu hoặc bề dày tôn.";
-                    group.ComparisonExplanation = "Hình học 3D trùng khớp. Điểm khác biệt: " + group.Note;
-                    group.NextStepGuidance = "Không được dùng chung phôi dập do khác vật tư hoặc bề dày. Cần quản lý mã riêng theo đúng chỉ định vật liệu.";
-                    break;
-
-                case "SAME FLAT":
-                    group.FlatCheckStatus = "VERIFIED_SAME";
-                    if (group.FoldedCheckStatus == "INCONCLUSIVE")
-                    {
-                        group.VerificationStatus = "INCONCLUSIVE";
-                        group.MeaningExplanation = "Các chi tiết có biên dạng phôi phẳng (Flat-Pattern) tương đương nhau, nhưng trạng thái uốn/chấn 3D chưa đủ điều kiện để tự động xác minh.";
-                        group.ComparisonExplanation = "Biên dạng phẳng và các vị trí đột lỗ khi trải phẳng giống nhau. Trạng thái uốn gấp 3D chưa được kiểm chứng tự động; " + (group.Note ?? "");
-                        group.NextStepGuidance = "Cần mở mô hình 3D trên SOLIDWORKS để kiểm tra trực tiếp các bước uốn gấp trước khi quyết định dùng chung.";
-                    }
-                    else
-                    {
-                        group.FoldedCheckStatus = "VERIFIED_DIFFERENT";
-                        group.VerificationStatus = "VERIFIED_SAME";
-                        group.MeaningExplanation = "Các chi tiết có biên dạng phôi phẳng (Flat-Pattern) tương đương nhau, nhưng trạng thái uốn/chấn 3D khác nhau.";
-                        group.ComparisonExplanation = "Biên dạng phẳng và các vị trí đột lỗ khi trải phẳng giống nhau. Khác biệt ở các bước uốn gấp (góc uốn, chiều dài cạnh bẻ hoặc hướng bẻ).";
-                        group.NextStepGuidance = "Có thể tham khảo cắt chung phôi tấm phẳng (laser/turret punch), nhưng cần chạy chương trình chấn bẻ uốn riêng.";
-                    }
-                    break;
-
-                case "CHECK MIRROR":
-                    group.FlatCheckStatus = "VERIFIED_SAME";
-                    if (group.VerificationStatus == "INCONCLUSIVE")
-                    {
-                        group.FoldedCheckStatus = "INCONCLUSIVE";
-                        group.MeaningExplanation = "Các chi tiết có dấu hiệu đối xứng gương (Mirror), nhưng thuật toán chưa đủ dữ liệu hình học để tự động xác minh kết luận.";
-                        group.ComparisonExplanation = "Phát hiện dấu hiệu đối xứng qua chiều uốn hoặc lịch sử mô hình. Cần kiểm chứng trực tiếp bằng mắt hoặc đo đạc 3D.";
-                        group.NextStepGuidance = "Mở mô hình 3D để đối chiếu vị trí chấn uốn và lỗ đột; không được tự ý đổi chỗ chi tiết trái/phải.";
-                    }
-                    else
-                    {
-                        group.VerificationStatus = "VERIFIED_SAME";
-                        group.FoldedCheckStatus = "VERIFIED_SAME";
-                        group.MeaningExplanation = "Các chi tiết là cặp đối xứng gương (Mirror) của nhau (chi tiết bên trái / bên phải).";
-                        group.ComparisonExplanation = "Kích thước và biên dạng tương đương nhưng ngược chiều nhau qua mặt phẳng đối xứng (chirality đảo ngược).";
-                        group.NextStepGuidance = "Không được lắp lẫn cho nhau vì đối xứng trái/phải. Cần phân biệt rõ khi cấp phôi vào đồ gá uốn/hàn.";
-                    }
-                    break;
-
-                case "UNVERIFIED":
-                    group.VerificationStatus = "INCONCLUSIVE";
-                    group.FlatCheckStatus = "INCONCLUSIVE";
-                    group.FoldedCheckStatus = "INCONCLUSIVE";
-                    group.MeaningExplanation = "Hệ thống chưa đủ dữ liệu hình học để tự động xác minh kết luận cho các chi tiết này.";
-                    group.ComparisonExplanation = "Chi tiết có biên dạng đặc thù (dạng tròn xoay đồng trục hoặc mặt cong tự do) không đủ điểm neo độc lập để thuật toán kiểm chứng tự động.";
-                    group.NextStepGuidance = "Bấm nút 'Mở Part 3D' để kiểm tra trực tiếp kích thước và biên dạng trên SOLIDWORKS.";
-                    break;
-
-                case "NO_MATCH":
-                    group.VerificationStatus = "INCONCLUSIVE";
-                    group.FlatCheckStatus = "N/A";
-                    group.FoldedCheckStatus = "N/A";
-                    group.MeaningExplanation = "Chi tiết không tìm thấy đối tượng trùng trong phạm vi các chi tiết được chọn quét lần này.";
-                    group.ComparisonExplanation = "Chưa tìm thấy nhóm trùng trong lần quét này; chưa chứng minh khác nhau từng cặp đối với mọi chi tiết.";
-                    group.NextStepGuidance = "Nếu nghi ngờ có chi tiết trùng trong cụm khác, hãy chọn mở rộng phạm vi kiểm tra BOM.";
-                    break;
-
-                default:
-                    group.VerificationStatus = "INCONCLUSIVE";
-                    group.MeaningExplanation = "Hệ thống gặp lỗi trong quá trình đọc file hoặc gọi API SOLIDWORKS cho chi tiết này.";
-                    group.ComparisonExplanation = "Không thể truy xuất thông số hình học do lỗi đường dẫn, quyền truy cập hoặc file bị hỏng.";
-                    group.NextStepGuidance = "Kiểm tra lại đường dẫn file hoặc quyền truy cập của chi tiết trên ổ đĩa.";
-                    break;
-            }
+            item.FoldedGeometry?.ReleaseNativeBody();
+            item.FlatGeometry?.ReleaseNativeBody();
         }
 
-        private void BuildGroups(List<SamePartItemResult> items, SamePartCheckResult result)
+        private void BuildGroups(List<SamePartItemResult> items, SamePartCheckResult result,
+            Func<bool> isCancellationRequested)
         {
-            int groupNumber = 1;
-            HashSet<SamePartItemResult> groupedItems = new HashSet<SamePartItemResult>();
-            IEnumerable<IGrouping<string, SamePartItemResult>> rawFlatGroups = items
-                .Where(item => !string.IsNullOrWhiteSpace(item.FlatCandidateSignature))
-                .GroupBy(item => item.FlatCandidateSignature, StringComparer.Ordinal)
-                .Where(group => group.Count() > 1);
-
-            List<List<SamePartItemResult>> flatGroups = new List<List<SamePartItemResult>>();
-            foreach (IGrouping<string, SamePartItemResult> rawGroup in rawFlatGroups)
+            var ordered = items.OrderBy(item => SortBuhinNo(item.BuhinNo))
+                .ThenBy(item => item.PartPath, StringComparer.OrdinalIgnoreCase).ToList();
+            var matches = new List<SamePartGroupResult>();
+            MathUtility math = swApp.GetMathUtility() as MathUtility;
+            for (int first = 0; first < ordered.Count - 1; first++)
             {
-                List<SamePartItemResult> rawItems = rawGroup
-                    .OrderBy(item => SortBuhinNo(item.BuhinNo))
-                    .ThenBy(item => item.PartPath, StringComparer.OrdinalIgnoreCase)
-                    .ToList();
-                HashSet<SamePartItemResult> used = new HashSet<SamePartItemResult>();
-                foreach (SamePartItemResult seed in rawItems)
+                Application.DoEvents();
+                for (int second = first + 1; second < ordered.Count; second++)
                 {
-                    if (used.Contains(seed))
-                        continue;
-                    List<SamePartItemResult> profileGroup = new List<SamePartItemResult> { seed };
-                    foreach (SamePartItemResult candidate in rawItems)
-                    {
-                        if (ReferenceEquals(seed, candidate) || used.Contains(candidate))
-                            continue;
-                        if (profileGroup.All(existing =>
-                            AreFlatProfilesWithinTolerance(existing.FlatProfileMetrics,
-                                candidate.FlatProfileMetrics)
-                            && ConfirmSameGeometry(existing, candidate, true, 0.02)))
-                            profileGroup.Add(candidate);
-                    }
-                    if (profileGroup.Count < 2)
-                        continue;
-                    foreach (SamePartItemResult member in profileGroup)
-                        used.Add(member);
-                    flatGroups.Add(profileGroup);
+                    ThrowIfCanceled(isCancellationRequested);
+                    SamePartGroupResult match = ComparePair(ordered[first], ordered[second], math);
+                    if (match != null) matches.Add(match);
                 }
             }
 
-            foreach (List<SamePartItemResult> flatGroup in flatGroups
-                .OrderBy(group => group.Min(item => SortBuhinNo(item.BuhinNo))))
+            var matchedItems = new HashSet<SamePartItemResult>();
+            foreach (SamePartGroupResult match in matches)
             {
-                List<SamePartItemResult> groupItems = flatGroup
-                    .OrderBy(item => SortBuhinNo(item.BuhinNo))
-                    .ThenBy(item => item.PartPath, StringComparer.OrdinalIgnoreCase)
-                    .ToList();
-                int flatDirectionCount = groupItems
-                    .Select(item => item.FlatOrientationSignature ?? "")
-                    .Distinct(StringComparer.Ordinal)
-                    .Count();
-                int flatExactCount = groupItems
-                    .Select(item => item.FlatSignature ?? "")
-                    .Distinct(StringComparer.Ordinal)
-                    .Count();
-                int foldedInvariantCount = groupItems
-                    .Select(item => item.FoldedSignature ?? "")
-                    .Distinct(StringComparer.Ordinal)
-                    .Count();
-                int foldedCandidateCount = groupItems
-                    .Select(item => item.FoldedCandidateSignature ?? "")
-                    .Distinct(StringComparer.Ordinal)
-                    .Count();
-                int foldedDirectionCount = groupItems
-                    .Select(item => item.FoldedOrientationSignature ?? "")
-                    .Distinct(StringComparer.Ordinal)
-                    .Count();
-                int foldedChiralityCount = groupItems
-                    .Select(item => item.FoldedChiralitySignature ?? "")
-                    .Where(value => value.Length > 0 && value != "AMBIG" && value != "PLANAR")
-                    .Distinct(StringComparer.Ordinal)
-                    .Count();
-                int mirrorFeatureCount = groupItems
-                    .Select(item => item.FeatureMirrorSignature ?? "")
-                    .Where(value => value.Length > 0 && value != "NONE")
-                    .Distinct(StringComparer.Ordinal)
-                    .Count();
-                int featureOperationCount = groupItems
-                    .Select(item => item.FeatureOperationSignature ?? "")
-                    .Distinct(StringComparer.Ordinal)
-                    .Count();
-                double toleranceMm = Math.Max(0.001, Math.Min(0.20,
-                    Math.Min(toleranceOptions.EdgeLengthMm, toleranceOptions.HoleLinearMm)));
-
-                bool sameMaterial = groupItems.Select(item => item.MaterialKey).Distinct(StringComparer.OrdinalIgnoreCase).Count() == 1;
-                bool sameThickness = groupItems.Select(item => item.ThicknessKey).Distinct(StringComparer.OrdinalIgnoreCase).Count() == 1;
-
-                // Evaluate Folded comparison between seed and each member
-                bool allSameFolded = true;
-                double? foldedMaxDev = null;
-                string foldedOverallStatus = "VERIFIED_SAME";
-                string foldedOverallReason = "";
-
-                // Evaluate Mirror comparison between seed and each member
-                bool allMirrorFolded = true;
-                double? mirrorMaxDev = null;
-                string mirrorOverallStatus = "VERIFIED_SAME";
-                string mirrorOverallReason = "";
-
-                for (int i = 1; i < groupItems.Count; i++)
+                match.GroupNumber = result.Groups.Count + 1;
+                result.Groups.Add(match);
+                Log("GROUP " + match.GroupNumber + " | " + match.Status
+                    + " | Buhin=" + string.Join(",", match.Items.Select(item => item.BuhinNo))
+                    + " | " + match.VerificationReason);
+                foreach (SamePartItemResult item in match.Items)
                 {
-                    double? fDev;
-                    string fStatus, fReason;
-                    bool isFoldedSame = ConfirmSameGeometry(groupItems[0], groupItems[i], false, toleranceMm, out fDev, out fStatus, out fReason);
-                    if (isFoldedSame)
-                    {
-                        foldedMaxDev = foldedMaxDev.HasValue ? Math.Max(foldedMaxDev.Value, fDev ?? 0.0) : fDev;
-                    }
-                    else
-                    {
-                        allSameFolded = false;
-                        if (fStatus == "INCONCLUSIVE")
-                            foldedOverallStatus = "INCONCLUSIVE";
-                        else if (foldedOverallStatus != "INCONCLUSIVE")
-                            foldedOverallStatus = "VERIFIED_DIFFERENT";
-                        foldedOverallReason = fReason;
-                    }
-
-                    double? mDev;
-                    string mStatus, mReason;
-                    bool isMirror = ConfirmMirrorGeometry(groupItems[0], groupItems[i], false, toleranceMm, out mDev, out mStatus, out mReason);
-                    if (isMirror)
-                    {
-                        mirrorMaxDev = mirrorMaxDev.HasValue ? Math.Max(mirrorMaxDev.Value, mDev ?? 0.0) : mDev;
-                    }
-                    else
-                    {
-                        allMirrorFolded = false;
-                        if (mStatus == "INCONCLUSIVE")
-                            mirrorOverallStatus = "INCONCLUSIVE";
-                        else if (mirrorOverallStatus != "INCONCLUSIVE")
-                            mirrorOverallStatus = "VERIFIED_DIFFERENT";
-                        mirrorOverallReason = mReason;
-                    }
+                    matchedItems.Add(item);
+                    result.HighlightRowIndexes.Add(item.BomRowIndex);
                 }
+            }
 
-                SamePartGroupResult group = new SamePartGroupResult
+            foreach (SamePartItemResult item in ordered.Where(item => !matchedItems.Contains(item)))
+            {
+                if (!string.IsNullOrEmpty(item.UnverifiedReasonFriendly))
                 {
-                    GroupNumber = groupNumber++,
-                    AppliedToleranceMm = toleranceMm
-                };
-                // Ensure items are populated BEFORE calling PopulateGroupExplanations
-                group.Items.AddRange(groupItems);
-
-                if (allMirrorFolded)
-                {
-                    group.Status = "CHECK MIRROR";
-                    group.VerificationStatus = "VERIFIED_SAME";
-                    group.FlatCheckStatus = "VERIFIED_SAME";
-                    group.FoldedCheckStatus = "VERIFIED_SAME";
-                    group.ActualDeviationMm = mirrorMaxDev ?? 0.0000;
-                    group.Note = "Đã xác minh hình học đối xứng gương (Mirror) qua kiểm tra phản chiếu 3D; cần lưu ý chiều uốn.";
-                }
-                else if (mirrorOverallStatus == "INCONCLUSIVE" && (foldedChiralityCount > 1 || mirrorFeatureCount > 0))
-                {
-                    group.Status = "CHECK MIRROR";
-                    group.VerificationStatus = "INCONCLUSIVE";
-                    group.FlatCheckStatus = "VERIFIED_SAME";
-                    group.FoldedCheckStatus = "INCONCLUSIVE";
-                    group.ActualDeviationMm = null;
-                    group.Note = "Có dấu hiệu đối xứng gương (chirality hoặc feature), nhưng chưa đủ dữ liệu hình học để tự động xác minh; cần kiểm tra thủ công.";
-                }
-                else if (allSameFolded && sameMaterial && sameThickness)
-                {
-                    bool isExact = (foldedMaxDev.HasValue && foldedMaxDev.Value <= 0.0001) || (flatExactCount == 1 && foldedInvariantCount == 1);
-                    if (isExact)
-                    {
-                        group.Status = "SAME FULL";
-                        group.VerificationStatus = "VERIFIED_SAME";
-                        group.FlatCheckStatus = "VERIFIED_SAME";
-                        group.FoldedCheckStatus = "VERIFIED_SAME";
-                        group.ActualDeviationMm = 0.0000;
-                        group.Note = "Giống Flat-Pattern, trạng thái gấp, vật liệu và chiều dày hoàn toàn.";
-                    }
-                    else
-                    {
-                        group.Status = "SAME TOLERANCE";
-                        group.VerificationStatus = "VERIFIED_SAME";
-                        group.FlatCheckStatus = "VERIFIED_SAME";
-                        group.FoldedCheckStatus = "VERIFIED_SAME";
-                        group.ActualDeviationMm = foldedMaxDev;
-                        group.Note = "Đã xác minh hình học trùng khớp trong dung sai quy định.";
-                    }
-                }
-                else if (allSameFolded)
-                {
-                    group.Status = "SAME GEOMETRY";
-                    group.VerificationStatus = "VERIFIED_SAME";
-                    group.FlatCheckStatus = "VERIFIED_SAME";
-                    group.FoldedCheckStatus = "VERIFIED_SAME";
-                    group.ActualDeviationMm = foldedMaxDev;
-                    List<string> differences = new List<string>();
-                    if (!sameMaterial)
-                        differences.Add("vật liệu");
-                    if (!sameThickness)
-                        differences.Add("chiều dày tôn");
-                    group.Note = "Giống hình học 3D nhưng khác " + string.Join(" và ", differences) + ".";
+                    item.Error = item.TechnicalDetails;
+                    result.Errors.Add(item);
+                    result.HighlightRowIndexes.Add(item.BomRowIndex);
+                    result.SkippedCount++;
                 }
                 else
                 {
-                    if (foldedOverallStatus == "VERIFIED_DIFFERENT")
-                    {
-                        group.Status = "SAME FLAT";
-                        group.FlatCheckStatus = "VERIFIED_SAME";
-                        group.FoldedCheckStatus = "VERIFIED_DIFFERENT";
-                        group.VerificationStatus = "VERIFIED_SAME";
-                        group.ActualDeviationMm = null;
-                        group.Note = "Giống biên dạng Flat-Pattern nhưng trạng thái gấp uốn 3D đã chứng minh khác nhau.";
-                    }
-                    else
-                    {
-                        group.Status = "SAME FLAT";
-                        group.FlatCheckStatus = "VERIFIED_SAME";
-                        group.FoldedCheckStatus = "INCONCLUSIVE";
-                        group.VerificationStatus = "INCONCLUSIVE";
-                        group.ActualDeviationMm = null;
-                        group.Note = "Giống biên dạng Flat-Pattern; trạng thái gấp uốn 3D chưa đủ dữ liệu để tự động kiểm chứng, cần kiểm tra trực tiếp.";
-                    }
-                }
-
-                PopulateGroupExplanations(group);
-
-                result.Groups.Add(group);
-                Log("GROUP " + group.GroupNumber + " | " + group.Status
-                    + " | Buhin=" + string.Join(",", groupItems.Select(item => item.BuhinNo))
-                    + " | flatDirectionCount=" + flatDirectionCount
-                    + " | flatExactCount=" + flatExactCount
-                    + " | foldedInvariantCount=" + foldedInvariantCount
-                    + " | foldedCandidateCount=" + foldedCandidateCount
-                    + " | foldedDirectionCount=" + foldedDirectionCount
-                    + " | foldedChiralityCount=" + foldedChiralityCount
-                    + " | mirrorFeatureCount=" + mirrorFeatureCount
-                    + " | featureOperationCount=" + featureOperationCount);
-                foreach (SamePartItemResult item in groupItems)
-                {
-                    Log("  GROUP PART " + item.BuhinNo
-                        + " | foldedChirality=" + item.FoldedChiralitySignature
-                        + " | flatCandidate=" + ShortHash(item.FlatCandidateSignature)
-                        + " | foldedCandidate=" + ShortHash(item.FoldedCandidateSignature)
-                        + " | mirrorFeature=" + item.FeatureMirrorSignature
-                        + " | operation=" + ShortHash(item.FeatureOperationSignature));
-                    Log("    FEATURES: " + item.FeatureTrace);
-                }
-                foreach (SamePartItemResult item in groupItems)
-                {
-                    result.HighlightRowIndexes.Add(item.BomRowIndex);
-                    groupedItems.Add(item);
+                    result.UnmatchedItems.Add(item);
                 }
             }
+        }
 
-            // Lop dung sai so sanh tung gia tri so, khong hash bang tuyet doi.
-            // Moi phan tu them vao nhom phai dat dung sai voi tat ca phan tu da co.
-            List<SamePartItemResult> remaining = items
-                .Where(item => !groupedItems.Contains(item))
-                .Where(item => item.FlatBroadMetrics != null && item.FoldedBroadMetrics != null)
-                .OrderBy(item => SortBuhinNo(item.BuhinNo))
-                .ThenBy(item => item.PartPath, StringComparer.OrdinalIgnoreCase)
-                .ToList();
-            HashSet<SamePartItemResult> toleranceUsed = new HashSet<SamePartItemResult>();
+        private SamePartGroupResult ComparePair(SamePartItemResult a, SamePartItemResult b, MathUtility math)
+        {
+            double tolerance = Math.Max(0, Math.Min(toleranceOptions.EdgeLengthMm, toleranceOptions.HoleLinearMm));
+            SamePartShapeMatch flat = CompareShape(a, b, true, math, tolerance, out double flatDeviation, out bool flatExact);
+            if (flat == SamePartShapeMatch.None) return null;
 
-            foreach (SamePartItemResult seed in remaining)
+            SamePartShapeMatch folded = CompareShape(a, b, false, math, tolerance, out double foldedDeviation, out bool foldedExact);
+            bool sameStock = string.Equals(a.MaterialKey, b.MaterialKey, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(a.ThicknessKey, b.ThicknessKey, StringComparison.OrdinalIgnoreCase);
+            string status;
+            string note;
+            if (folded == SamePartShapeMatch.Reflected)
             {
-                if (toleranceUsed.Contains(seed))
-                    continue;
-
-                List<SamePartItemResult> groupItems = new List<SamePartItemResult> { seed };
-                foreach (SamePartItemResult candidate in remaining)
-                {
-                    if (ReferenceEquals(candidate, seed) || toleranceUsed.Contains(candidate))
-                        continue;
-                    if (groupItems.All(existing => AreSameWithinTolerance(existing, candidate)))
-                        groupItems.Add(candidate);
-                }
-                if (groupItems.Count < 2)
-                    continue;
-
-                double geomTol = Math.Max(0.001, Math.Min(0.20,
-                    Math.Min(toleranceOptions.EdgeLengthMm, toleranceOptions.HoleLinearMm)));
-                double? groupMaxDev = null;
-                for (int m = 0; m < groupItems.Count - 1; m++)
-                {
-                    double? pairDev;
-                    if (AreSameWithinTolerance(groupItems[m], groupItems[m + 1], out pairDev) && pairDev.HasValue)
-                    {
-                        groupMaxDev = groupMaxDev.HasValue ? Math.Max(groupMaxDev.Value, pairDev.Value) : pairDev.Value;
-                    }
-                }
-
-                SamePartGroupResult group = new SamePartGroupResult
-                {
-                    GroupNumber = groupNumber++,
-                    Status = "SAME TOLERANCE",
-                    Note = "Đã xác minh biên dạng B-Rep trong dung sai.",
-                    GeometryToleranceMm = geomTol,
-                    AppliedToleranceMm = geomTol,
-                    ActualDeviationMm = groupMaxDev,
-                    VerificationStatus = "VERIFIED_SAME",
-                    FlatCheckStatus = "VERIFIED_SAME",
-                    FoldedCheckStatus = "VERIFIED_SAME"
-                };
-                group.Items.AddRange(groupItems);
-                PopulateGroupExplanations(group);
-                result.Groups.Add(group);
-                Log("GROUP " + group.GroupNumber + " | SAME TOLERANCE | Buhin="
-                    + string.Join(",", groupItems.Select(item => item.BuhinNo)));
-                foreach (SamePartItemResult item in groupItems)
-                {
-                    Log("  GROUP PART " + item.BuhinNo
-                        + " | flatBroad=" + item.FlatBroadSummary
-                        + " | foldedBroad=" + item.FoldedBroadSummary);
-                    Log("    FEATURES: " + item.FeatureTrace);
-                    result.HighlightRowIndexes.Add(item.BomRowIndex);
-                    groupedItems.Add(item);
-                    toleranceUsed.Add(item);
-                }
+                status = "CHECK MIRROR";
+                note = "Khối 3D khớp khi phản chiếu gương. "
+                    + (flat == SamePartShapeMatch.Direct ? "Phôi trải khớp trực tiếp." : "Phôi trải cũng khớp khi phản chiếu.");
             }
-            // Unmatched != confirmed different from every other Part.
-            result.UnmatchedItems.AddRange(items.Where(item => !groupedItems.Contains(item)));
-        }
-
-        private bool AreSameWithinTolerance(
-            SamePartItemResult first,
-            SamePartItemResult second)
-        {
-            double? dev;
-            return AreSameWithinTolerance(first, second, out dev);
-        }
-
-        private bool AreSameWithinTolerance(
-            SamePartItemResult first,
-            SamePartItemResult second,
-            out double? measuredDeviation)
-        {
-            measuredDeviation = null;
-            if (first == null || second == null)
-                return false;
-            if (!string.Equals(first.MaterialKey ?? "", second.MaterialKey ?? "",
-                StringComparison.OrdinalIgnoreCase))
-                return false;
-            if (!string.Equals(first.ThicknessKey ?? "", second.ThicknessKey ?? "",
-                StringComparison.OrdinalIgnoreCase))
-                return false;
-            if (!string.Equals(first.FeatureOperationSignature ?? "",
-                second.FeatureOperationSignature ?? "", StringComparison.Ordinal))
-                return false;
-            if (!AreChiralitiesCompatible(first.FoldedChiralitySignature,
-                second.FoldedChiralitySignature))
-                return false;
-            if (!AreMetricsWithinTolerance(first.FlatBroadMetrics, second.FlatBroadMetrics)
-                || !AreMetricsWithinTolerance(first.FoldedBroadMetrics, second.FoldedBroadMetrics)
-                || !AreFlatProfilesWithinTolerance(first.FlatProfileMetrics, second.FlatProfileMetrics))
-                return false;
-
-            double geometryTolerance = Math.Max(0.001, Math.Min(0.20,
-                Math.Min(toleranceOptions.EdgeLengthMm, toleranceOptions.HoleLinearMm)));
-
-            double? flatDev, foldedDev;
-            string flatStatus, foldedStatus, flatReason, foldedReason;
-            bool flatSame = ConfirmSameGeometry(first, second, true, geometryTolerance, out flatDev, out flatStatus, out flatReason);
-            bool foldedSame = ConfirmSameGeometry(first, second, false, geometryTolerance, out foldedDev, out foldedStatus, out foldedReason);
-
-            if (!flatSame || !foldedSame)
-                return false;
-
-            measuredDeviation = Math.Max(flatDev ?? 0.0, foldedDev ?? 0.0);
-            return true;
-        }
-
-        // Fast signatures are candidate filters ONLY; matching edge positions
-        // is mandatory for any affirmative SAME result.
-        private bool ConfirmSameGeometry(SamePartItemResult a, SamePartItemResult b,
-            bool flat, double toleranceMm)
-        {
-            double? maxDev;
-            string status, reason;
-            return ConfirmSameGeometry(a, b, flat, toleranceMm, out maxDev, out status, out reason);
-        }
-
-        private bool ConfirmSameGeometry(SamePartItemResult a, SamePartItemResult b,
-            bool flat, double toleranceMm, out double? maximumDeviationMm, out string verificationStatus, out string reason)
-        {
-            maximumDeviationMm = null;
-            double maximumMm;
-            string matchReason;
-            bool same = SamePartGeometryVerifier.TryMatch(
-                flat ? a.FlatGeometry : a.FoldedGeometry,
-                flat ? b.FlatGeometry : b.FoldedGeometry,
-                toleranceMm, out maximumMm, out matchReason);
-
-            if (same)
+            else if (folded == SamePartShapeMatch.None || flat == SamePartShapeMatch.Reflected)
             {
-                verificationStatus = "VERIFIED_SAME";
-                maximumDeviationMm = maximumMm;
-                reason = matchReason ?? "Đã xác minh hình học trùng khớp";
+                status = "SAME FLAT";
+                note = folded == SamePartShapeMatch.None
+                    ? "Đã xác minh phôi trải. Chưa xác nhận quan hệ giữa hai khối 3D sau chấn."
+                    : "Khối 3D khớp trực tiếp. Phôi trải khớp khi phản chiếu.";
             }
-            else if (matchReason != null && (
-                matchReason.Contains("failed") ||
-                matchReason.Contains("Degenerate") ||
-                matchReason.Contains("ambiguous") ||
-                matchReason.Contains("Insuff") ||
-                matchReason.Contains("Empty") ||
-                matchReason.Contains("too complex")))
+            else if (!sameStock)
             {
-                verificationStatus = "INCONCLUSIVE";
-                reason = matchReason;
+                status = "SAME GEOMETRY";
+                note = "Hình học khớp. Vật liệu hoặc bề dày khai báo khác nhau.";
+            }
+            else if (flatExact && foldedExact)
+            {
+                status = "SAME FULL";
+                note = "Phôi trải và khối 3D khớp trực tiếp. Vật liệu và bề dày giống nhau.";
+            }
+            else if (Math.Max(flatDeviation, foldedDeviation) <= 1e-7)
+            {
+                status = "UNVERIFIED";
+                note = "Các cạnh khớp trong phép đo. Chưa xác minh hai khối 3D trùng nhau.";
             }
             else
             {
-                verificationStatus = "VERIFIED_DIFFERENT";
-                reason = matchReason ?? "Không trùng khớp hình học";
+                status = "SAME TOLERANCE";
+                note = "Phôi trải và khối 3D khớp trong giới hạn dung sai đã chọn.";
             }
 
-            Log("[GEOMETRY VERIFY] " + (flat ? "FLAT" : "FOLDED")
-                + " | parts=" + a.BuhinNo + " <> " + b.BuhinNo
-                + " | status=" + verificationStatus
-                + " | maximumDeviationMm=" + (maximumDeviationMm.HasValue ? maximumDeviationMm.Value.ToString("F4", CultureInfo.InvariantCulture) : "N/A")
-                + " | " + reason);
-            return same;
+            if (!sameStock && status == "CHECK MIRROR")
+                note += " Vật liệu hoặc bề dày khai báo khác nhau.";
+            string evidence = $"Phôi trải {DescribeMatch(flat, flatExact)}, 3D {DescribeMatch(folded, foldedExact)}.";
+            var result = new SamePartGroupResult
+            {
+                Status = status,
+                Note = note,
+                GeometryToleranceMm = tolerance,
+                AppliedToleranceMm = flatExact && foldedExact ? (double?)null : tolerance,
+                ActualDeviationMm = folded == SamePartShapeMatch.None || flatExact && foldedExact
+                    ? (double?)null : Math.Max(flatDeviation, foldedDeviation),
+                VerificationStatus = status == "SAME FLAT" || status == "UNVERIFIED" ? "INCONCLUSIVE" : "VERIFIED_SAME",
+                VerificationReason = evidence,
+                FlatCheckStatus = MatchStatus(flat),
+                FoldedCheckStatus = MatchStatus(folded),
+                MeaningExplanation = note,
+                ComparisonExplanation = evidence,
+                TechnicalDetails = evidence
+            };
+            result.Items.Add(a);
+            result.Items.Add(b);
+            return result;
         }
 
-        private bool ConfirmMirrorGeometry(SamePartItemResult a, SamePartItemResult b,
-            bool flat, double toleranceMm, out double? maximumDeviationMm, out string verificationStatus, out string reason)
+        private SamePartShapeMatch CompareShape(SamePartItemResult a, SamePartItemResult b,
+            bool flat, MathUtility math, double tolerance, out double deviation, out bool exact)
         {
-            maximumDeviationMm = null;
-            double maximumMm;
-            string matchReason;
-            bool mirror = SamePartGeometryVerifier.TryMatchMirror(
-                flat ? a.FlatGeometry : a.FoldedGeometry,
-                flat ? b.FlatGeometry : b.FoldedGeometry,
-                toleranceMm, out maximumMm, out matchReason);
+            var first = flat ? a.FlatGeometry : a.FoldedGeometry;
+            var second = flat ? b.FlatGeometry : b.FoldedGeometry;
+            SamePartShapeMatch native = SamePartGeometryVerifier.MatchNative(first, second, math);
+            deviation = 0;
+            exact = native != SamePartShapeMatch.None;
+            if (exact) return native;
 
-            if (mirror)
-            {
-                verificationStatus = "VERIFIED_SAME";
-                maximumDeviationMm = maximumMm;
-                reason = matchReason ?? "Đã xác minh hình học đối xứng phản chiếu trong dung sai";
-            }
-            else if (matchReason != null && (
-                matchReason.Contains("failed") ||
-                matchReason.Contains("Degenerate") ||
-                matchReason.Contains("ambiguous") ||
-                matchReason.Contains("Insuff") ||
-                matchReason.Contains("Empty") ||
-                matchReason.Contains("too complex")))
-            {
-                verificationStatus = "INCONCLUSIVE";
-                reason = matchReason;
-            }
-            else
-            {
-                verificationStatus = "VERIFIED_DIFFERENT";
-                reason = matchReason ?? "Không đối xứng hình học";
-            }
+            if (tolerance <= 0 ||
+                !AreMetricsWithinTolerance(flat ? a.FlatBroadMetrics : a.FoldedBroadMetrics,
+                    flat ? b.FlatBroadMetrics : b.FoldedBroadMetrics) ||
+                (flat && !AreFlatProfilesWithinTolerance(a.FlatProfileMetrics, b.FlatProfileMetrics)))
+                return SamePartShapeMatch.None;
 
-            Log("[MIRROR VERIFY] " + (flat ? "FLAT" : "FOLDED")
-                + " | parts=" + a.BuhinNo + " <> " + b.BuhinNo
-                + " | status=" + verificationStatus
-                + " | maximumDeviationMm=" + (maximumDeviationMm.HasValue ? maximumDeviationMm.Value.ToString("F4", CultureInfo.InvariantCulture) : "N/A")
-                + " | " + reason);
-            return mirror;
+            if (SamePartGeometryVerifier.TryMatch(first, second, tolerance, out deviation, out _))
+                return SamePartShapeMatch.Direct;
+            if (SamePartGeometryVerifier.TryMatchMirror(first, second, tolerance, out deviation, out _))
+                return SamePartShapeMatch.Reflected;
+            return SamePartShapeMatch.None;
         }
 
-        private static bool AreChiralitiesCompatible(string first, string second)
+        private static string MatchStatus(SamePartShapeMatch match)
         {
-            string a = first ?? "";
-            string b = second ?? "";
-            bool aKnown = a == "POS" || a == "NEG";
-            bool bKnown = b == "POS" || b == "NEG";
-            return !aKnown || !bKnown || string.Equals(a, b, StringComparison.Ordinal);
+            switch (match)
+            {
+                case SamePartShapeMatch.Direct: return "VERIFIED_SAME";
+                case SamePartShapeMatch.Reflected: return "VERIFIED_REFLECTED";
+                default: return "INCONCLUSIVE";
+            }
+        }
+
+        private static string DescribeMatch(SamePartShapeMatch match, bool exact)
+        {
+            if (match == SamePartShapeMatch.None) return "chưa xác minh";
+            string relation = match == SamePartShapeMatch.Direct ? "khớp trực tiếp" : "khớp khi phản chiếu";
+            return relation + (exact ? " (đã đối chiếu hai khối bằng SOLIDWORKS)" : " (đạt dung sai cạnh và biên dạng)");
         }
 
         private bool AreMetricsWithinTolerance(
@@ -1174,13 +861,15 @@ namespace ADDIN.Commands
                 try { configuration = component.ReferencedConfiguration ?? ""; } catch { }
                 try { name = component.Name2 ?? ""; } catch { }
                 assemblyPath = GetContainingAssemblyPath(component);
-                targets.Add(CreateTarget(row, path, configuration, name, assemblyPath));
+                var target = CreateTarget(row, path, configuration, name, assemblyPath);
+                target.HasComponentReference = true;
+                targets.Add(target);
                 return;
             }
 
             string pathText = source as string;
             if (!string.IsNullOrWhiteSpace(pathText))
-                targets.Add(CreateTarget(row, pathText, "", GetCellText(row, 5), topLevelAssemblyPath));
+                targets.Add(CreateTarget(row, pathText, "", GetCellText(row, 5), ""));
         }
 
         private SamePartCheckTarget CreateTarget(
@@ -1231,22 +920,6 @@ namespace ADDIN.Commands
             return topLevelAssemblyPath ?? "";
         }
 
-        private static string GetAssemblyPath(ModelDoc2 model)
-        {
-            if (model == null)
-                return "";
-            try
-            {
-                string path = model.GetPathName() ?? "";
-                return string.Equals(Path.GetExtension(path), ".SLDASM",
-                    StringComparison.OrdinalIgnoreCase) ? path : "";
-            }
-            catch
-            {
-                return "";
-            }
-        }
-
         private static void AddAssemblyPath(SamePartItemResult item, string assemblyPath)
         {
             if (item == null || string.IsNullOrWhiteSpace(assemblyPath))
@@ -1271,62 +944,72 @@ namespace ADDIN.Commands
             };
         }
 
+        // Select precisely the BOM-requested folded configuration. If the BOM has
+        // no configuration, accept active folded configuration or the sole folded
+        // configuration only. Never silently select an unrelated configuration.
         private string FindSourceConfiguration(ModelDoc2 model, string requested)
         {
+            if (model == null) return "";
             string requestedName = (requested ?? "").Trim();
-            object[] names = ToObjectArray(model.GetConfigurationNames());
-            if (requestedName.Length > 0 &&
-                !requestedName.ToUpperInvariant().Contains("FLAT-PATTERN") &&
-                names.Any(value => string.Equals(Convert.ToString(value), requestedName, StringComparison.OrdinalIgnoreCase)))
-            {
-                return requestedName;
-            }
+            string[] names = ToObjectArray(model.GetConfigurationNames())
+                .Select(v => Convert.ToString(v ?? "").Trim())
+                .Where(v => v.Length > 0 &&
+                    v.IndexOf("FLAT-PATTERN", StringComparison.OrdinalIgnoreCase) < 0)
+                .ToArray();
+            if (requestedName.Length > 0)
+                return names.FirstOrDefault(v => string.Equals(v, requestedName,
+                    StringComparison.OrdinalIgnoreCase)) ?? "";
 
-            foreach (object value in names)
+            try
             {
-                string name = Convert.ToString(value ?? "").Trim();
-                if (name.Length > 0 && !name.ToUpperInvariant().Contains("FLAT-PATTERN"))
-                    return name;
+                Configuration active = model.ConfigurationManager == null
+                    ? null : model.ConfigurationManager.ActiveConfiguration;
+                string activeName = active == null ? "" : (active.Name ?? "");
+                string exact = names.FirstOrDefault(v => string.Equals(v, activeName,
+                    StringComparison.OrdinalIgnoreCase));
+                if (!string.IsNullOrEmpty(exact)) return exact;
             }
-            return "";
+            catch { }
+            return names.Length == 1 ? names[0] : "";
         }
 
         private string FindFlatConfiguration(ModelDoc2 model, string sourceConfiguration)
         {
-            object[] names = ToObjectArray(model.GetConfigurationNames());
-            string source = (sourceConfiguration ?? "").Trim().ToUpperInvariant();
-            string fallback = "";
-            foreach (object value in names)
-            {
-                string name = Convert.ToString(value ?? "").Trim();
-                string upper = name.ToUpperInvariant();
-                if (!upper.Contains("FLAT-PATTERN"))
-                    continue;
-                if (fallback.Length == 0)
-                    fallback = name;
-                if (source.Length > 0 && upper.StartsWith(source, StringComparison.OrdinalIgnoreCase))
-                    return name;
-            }
-            return fallback;
+            if (model == null || string.IsNullOrWhiteSpace(sourceConfiguration))
+                return "";
+            string source = sourceConfiguration.Trim();
+            // Only exact derived configurations; no fallback across unrelated Part configurations.
+            string[] expected = {
+                source + "SM-FLAT-PATTERN",
+                source + "-SM-FLAT-PATTERN",
+                source + "_SM-FLAT-PATTERN"
+            };
+            var matches = ToObjectArray(model.GetConfigurationNames())
+                .Select(v => Convert.ToString(v ?? "").Trim())
+                .Where(name => expected.Any(e => string.Equals(name, e,
+                    StringComparison.OrdinalIgnoreCase)))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            return matches.Count == 1 ? matches[0] : "";
         }
 
         private bool TryShowConfiguration(ModelDoc2 model, string configurationName)
         {
             if (model == null || string.IsNullOrWhiteSpace(configurationName))
                 return false;
-            bool shown = false;
-            try { shown = model.ShowConfiguration2(configurationName); } catch { }
             try
             {
+                // SOLIDWORKS may report success while another configuration remains
+                // active. Check ActiveConfiguration unconditionally.
+                model.ShowConfiguration2(configurationName);
                 Configuration active = model.ConfigurationManager == null
-                    ? null
-                    : model.ConfigurationManager.ActiveConfiguration;
-                return shown || (active != null && string.Equals(
-                    active.Name, configurationName, StringComparison.OrdinalIgnoreCase));
+                    ? null : model.ConfigurationManager.ActiveConfiguration;
+                return active != null && string.Equals(active.Name,
+                    configurationName, StringComparison.OrdinalIgnoreCase);
             }
             catch
             {
-                return shown;
+                return false;
             }
         }
 
@@ -1476,19 +1159,11 @@ namespace ADDIN.Commands
             Log("  Config gap: " + item.Configuration);
             Log("  Config flat: " + item.FlatConfiguration);
             Log("  Material/Thickness: " + item.MaterialKey + " / " + item.ThicknessKey);
-            Log("  Folded invariant: " + ShortHash(item.FoldedSignature));
-            Log("  Folded candidate: " + ShortHash(item.FoldedCandidateSignature));
             Log("  Folded broad: " + item.FoldedBroadSummary + " | " + ShortHash(item.FoldedBroadSignature));
-            Log("  Folded direction: " + ShortHash(item.FoldedOrientationSignature));
-            Log("  Folded chirality: " + item.FoldedChiralitySignature);
-            Log("  Flat invariant: " + ShortHash(item.FlatSignature));
-            Log("  Flat candidate: " + ShortHash(item.FlatCandidateSignature));
             Log("  Flat broad: " + item.FlatBroadSummary + " | " + ShortHash(item.FlatBroadSignature));
             Log("  Flat profile: " + item.FlatProfileSummary);
-            Log("  Flat direction: " + ShortHash(item.FlatOrientationSignature));
-            Log("  Flat chirality: " + item.FlatChiralitySignature);
-            Log("  Mirror feature: " + item.FeatureMirrorSignature);
-            Log("  Feature operation: " + ShortHash(item.FeatureOperationSignature));
+            if (!string.IsNullOrEmpty(item.TechnicalDetails))
+                Log("  Edge verification: " + item.TechnicalDetails);
             if (!string.IsNullOrWhiteSpace(item.Error))
                 Log("  ERROR: " + item.Error);
         }
@@ -2603,10 +2278,10 @@ namespace ADDIN.Commands
         }
     }
 
-    // PATCH SAFE-GEOMETRY-20261106
-    // B-Rep edge verification: this is an additional fail-closed gate after fast signatures.
-    // It does NOT replace SolidWorks' B-Rep kernel, and cannot prove surface identity
-    // for arbitrary freeform patches with coincident boundary edges.
+    // Exact single-solid matching uses the SOLIDWORKS kernel. Edge registration
+    // verifies toleranced differences on the supported analytical surfaces.
+    internal enum SamePartShapeMatch { None, Direct, Reflected }
+
     internal sealed class SamePartGeometrySnapshot
     {
         internal readonly List<SamePartGeometryEdge> Edges = new List<SamePartGeometryEdge>();
@@ -2614,6 +2289,15 @@ namespace ADDIN.Commands
         internal readonly List<double[]> Anchors = new List<double[]>();
         internal int BodyCount;
         internal string InvalidReason = "";
+        internal Body2 NativeBody;
+        internal double NativeVolumeMm3;
+        internal bool CanCompare => NativeBody != null || (BodyCount > 0 && InvalidReason.Length == 0);
+
+        internal void ReleaseNativeBody()
+        {
+            SamePartGeometryVerifier.ReleaseTemporary(NativeBody);
+            NativeBody = null;
+        }
     }
 
     internal sealed class SamePartGeometryFace
@@ -2651,13 +2335,21 @@ namespace ADDIN.Commands
                 return snapshot;
             }
 
-            object[] bodies = AsArray(part.GetBodies2((int)swBodyType_e.swSolidBody, true));
+            return CaptureBodies(AsArray(part.GetBodies2((int)swBodyType_e.swSolidBody, false)));
+        }
+
+        internal static SamePartGeometrySnapshot CaptureBodies(object[] bodies)
+        {
+            var snapshot = new SamePartGeometrySnapshot();
             snapshot.BodyCount = bodies.Length;
             if (bodies.Length == 0)
             {
                 snapshot.InvalidReason = "No solid body in active configuration";
                 return snapshot;
             }
+
+            if (bodies.Length == 1 && bodies[0] is Body2 solid)
+                CaptureNativeBody(snapshot, solid);
 
             try
             {
@@ -2770,6 +2462,133 @@ namespace ADDIN.Commands
             return snapshot;
         }
 
+        private static void CaptureNativeBody(SamePartGeometrySnapshot snapshot, Body2 solid)
+        {
+            try
+            {
+                var mass = solid.GetMassProperties(1.0) as double[];
+                if (mass == null || mass.Length < 4) return;
+                double volume = Math.Abs(mass[3]) * 1e9;
+                if (double.IsNaN(volume) || double.IsInfinity(volume) || volume <= 0) return;
+                snapshot.NativeBody = solid.Copy() as Body2;
+                snapshot.NativeVolumeMm3 = volume;
+            }
+            catch (COMException) { }
+        }
+
+        internal static SamePartShapeMatch MatchNative(SamePartGeometrySnapshot a, SamePartGeometrySnapshot b, MathUtility math)
+        {
+            if (a?.NativeBody == null || b?.NativeBody == null) return SamePartShapeMatch.None;
+            // Volume only rejects candidates. The two body cuts verify a match.
+            double volumeLimit = Math.Max(0.05, Math.Max(a.NativeVolumeMm3, b.NativeVolumeMm3) * 1e-5);
+            if (Math.Abs(a.NativeVolumeMm3 - b.NativeVolumeMm3) > volumeLimit)
+                return SamePartShapeMatch.None;
+
+            SamePartShapeMatch match = VerifyCoincidence(a.NativeBody, b.NativeBody);
+            if (match != SamePartShapeMatch.None || math == null) return match;
+
+            Body2 reflected = null;
+            MathTransform reflection = null;
+            try
+            {
+                reflection = math.CreateTransform(new double[] { -1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 }) as MathTransform;
+                if (RigidOrientation(reflection) != SamePartShapeMatch.Reflected) return SamePartShapeMatch.None;
+                reflected = b.NativeBody.Copy() as Body2;
+                if (reflected == null || !reflected.ApplyTransform(reflection)) return SamePartShapeMatch.None;
+                match = VerifyCoincidence(a.NativeBody, reflected);
+                if (match == SamePartShapeMatch.Direct) return SamePartShapeMatch.Reflected;
+                if (match == SamePartShapeMatch.Reflected) return SamePartShapeMatch.Direct;
+                return SamePartShapeMatch.None;
+            }
+            catch (COMException) { return SamePartShapeMatch.None; }
+            finally
+            {
+                ReleaseTemporary(reflected);
+                ReleaseTemporary(reflection);
+            }
+        }
+
+        private static SamePartShapeMatch VerifyCoincidence(Body2 target, Body2 source)
+        {
+            MathTransform transform = null;
+            Body2 aligned = null;
+            try
+            {
+                if (!target.GetCoincidenceTransform2(source, out transform)) return SamePartShapeMatch.None;
+                SamePartShapeMatch orientation = RigidOrientation(transform);
+                if (orientation == SamePartShapeMatch.None) return orientation;
+                aligned = source.Copy() as Body2;
+                return aligned != null && aligned.ApplyTransform(transform) &&
+                    CutIsEmpty(target, aligned) && CutIsEmpty(aligned, target)
+                    ? orientation : SamePartShapeMatch.None;
+            }
+            catch (COMException) { return SamePartShapeMatch.None; }
+            finally
+            {
+                ReleaseTemporary(aligned);
+                ReleaseTemporary(transform);
+            }
+        }
+
+        private static SamePartShapeMatch RigidOrientation(MathTransform transform)
+        {
+            double[] m = transform?.ArrayData as double[];
+            if (m == null || m.Length < 13 || m.Take(13).Any(x => double.IsNaN(x) || double.IsInfinity(x)))
+                return SamePartShapeMatch.None;
+            double scaleSquared = m[12] * m[12];
+            for (int i = 0; i < 3; i++)
+            {
+                for (int j = i; j < 3; j++)
+                {
+                    int a = i * 3;
+                    int b = j * 3;
+                    double dot = (m[a] * m[b] + m[a + 1] * m[b + 1] + m[a + 2] * m[b + 2]) * scaleSquared;
+                    if (Math.Abs(dot - (i == j ? 1 : 0)) > 1e-7) return SamePartShapeMatch.None;
+                }
+            }
+            double determinant = (m[0] * (m[4] * m[8] - m[5] * m[7])
+                - m[1] * (m[3] * m[8] - m[5] * m[6])
+                + m[2] * (m[3] * m[7] - m[4] * m[6])) * m[12] * scaleSquared;
+            if (Math.Abs(Math.Abs(determinant) - 1) > 1e-7) return SamePartShapeMatch.None;
+            return determinant > 0 ? SamePartShapeMatch.Direct : SamePartShapeMatch.Reflected;
+        }
+
+        private static bool CutIsEmpty(Body2 target, Body2 tool)
+        {
+            Body2 a = null;
+            Body2 b = null;
+            object residual = null;
+            try
+            {
+                a = target.Copy() as Body2;
+                b = tool.Copy() as Body2;
+                if (a == null || b == null) return false;
+                residual = a.Operations2((int)swBodyOperationType_e.SWBODYCUT, b, out int error);
+                return (error == 0 || error == (int)swBodyOperationError_e.swBodyOperationEmptyBody) &&
+                    (residual == null || residual is Array array && array.Length == 0);
+            }
+            finally
+            {
+                if (residual is Array bodies)
+                {
+                    foreach (object body in bodies) ReleaseTemporary(body);
+                }
+                else
+                {
+                    ReleaseTemporary(residual);
+                }
+                ReleaseTemporary(a);
+                ReleaseTemporary(b);
+            }
+        }
+
+        internal static void ReleaseTemporary(object value)
+        {
+            if (value == null || !Marshal.IsComObject(value)) return;
+            try { Marshal.ReleaseComObject(value); }
+            catch (InvalidComObjectException) { }
+        }
+
         internal static SamePartGeometrySnapshot CreateReflectedSnapshot(SamePartGeometrySnapshot source)
         {
             if (source == null || !string.IsNullOrEmpty(source.InvalidReason))
@@ -2850,13 +2669,18 @@ namespace ADDIN.Commands
                     + " / " + (b == null ? "null B" : b.InvalidReason);
                 return false;
             }
-            if (a.BodyCount != b.BodyCount || a.Edges.Count != b.Edges.Count ||
-                a.Faces.Count != b.Faces.Count || a.Anchors.Count != b.Anchors.Count)
+            if (a.BodyCount != b.BodyCount)
             {
-                reason = "B-Rep body/face/edge/anchor counts differ";
+                reason = "Verified distinct solid-body count";
                 return false;
             }
-            double tol = Math.Max(0.001, Math.Min(0.20, distanceToleranceMm));
+            if (a.Edges.Count != b.Edges.Count || a.Faces.Count != b.Faces.Count ||
+                a.Anchors.Count != b.Anchors.Count)
+            {
+                reason = "B-Rep partition counts differ; shape not disproven";
+                return false;
+            }
+            double tol = Math.Max(0, distanceToleranceMm);
             if (!SameFaceSpectrum(a.Faces, b.Faces, tol))
             {
                 reason = "B-Rep face type/area spectrum differs";
@@ -3008,13 +2832,13 @@ namespace ADDIN.Commands
             SamePartGeometryEdge b, RigidFrame from, RigidFrame to,
             double tol, out double error)
         {
-            error = 0;
-            if (a.Kind != b.Kind || a.FullCircle != b.FullCircle ||
-                Math.Abs(a.LengthMm - b.LengthMm) > tol)
+            error = Math.Abs(a.LengthMm - b.LengthMm);
+            if (a.Kind != b.Kind || a.FullCircle != b.FullCircle || error > tol)
                 return false;
             if (a.Kind == "CIRCLE")
             {
-                if (Math.Abs(a.RadiusMm - b.RadiusMm) > tol)
+                double radiusError = Math.Abs(a.RadiusMm - b.RadiusMm);
+                if (radiusError > tol)
                     return false;
                 double centerError = Distance(to.MapFrom(from, a.Center), b.Center);
                 if (centerError > tol) return false;
@@ -3022,7 +2846,7 @@ namespace ADDIN.Commands
                 double[] mappedNormal = to.MapVectorFrom(from, a.Axis);
                 double normalAlignment = Math.Abs(Dot(mappedNormal, b.Axis));
                 if (normalAlignment < 0.999999) return false;
-                error = centerError;
+                error = Math.Max(error, Math.Max(centerError, radiusError));
                 if (a.FullCircle) return true;
             }
             if (a.Samples.Count != b.Samples.Count)
@@ -3856,13 +3680,15 @@ namespace ADDIN.Commands
 
     internal sealed class SamePartReportV2Snapshot
     {
+        internal const string ExcludedStatus = "OUT_OF_SCOPE";
+
         public static string GetFriendlyUnverifiedReason(string error)
         {
             string x = (error ?? "").ToUpperInvariant();
             if (x.Contains("INSUFFICIENT ROTATION-INDEPENDENT ANCHORS") || x.Contains("INSUFFICIENT ANCHORS"))
-                return "Chi tiết dạng tròn xoay đồng trục (vòng đệm hoặc ống trụ); thuật toán cần kiểm tra đường kính và chiều dài thủ công.";
+                return "Bộ so cạnh thiếu điểm hình học ổn định để kiểm tra dung sai cho chi tiết này.";
             if (x.Contains("UNSUPPORTED CURVED B-REP") || x.Contains("SPLINE") || x.Contains("CURVED"))
-                return "Chi tiết có biên dạng mặt cong tự do hoặc góc uốn phức tạp; cần kiểm tra trực tiếp trên mô hình 3D.";
+                return "Bộ so cạnh chưa kiểm được bề mặt cong của chi tiết này.";
             if (x.Contains("KHONG DU DU LIEU HINH HOC"))
                 return "Chưa đủ dữ liệu hình học độc lập để hệ thống tự động xác minh kết luận.";
             return "Chưa thể tự động kiểm chứng; cần kiểm tra trực tiếp trên mô hình 3D.";
@@ -3873,16 +3699,18 @@ namespace ADDIN.Commands
         public readonly List<SamePartReportV2Row> Rows = new List<SamePartReportV2Row>();
         public int CheckedRows { get; private set; }
         public int ProcessedRows { get; private set; }
+        public string AssemblyPath { get; private set; }
         public int GroupCount { get { return Rows.Count(x => x.Kind == "GROUP"); } }
-        public int GroupMembers { get { return Rows.Where(x => x.Kind == "GROUP").Sum(x => x.ItemCount); } }
+        public int GroupMembers { get { return Rows.Where(x => x.Kind == "GROUP").SelectMany(x => x.Items).Distinct().Count(); } }
         public int SameFullCount { get { return Rows.Count(x => x.StatusCode == "SAME FULL"); } }
         public int SameToleranceCount { get { return Rows.Count(x => x.StatusCode == "SAME TOLERANCE"); } }
         public int SameGeometryCount { get { return Rows.Count(x => x.StatusCode == "SAME GEOMETRY"); } }
         public int SameFlatCount { get { return Rows.Count(x => x.StatusCode == "SAME FLAT"); } }
         public int CheckMirrorCount { get { return Rows.Count(x => x.StatusCode == "CHECK MIRROR"); } }
-        public int NotVerifiedCount { get { return Rows.Count(x => x.StatusCode == "UNVERIFIED"); } }
+        public int NotVerifiedCount { get { return Rows.Where(x => x.StatusCode == "UNVERIFIED").Sum(x => x.ItemCount); } }
         public int ErrorCount { get { return Rows.Count(x => x.StatusCode == "ERROR"); } }
         public int NoMatchCount { get { return Rows.Count(x => x.StatusCode == "NO_MATCH"); } }
+        public int ExcludedCount { get { return Rows.Count(x => x.StatusCode == ExcludedStatus); } }
 
         public static SamePartReportV2Snapshot From(SamePartCheckResult source)
         {
@@ -3890,6 +3718,7 @@ namespace ADDIN.Commands
             SamePartReportV2Snapshot snapshot = new SamePartReportV2Snapshot();
             snapshot.CheckedRows = source.CheckedCount;
             snapshot.ProcessedRows = source.ProcessedCount;
+            snapshot.AssemblyPath = source.AssemblyPath;
             foreach (SamePartGroupResult group in source.Groups)
             {
                 if (group == null) continue;
@@ -3901,6 +3730,7 @@ namespace ADDIN.Commands
                 group.RowId = row.RowId;
                 foreach (var item in members)
                 {
+                    if (!string.IsNullOrEmpty(item.RowId)) continue;
                     item.RowId = row.RowId;
                     item.StatusCode = code;
                 }
@@ -3929,6 +3759,16 @@ namespace ADDIN.Commands
                 unmatched.StatusCode = "NO_MATCH";
                 snapshot.Rows.Add(row);
             }
+            int excludedOrdinal = 0;
+            foreach (SamePartItemResult excluded in source.ExcludedItems)
+            {
+                if (excluded == null) continue;
+                SamePartReportV2Row row = CreateRow("EXCLUDED", "-", ExcludedStatus,
+                    new[] { excluded }, excluded.Error ?? "", ++excludedOrdinal);
+                excluded.RowId = row.RowId;
+                excluded.StatusCode = ExcludedStatus;
+                snapshot.Rows.Add(row);
+            }
             return snapshot;
         }
 
@@ -3952,14 +3792,15 @@ namespace ADDIN.Commands
         {
             switch (code ?? "")
             {
-                case "SAME FULL": return "TRÙNG 100%";
-                case "SAME TOLERANCE": return "TRÙNG TRONG DUNG SAI";
+                case "SAME FULL": return "TRÙNG NHAU";
+                case "SAME TOLERANCE": return "LỆCH TRONG DUNG SAI";
                 case "SAME GEOMETRY": return "TRÙNG HÌNH HỌC 3D";
                 case "SAME FLAT": return "TRÙNG PHÔI (FLAT)";
-                case "CHECK MIRROR": return "CẦN KIỂM TRA ĐỐI XỨNG";
+                case "CHECK MIRROR": return "ĐỐI XỨNG GƯƠNG";
                 case "UNVERIFIED": return "CHƯA XÁC MINH";
                 case "ERROR": return "LỖI ĐỌC / XỬ LÝ";
                 case "NO_MATCH": return "CHƯA TÌM THẤY NHÓM TRÙNG";
+                case ExcludedStatus: return "BỎ QUA NGOÀI PHẠM VI";
                 default: return "CHƯA XÁC MINH";
             }
         }
@@ -3968,7 +3809,8 @@ namespace ADDIN.Commands
             IEnumerable<SamePartItemResult> members, string details, int ordinal, SamePartGroupResult groupRef = null)
         {
             List<SamePartItemResult> list = members.ToList();
-            List<string> paths = list.Select(x => NormalizePath(x.PartPath))
+            List<string> paths = list.Select(x => status == ExcludedStatus
+                    ? (x.PartPath ?? "").Trim() : NormalizePath(x.PartPath))
                 .Where(x => x.Length != 0).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             Dictionary<string, int> numberCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             foreach (SamePartItemResult item in list)
@@ -4037,6 +3879,13 @@ namespace ADDIN.Commands
                 nextStep = "Kiểm tra lại đường dẫn file hoặc quyền truy cập chi tiết.";
                 tech = details;
             }
+            else if (status == ExcludedStatus)
+            {
+                verStatus = "N/A";
+                meaning = "Bỏ qua khi so sánh trong assembly nguồn.";
+                comparison = details;
+                tech = details;
+            }
 
             return new SamePartReportV2Row
             {
@@ -4044,7 +3893,8 @@ namespace ADDIN.Commands
                 Kind = kind,
                 GroupLabel = groupLabel,
                 StatusCode = status,
-                StatusLabel = DisplayStatus(status),
+                StatusLabel = status == "CHECK MIRROR" && groupRef?.VerificationStatus != "VERIFIED_SAME"
+                    ? "CẦN KIỂM TRA ĐỐI XỨNG" : DisplayStatus(status),
                 PartNumbers = partText,
                 ItemCount = list.Count,
                 Materials = Join(list.Select(x => x.Material)),
@@ -4183,6 +4033,8 @@ namespace ADDIN.Commands
                 info.Cells[12, 1] = "Unverified"; info.Cells[12, 2] = snapshot.NotVerifiedCount;
                 info.Cells[13, 1] = "Errors"; info.Cells[13, 2] = snapshot.ErrorCount;
                 info.Cells[14, 1] = "NoMatch"; info.Cells[14, 2] = snapshot.NoMatchCount;
+                info.Cells[15, 1] = "SourceAssembly"; info.Cells[15, 2] = snapshot.AssemblyPath;
+                info.Cells[16, 1] = "OutOfScope"; info.Cells[16, 2] = snapshot.ExcludedCount;
                 info.Columns.AutoFit();
                 workbook.SaveAs(writtenPath, 51); // 51 = xlOpenXMLWorkbook (.xlsx)
                 workbook.Close(false);

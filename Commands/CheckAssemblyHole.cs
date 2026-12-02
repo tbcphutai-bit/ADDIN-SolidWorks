@@ -18,7 +18,9 @@ namespace ADDIN.Commands
     public sealed partial class CheckAssemblyHole
     {
         private const string MarkerFeaturePrefix = "CHECK-HOLE-NG";
-        private const string CheckHoleEngineVersion = "2026.10.16-missing-hole-4";
+        private const string ReviewMarkerFeaturePrefix = "CHECK-HOLE-REVIEW";
+        private const string ReviewDetailPrefix = "CHECK-HOLE-REVIEW-DETAIL";
+        private const string CheckHoleEngineVersion = "2026.11.23-native-row-review-1";
         private const double PositionToleranceM = 0.00010;       // 0.10 mm
         private const double AngleToleranceDeg = 0.20;
         private const double SearchPositionToleranceM = 0.0030; // 3.00 mm
@@ -154,15 +156,29 @@ namespace ADDIN.Commands
         [DllImport("user32.dll")]
         private static extern short GetAsyncKeyState(Keys key);
 
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+        private readonly int solidWorksProcessId;
+
         public CheckAssemblyHole(ISldWorks app)
         {
             swApp = app;
             mathUtility = app == null ? null : app.GetMathUtility() as MathUtility;
+            if (app != null)
+            {
+                try { solidWorksProcessId = app.GetProcessID(); }
+                catch (COMException) { /* The task-pane cancel button remains available. */ }
+            }
         }
 
         public void Run()
         {
             if (running || closeRequested) return;
+            FlushReportInvalidation();
             RunProfile profile = new RunProfile();
             activeProfile = profile;
             Stopwatch runWatch = Stopwatch.StartNew();
@@ -195,9 +211,17 @@ namespace ADDIN.Commands
             validationWatch.Stop();
             profile.ValidationMs = validationWatch.ElapsedMilliseconds;
 
+            intentAssemblyVersionTrusted = IsTrustedIntentInput(model);
+            ClearHolePreview("RunStart");
+            ResetCheckHoleView();
+            UnbindReportEvents();
+            reportInvalidated = false;
+            reportDestroyed = false;
+            previewFocus = null;
             running = true;
             cancelRequested = false;
             lastReport = null; reportModel = null; reportState = null;
+            nativeSketchReport = null;
             markerRows.Clear(); reportComponents.Clear();
             missingPatternBodies.Clear();
             skippedPatternHoles.Clear();
@@ -209,8 +233,16 @@ namespace ADDIN.Commands
                 // CG2.5 transient viewport markers are never persisted.
                 Cg25ClearCandidatePreview();
                 EnsureResultsForm();
-                resultsForm.Cg25PreviewAction = Cg25ShowCandidatePreview;
-                resultsForm.Cg25ClearPreviewAction = Cg25ClearCandidatePreview;
+                resultsForm.Cg25PreviewAction = row => ExecuteResultAction(() => Cg25ShowCandidatePreview(row));
+                resultsForm.Cg25ClearPreviewAction = () => ExecuteResultAction(() =>
+                {
+                    ClearHolePreview("AdvancedClose");
+                    if (!running && !closeRequested && resultsForm != null && !resultsForm.Disposing)
+                        RefreshProductionPreview("AdvancedClose");
+                });
+                resultsForm.IntentDecisionAction = (rows, decision, reason, note) =>
+                    ExecuteResultAction(() => ApplyIntentDecisions(rows, decision, reason, note));
+                resultsForm.ClearHolePreviewAction = () => ExecuteResultAction(() => { ClearHolePreview(); resultsForm.SetPreviewStatus(null); });
                 EnableDiagnostics = resultsForm.DiagnosticEnabled;
                 AutoCreateMarkers = resultsForm.AutoMarkersEnabled;
                 resultsForm.BeginRun();
@@ -355,23 +387,26 @@ namespace ADDIN.Commands
                     };
                     lastReport.PartRelations.Warnings.Add(cg2Error.GetType().Name);
                 }
+                List<HoleAxis> probeHoles;
+                var intentHints = AddIntentPatternHints(holes, patternIssues, lastReport.PartRelations, out probeHoles);
+                var cg2Contexts = new Dictionary<string, Cg2TargetBodyContext>(StringComparer.OrdinalIgnoreCase);
                 // CG2 BREP diagnostic: actual solid hit evidence, never promotes CHECK_ONLY to NG.
                 // Any COM/body/transform failure leaves the candidate UNVERIFIED.
                 try
                 {
                     if (lastReport.PartRelations != null)
                     {
-                        EnrichCg2BrepMaterialEvidence(assembly, holes, lastReport.PartRelations);
+                        EnrichCg2BrepMaterialEvidence(assembly, probeHoles, lastReport.PartRelations, cg2Contexts);
                         // CG2.3 read-only counterpart evidence; NOT a production NG.
-                        Cg23AnalyzeCounterparts(holes, lastReport.PartRelations);
+                        Cg23AnalyzeCounterparts(holes, lastReport.PartRelations, probeHoles);
                         // CG2.4: geometry/topology boundary screening; read-only.
-                        Cg24AnalyzeTopology(assembly, holes, lastReport.PartRelations);
+                        Cg24AnalyzeTopology(assembly, holes, lastReport.PartRelations, cg2Contexts);
                         // CG2.5 real-CAD positive controls (debug evidence only).
                         // CG3.1: read-only fusion of CG2 evidence, no production verdict.
                         Cg31AnalyzeReviewCandidates(lastReport.PartRelations);
                         // CG3.2: cross-reference P1 against CURRENT production NG results.
                         // Diagnostic only; neither removes nor creates any NG.
-                        Cg32CorrelateExistingNg(results, patternIssues, lastReport.PartRelations);
+                        Cg32CorrelateExistingNg(results, patternIssues.Where(p => !p.IsMissingHole).ToList(), lastReport.PartRelations);
                         // CG3.3: observed counterpart-hole pairs and regular candidate pitch.
                         // Diagnostic evidence only; intent is NOT established and no NG changes.
                         Cg33AssessIntentEvidence(results, lastReport.PartRelations);
@@ -382,7 +417,7 @@ namespace ADDIN.Commands
                         Cg35ContrastAudit(model, results, lastReport.PartRelations);
                         // CG3.6: DEBUG-only optional, human labels; never production NG.
                         Cg36ManualIntentAudit(model, lastReport.PartRelations);
-                        Cg25RunRealCadControls(assembly, holes, lastReport.PartRelations);
+                        if (EnableDiagnostics) Cg25RunRealCadControls(assembly, holes, lastReport.PartRelations);
                     }
                 }
                 catch (OperationCanceledException)
@@ -418,50 +453,62 @@ namespace ADDIN.Commands
                         cg22DebugError.ToString());
                 }
 #endif
+                lastReport.SetMissingIntent(BuildIntentSnapshot(model, holes, probeHoles, results, patternIssues, lastReport.PartRelations, intentHints));
                 ThrowIfCanceled();
-                if (!string.Equals(inputState, CaptureModelState(model), StringComparison.Ordinal))
+                if (!model.Equals(swApp.ActiveDoc as ModelDoc2) || !string.Equals(inputState, CaptureModelState(model), StringComparison.Ordinal))
                     throw new InvalidOperationException("Model đã thay đổi trong khi CG2 quét; hãy chạy lại.");
                 reportWatch.Stop();
                 profile.ReportBuildMs = reportWatch.ElapsedMilliseconds;
-                // Keep previous markers until a complete replacement sketch is confirmed.
-                if (!AutoCreateMarkers || markerRows.Count == 0) DeleteOldMarkers(model);
                 reportModel = model;
+                lastReport.AssemblyPath = model.GetPathName();
                 reportState = CaptureModelState(model);
+                BindReportEvents(model);
                 lastReport.EngineSeconds = runWatch.Elapsed.TotalSeconds;
                 Stopwatch publishWatch = Stopwatch.StartNew();
+                PrepareReviewRegions();
                 resultsForm.SetReport(lastReport);
                 PublishResultText(lastReport.Summary);
                 publishWatch.Stop();
                 profile.FinalSummaryUiMs = publishWatch.ElapsedMilliseconds;
-                if (AutoCreateMarkers && markerRows.Count > 0)
+                if (AutoCreateMarkers && ShowTransientMarkers)
                 {
                     try { CreateReportMarkers(null); }
                     catch (Exception markerError)
                     {
                         Debug.WriteLine("[CHECK HOLE ASSY] AUTO MARKER ERROR: " + markerError);
                         lastReport.MarkerStatus = markerError is OperationCanceledException
-                            ? "Đã hủy vẽ NG. Kết quả kiểm tra vẫn có trong bảng; hãy kiểm tra lại trước khi vẽ."
-                            : "Chưa vẽ được NG: " + markerError.Message;
+                            ? "Đã hủy vẽ sketch. Kết quả kiểm tra vẫn có trong bảng."
+                            : "Chưa vẽ được sketch: " + markerError.Message;
                         resultsForm.SetReport(lastReport);
                         PublishResultText(lastReport.Summary);
                     }
                 }
+                else if (AutoCreateMarkers)
+                {
+                    try { SetNativeSketchVisibility(false); }
+                    catch (Exception ex) { Debug.WriteLine("[CH_SKETCH] hide previous marks: " + ex.Message); }
+                }
+                RefreshProductionPreview();
 
                 Debug.WriteLine("[CHECK HOLE ASSY] rawCylinder=" + rawHoles.Count
                     + ", logicalHole=" + holes.Count
                     + ", stack=" + results.Count
                     + ", ng=" + ngResults.Count
-                    + ", patternNg=" + patternIssues.Count
+                    + ", patternNg=" + lastReport.PatternNg + ", missingNg=" + lastReport.MissingHoles
                     + ", elapsedMs=" + runWatch.ElapsedMilliseconds);
                 Debug.WriteLine("[CHECK HOLE ASSY] ===== RUN END =====");
             }
             catch (OperationCanceledException)
             {
+                ClearHolePreview();
+                UnbindReportEvents();
                 lastReport = null; reportState = null;
                 PublishResultText("Đã hủy CHECK HOLE; kết quả chưa hoàn tất.");
             }
             catch (Exception ex)
             {
+                ClearHolePreview();
+                UnbindReportEvents();
                 lastReport = null; reportState = null;
                 Debug.WriteLine("[CHECK HOLE ASSY] ERROR: " + ex);
                 PublishResultText("CHECK HOLE bi loi:" + System.Environment.NewLine + ex.Message);
@@ -478,6 +525,7 @@ namespace ADDIN.Commands
                 missingPatternBodies.Clear();
                 skippedPatternHoles.Clear();
                 FinishResultsUi();
+                FlushReportInvalidation();
             }
         }
 
@@ -3620,10 +3668,14 @@ namespace ADDIN.Commands
             return Math.Acos(value) * 180.0 / Math.PI;
         }
 
-        private Feature CreateNgMarkerSketch(
+        private const double MarkerCrossWidthM = 0.020;
+
+        private Feature CreateHoleMarkerSketch(
             ModelDoc2 model,
-            List<HoleStackResult> ngResults,
-            List<PatternIssue> patternIssues)
+            IReadOnlyList<CheckHoleDirectMark> marks,
+            Color color,
+            string featurePrefix,
+            HashSet<string> previousFeatureNames = null)
         {
             SketchManager manager = model.SketchManager;
             bool opened = false;
@@ -3631,20 +3683,10 @@ namespace ADDIN.Commands
             bool originalDisplayWhenAdded = true;
             bool hasOriginalAddToDb = false;
             bool hasOriginalDisplayWhenAdded = false;
-            Sketch sketch = null;
             Feature markerFeature = null;
-            int red = ColorTranslator.ToWin32(Color.Red);
+            int lineColor = ColorTranslator.ToWin32(color);
             Stopwatch markerPrepareWatch = Stopwatch.StartNew();
-            HashSet<string> featureNamesBefore = GetTopLevelFeatureNames(model);
-            HashSet<HoleAxis> holesAlreadyMarked = new HashSet<HoleAxis>();
-            HashSet<string> markerPoints = new HashSet<string>(StringComparer.Ordinal);
-            HashSet<string> markerLines = new HashSet<string>(StringComparer.Ordinal);
-            int duplicateCrossSkipped = 0;
-            int duplicateLineSkipped = 0;
-            int farLines = 0;
-            int normalLines = 0;
-            int deformedLines = 0;
-            int patternLines = 0;
+            HashSet<string> featureNamesBefore = previousFeatureNames ?? GetTopLevelFeatureNames(model);
             markerPrepareWatch.Stop();
             if (activeProfile != null)
                 activeProfile.MarkerPrepareMs += markerPrepareWatch.ElapsedMilliseconds;
@@ -3652,7 +3694,9 @@ namespace ADDIN.Commands
             Stopwatch geometryWatch = null;
             // Chi hien thi ket qua da duoc engine xac nhan. Khong tim lai cap lo
             // trong luc ve sketch vi dieu do co the tao marker sai hoac trung lap.
-            Debug.WriteLine("[CHECK HOLE ASSY] marker mode=NORMAL_FAR_DEFORMED_BATCH");
+            int connectionCount = marks.Count(mark => mark.ConnectionStart != null);
+            int crossCount = marks.Count - connectionCount;
+            int segmentCount = connectionCount + crossCount * 2;
             try
             {
                 // Luu va phuc hoi dung trang thai SketchManager. Khong de lai
@@ -3675,7 +3719,6 @@ namespace ADDIN.Commands
                 manager.Insert3DSketch(true);
                 if (activeProfile != null) activeProfile.SketchCreateCalls++;
                 opened = true;
-                sketch = GetActiveSketch(model);
                 try { manager.AddToDB = true; } catch { }
                 try { manager.DisplayWhenAdded = false; } catch { }
                 openSketchWatch.Stop();
@@ -3684,173 +3727,18 @@ namespace ADDIN.Commands
 
                 geometryWatch = Stopwatch.StartNew();
 
-                foreach (HoleStackResult result in ngResults)
+                foreach (CheckHoleDirectMark mark in marks)
                 {
-                    ThrowIfCanceled();
-                    if (result == null || result.Stack == null || result.Reference == null)
-                        continue;
-                    Debug.WriteLine("[CHECK HOLE ASSY] MARK stack reference="
-                        + result.Reference.ComponentOccurrence
-                        + ", center=" + FormatPointMm(result.Reference.Center)
-                        + ", outliers=" + result.Outliers.Count);
-
-                    // FAR NG: FarActualHoles la tam lo thuc te bi lech. Danh dau tai
-                    // lo thuc te; chi noi ve tam tham chieu khi lay duoc cap mieng lo
-                    // doi dien tren hai lop ke nhau.
-                    if (result.Stack.MatchSource == HoleMatchSource.FarMisalignmentRecovery)
+                    CheckSketchCancellation();
+                    if (mark.ConnectionStart != null)
                     {
-                        foreach (FarMarkerRelation relation in result.Stack.FarMarkerRelations)
-                        {
-                            if (relation == null || relation.SourceHole == null || relation.CounterpartHole == null
-                                || !result.Outliers.Contains(relation.SourceHole))
-                                continue;
-                            double[] expectedMouth;
-                            double[] actualMouth;
-                            bool hasFacingPair = TryGetClosestMouthPair(
-                                relation.CounterpartHole, relation.SourceHole,
-                                out expectedMouth, out actualMouth);
-                            if (!hasFacingPair)
-                            {
-                                Debug.WriteLine("[CHECK HOLE ASSY] MARK FAR skipped invalid exact pair source="
-                                    + relation.SourceHole.ComponentOccurrence + ", counterpart="
-                                    + relation.CounterpartHole.ComponentOccurrence);
-                                continue;
-                            }
-
-                            bool actualCreated = CreateDistinctColoredPoint(manager, actualMouth, red, markerPoints);
-                            bool counterpartCreated = CreateDistinctColoredPoint(manager, expectedMouth, red, markerPoints);
-                            if (!actualCreated) duplicateCrossSkipped++;
-                            if (!counterpartCreated) duplicateCrossSkipped++;
-                            bool lineCreated = CreateDistinctColoredLine(manager, expectedMouth, actualMouth, red, markerLines);
-                            if (!lineCreated) duplicateLineSkipped++;
-                            else farLines++;
-                            holesAlreadyMarked.Add(relation.SourceHole);
-                            Debug.WriteLine("[CHECK HOLE ASSY] MARK FAR source="
-                                + relation.SourceHole.ComponentOccurrence + ", counterpart="
-                                + relation.CounterpartHole.ComponentOccurrence + ", actualMouth="
-                                + FormatPointMm(actualMouth) + ", counterpartMouth="
-                                + FormatPointMm(expectedMouth) + ", offset="
-                                + FormatMm(relation.TransverseOffsetM) + "mm, referenceLine=True, lineCreated="
-                                + lineCreated.ToString().ToLowerInvariant());
-                        }
+                        CreateColoredLine(manager, mark.ConnectionStart, mark.Entry, mark.SketchColor ?? lineColor);
                         continue;
                     }
-
-                    foreach (HoleAxis outlier in result.Outliers)
-                    {
-                        double[] referenceMouth;
-                        double[] actualMouth;
-                        if (!TryGetClosestMouthPair(
-                            result.Reference,
-                            outlier,
-                            out referenceMouth,
-                            out actualMouth))
-                        {
-                            Debug.WriteLine("[CHECK HOLE ASSY] MARK skipped invalid mouth pair="
-                                + result.Reference.ComponentOccurrence + " <-> "
-                                + outlier.ComponentOccurrence);
-                            continue;
-                        }
-
-                        // Deformed NG: marker phai bam dung mieng lo recovered/thuc te
-                        // cua occurrence do. Khong ve line tham chieu de tranh line treo
-                        // khi hai mouth khong nam tren cung lop hien thi.
-                        if (outlier.Source == HoleSource.RecoveredDeformed)
-                        {
-                            bool deformedReferenceCreated = CreateDistinctColoredPoint(manager, referenceMouth, red, markerPoints);
-                            bool deformedActualCreated = CreateDistinctColoredPoint(manager, actualMouth, red, markerPoints);
-                            if (!deformedReferenceCreated) duplicateCrossSkipped++;
-                            if (!deformedActualCreated) duplicateCrossSkipped++;
-                            bool deformedLineCreated = CreateDistinctColoredLine(manager, referenceMouth, actualMouth, red, markerLines);
-                            if (!deformedLineCreated) duplicateLineSkipped++;
-                            else deformedLines++;
-                            holesAlreadyMarked.Add(outlier);
-                            Debug.WriteLine("[CHECK HOLE ASSY] MARK DEFORMED reference="
-                                + result.Reference.ComponentOccurrence + ", actual=" + outlier.ComponentOccurrence
-                                + ", referenceMouth=" + FormatPointMm(referenceMouth)
-                                + ", actualMouth=" + FormatPointMm(actualMouth)
-                                + ", lineCreated=" + deformedLineCreated.ToString().ToLowerInvariant());
-                            continue;
-                        }
-
-                        // Normal NG: giu dung behavior cu - dat marker tai hai mieng lo
-                        // va noi cap lo da duoc stack xac nhan.
-                        bool referenceCreated = CreateDistinctColoredPoint(manager, referenceMouth, red, markerPoints);
-                        bool actualCreated = CreateDistinctColoredPoint(manager, actualMouth, red, markerPoints);
-                        if (!referenceCreated) duplicateCrossSkipped++;
-                        if (!actualCreated) duplicateCrossSkipped++;
-                        bool lineCreated = CreateDistinctColoredLine(manager, referenceMouth, actualMouth, red, markerLines);
-                        if (!lineCreated) duplicateLineSkipped++;
-                        else normalLines++;
-                        holesAlreadyMarked.Add(outlier);
-                        Debug.WriteLine("[CHECK HOLE ASSY] MARK NORMAL reference="
-                            + result.Reference.ComponentOccurrence + ", outlier=" + outlier.ComponentOccurrence
-                            + ", lineCreated=" + lineCreated.ToString().ToLowerInvariant());
-                    }
-                }
-
-                foreach (PatternIssue issue in patternIssues)
-                {
-                    ThrowIfCanceled();
-                    if (issue.IsMissingHole)
-                    {
-                        var cross = BuildMissingHoleMarkerLines(issue);
-                        if (cross.Count != 2) throw new InvalidOperationException("Không xác định được dấu X cho vị trí thiếu lỗ.");
-                        foreach (double[][] line in cross)
-                        {
-                            if (CreateDistinctColoredLine(manager, line[0], line[1], red, markerLines)) patternLines++;
-                            else duplicateLineSkipped++;
-                        }
-                        continue;
-                    }
-                    // Cung mot lo co the bi bat boi ca check dong tam va check pitch.
-                    // Chi ve mot bo marker de tranh dau +/X bi lap va che kin lo.
-                    if (issue.ActualHole != null && holesAlreadyMarked.Contains(issue.ActualHole))
-                    {
-                        Debug.WriteLine("[CHECK HOLE ASSY] MARK pattern skipped duplicate hole="
-                            + issue.ActualHole.ComponentOccurrence
-                            + ", center=" + FormatPointMm(issue.ActualHole.Center));
-                        continue;
-                    }
-                    double[] expectedMouth;
-                    double[] actualMouth;
-                    if (issue.ExpectedHole == null
-                        || issue.ActualHole == null
-                        || !TryGetClosestMouthPair(
-                            issue.ExpectedHole,
-                            issue.ActualHole,
-                            out expectedMouth,
-                            out actualMouth))
-                    {
-                        Debug.WriteLine("[CHECK HOLE ASSY] MARK pattern skipped invalid mouth pair="
-                            + issue.FirstComponent + " <-> " + issue.SecondComponent);
-                        continue;
-                    }
-
-                    double[] expectedOnExpectedMouth = ProjectPointToPlaneAlongDirection(
-                        issue.ExpectedCenter,
-                        expectedMouth,
-                        issue.ExpectedHole.Direction);
-                    double[] actualOnActualMouth = ProjectPointToPlaneAlongDirection(
-                        issue.ActualCenter,
-                        actualMouth,
-                        issue.ActualHole.Direction);
-                    if (!IsPoint(expectedOnExpectedMouth) || !IsPoint(actualOnActualMouth))
-                        continue;
-
-                    bool expectedCreated = CreateDistinctColoredPoint(manager, expectedOnExpectedMouth, red, markerPoints);
-                    bool actualCreated = CreateDistinctColoredPoint(manager, actualOnActualMouth, red, markerPoints);
-                    if (!expectedCreated) duplicateCrossSkipped++;
-                    if (!actualCreated) duplicateCrossSkipped++;
-                    bool lineCreated = CreateDistinctColoredLine(manager, expectedOnExpectedMouth, actualOnActualMouth, red, markerLines);
-                    if (!lineCreated) duplicateLineSkipped++;
-                    else patternLines++;
-                    if (issue.ActualHole != null)
-                        holesAlreadyMarked.Add(issue.ActualHole);
-                    Debug.WriteLine("[CHECK HOLE ASSY] MARK pattern pair="
-                        + issue.FirstComponent + " <-> " + issue.SecondComponent
-                        + ", expectedMouth=" + FormatPointMm(expectedOnExpectedMouth)
-                        + ", actualMouth=" + FormatPointMm(actualOnActualMouth));
+                    // Offset the cross slightly from the target surface to avoid z-fighting.
+                    double[] center = Add(mark.Entry, Scale(mark.EntryNormal, 0.00005));
+                    BuildPerpendicularFrame(mark.EntryNormal, out double[] u, out double[] v);
+                    CreateX(manager, center, u, v, MarkerCrossWidthM / Math.Sqrt(2.0), lineColor);
                 }
             }
             finally
@@ -3937,7 +3825,7 @@ namespace ADDIN.Commands
                     Stopwatch renameWatch = Stopwatch.StartNew();
                     try
                     {
-                        markerFeature.Name = MarkerFeaturePrefix + "-TEMP-" + Guid.NewGuid().ToString("N");
+                        markerFeature.Name = featurePrefix + "-TEMP-" + Guid.NewGuid().ToString("N");
                     }
                     catch { }
                     renameWatch.Stop();
@@ -3961,10 +3849,10 @@ namespace ADDIN.Commands
                 if (activeProfile != null) activeProfile.MarkerRebuildMs += markerRebuildWatch.ElapsedMilliseconds;
                 if (markerFeature == null) throw new InvalidOperationException("Không tìm được sketch NG mới.");
                 Sketch completedSketch = markerFeature.GetSpecificFeature2() as Sketch;
-                if (completedSketch == null || ToObjectArray(completedSketch.GetSketchSegments()).Length != markerLines.Count)
+                if (completedSketch == null || ToObjectArray(completedSketch.GetSketchSegments()).Length != segmentCount)
                     throw new InvalidOperationException("Sketch NG chưa đủ các đường đánh dấu; giữ marker cũ và kiểm tra lại.");
                 Stopwatch colorWatch = Stopwatch.StartNew();
-                ApplyRedFeatureColor(markerFeature);
+                ApplyMarkerFeatureColor(markerFeature, color);
                 EnsureNgMarkerVisible(model, markerFeature);
                 colorWatch.Stop();
                 if (activeProfile != null)
@@ -3987,23 +3875,15 @@ namespace ADDIN.Commands
                     activeProfile.MarkerSelectionMs += markerCleanupWatch.ElapsedMilliseconds;
                 }
                 markerWatch.Stop();
-                Debug.WriteLine("[CHECK HOLE ASSY] MARKER SUMMARY"
-                    + " crossCount=" + markerPoints.Count
-                    + ", lineCount=" + markerLines.Count
-                    + ", duplicateCrossSkipped=" + duplicateCrossSkipped
-                    + ", duplicateLineSkipped=" + duplicateLineSkipped
-                    + ", farLines=" + farLines
-                    + ", normalLines=" + normalLines
-                    + ", deformedLines=" + deformedLines
-                    + ", patternLines=" + patternLines
-                    + ", elapsedMs=" + markerWatch.ElapsedMilliseconds);
+                Debug.WriteLine("[CHECK HOLE ASSY] MARKER SUMMARY connections=" + connectionCount + ", crossCount=" + crossCount
+                    + ", lineCount=" + segmentCount + ", elapsedMs=" + markerWatch.ElapsedMilliseconds);
                 if (activeProfile != null)
                 {
                     Debug.WriteLine("[CHECK HOLE ASSY] MARKER PROFILE"
                         + " features=" + (markerFeature == null ? 0 : 1)
-                        + ", entities=" + (markerPoints.Count + markerLines.Count)
-                        + ", crossEntities=" + markerPoints.Count
-                        + ", connectingLineEntities=" + markerLines.Count
+                        + ", entities=" + segmentCount
+                        + ", connections=" + connectionCount
+                        + ", crossCount=" + crossCount
                         + ", openSketchMs=" + activeProfile.MarkerOpenSketchMs
                         + ", geometryMs=" + activeProfile.MarkerGeometryMs
                         + ", endSketchSetupMs=" + activeProfile.MarkerEndSketchSetupMs
@@ -4069,18 +3949,6 @@ namespace ADDIN.Commands
             return fallback;
         }
 
-        private void CreatePlus(
-            SketchManager manager,
-            double[] center,
-            double[] u,
-            double[] v,
-            double halfSize,
-            int color)
-        {
-            CreateColoredLine(manager, Add(center, Scale(u, -halfSize)), Add(center, Scale(u, halfSize)), color);
-            CreateColoredLine(manager, Add(center, Scale(v, -halfSize)), Add(center, Scale(v, halfSize)), color);
-        }
-
         private void CreateX(
             SketchManager manager,
             double[] center,
@@ -4095,20 +3963,6 @@ namespace ADDIN.Commands
             CreateColoredLine(manager, Add(center, Scale(diagonal2, -halfSize)), Add(center, Scale(diagonal2, halfSize)), color);
         }
 
-        private void CreateAxisLine(
-            SketchManager manager,
-            double[] center,
-            double[] direction,
-            double halfSize,
-            int color)
-        {
-            CreateColoredLine(
-                manager,
-                Add(center, Scale(direction, -halfSize)),
-                Add(center, Scale(direction, halfSize)),
-                color);
-        }
-
         private void CreateColoredLine(SketchManager manager, double[] start, double[] end, int color)
         {
             if (manager == null || !IsPoint(start) || !IsPoint(end) || Distance(start, end) <= 1e-10)
@@ -4121,77 +3975,13 @@ namespace ADDIN.Commands
             try { segment.Color = color; } catch { }
         }
 
-        private bool CreateDistinctColoredLine(
-            SketchManager manager,
-            double[] start,
-            double[] end,
-            int color,
-            HashSet<string> createdLines)
-        {
-            if (manager == null || !IsPoint(start) || !IsPoint(end) || Distance(start, end) <= 1e-10)
-                return false;
-            if (createdLines == null)
-            {
-                CreateColoredLine(manager, start, end, color);
-                return true;
-            }
-            string key = BuildUnorderedMarkerKey(start, end);
-            if (!createdLines.Add(key))
-                return false;
-            CreateColoredLine(manager, start, end, color);
-            return true;
-        }
-
-        private void CreateColoredPoint(SketchManager manager, double[] point, int color)
-        {
-            if (manager == null || !IsPoint(point))
-                return;
-            if (activeProfile != null) activeProfile.SketchCreateCalls++;
-            SketchPoint sketchPoint = manager.CreatePoint(point[0], point[1], point[2]);
-            if (sketchPoint == null) throw new InvalidOperationException("Không tạo được điểm đánh dấu NG.");
-            try { sketchPoint.Color = color; } catch { }
-        }
-
-        private bool CreateDistinctColoredPoint(
-            SketchManager manager,
-            double[] point,
-            int color,
-            HashSet<string> createdPoints)
-        {
-            if (manager == null || !IsPoint(point))
-                return false;
-            if (createdPoints == null)
-            {
-                CreateColoredPoint(manager, point, color);
-                return true;
-            }
-            string key = QuantizePoint(point, 0.0001);
-            if (!createdPoints.Add(key))
-                return false;
-            CreateColoredPoint(manager, point, color);
-            return true;
-        }
-
-        private static string BuildUnorderedMarkerKey(double[] first, double[] second)
-        {
-            string firstKey = QuantizePoint(first, 0.0001);
-            string secondKey = QuantizePoint(second, 0.0001);
-            if (string.CompareOrdinal(firstKey, secondKey) > 0)
-            {
-                string swap = firstKey;
-                firstKey = secondKey;
-                secondKey = swap;
-            }
-            return firstKey + "|" + secondKey;
-        }
-
-        private static void ApplyRedFeatureColor(Feature feature)
+        private static void ApplyMarkerFeatureColor(Feature feature, Color color)
         {
             if (feature == null)
                 return;
             double[] material =
             {
-                1.0, 0.0, 0.0,
+                color.R / 255.0, color.G / 255.0, color.B / 255.0,
                 0.5, 1.0, 0.5,
                 0.5, 0.0, 0.0
             };
@@ -4201,7 +3991,7 @@ namespace ADDIN.Commands
                     material,
                     (int)swInConfigurationOpts_e.swAllConfiguration,
                     null);
-                Debug.WriteLine("[CHECK HOLE ASSY] marker 3D sketch default color=RED, feature="
+                Debug.WriteLine("[CHECK HOLE ASSY] marker 3D sketch default color=" + color + ", feature="
                     + SafeFeatureName(feature));
                 object readBack = feature.GetMaterialPropertyValues2(
                     (int)swInConfigurationOpts_e.swAllConfiguration,
@@ -4220,37 +4010,43 @@ namespace ADDIN.Commands
             }
         }
 
-        private static void ApplyRedSketchSegmentColor(Sketch sketch, int red)
+        private void CheckSketchCancellation()
         {
-            if (sketch == null)
-                return;
-            try
-            {
-                object[] segments = sketch.GetSketchSegments() as object[];
-                if (segments == null)
-                    return;
-                int applied = 0;
-                foreach (object item in segments)
-                {
-                    SketchSegment segment = item as SketchSegment;
-                    if (segment == null)
-                        continue;
-                    try
-                    {
-                        segment.Color = red;
-                        applied++;
-                    }
-                    catch { }
-                }
-                Debug.WriteLine("[CHECK HOLE ASSY] marker segment color=RED, count=" + applied);
-            }
-            catch (Exception ex)
-            {
-                Debug.WriteLine("[CHECK HOLE ASSY] set red marker segment failed: " + ex.Message);
-            }
+            if (cancelRequested || IsCanceled()) throw new OperationCanceledException("Đã hủy tạo sketch Check Hole.");
         }
 
-        private void DeleteOldMarkers(ModelDoc2 model, string keepFeatureName = null)
+        private static bool IsCheckHoleSketch(Feature feature)
+        {
+            if (!string.Equals(SafeFeatureType(feature), "3DProfileFeature", StringComparison.OrdinalIgnoreCase)) return false;
+            string name = SafeFeatureName(feature);
+            return HasMarkerName(name, MarkerFeaturePrefix) || HasMarkerName(name, ReviewMarkerFeaturePrefix)
+                || HasMarkerName(name, ReviewDetailPrefix);
+        }
+
+        private static bool HasMarkerName(string name, string prefix)
+        {
+            if (!name.StartsWith(prefix + "-", StringComparison.OrdinalIgnoreCase)) return false;
+            string suffix = name.Substring(prefix.Length + 1);
+            return (suffix.Length >= 3 && suffix.All(char.IsDigit))
+                || (suffix.StartsWith("TEMP-", StringComparison.OrdinalIgnoreCase)
+                    && Guid.TryParseExact(suffix.Substring(5), "N", out _));
+        }
+
+        private void DeleteNewMarkerSketches(ModelDoc2 model, HashSet<string> previousNames)
+        {
+            // The marker transaction runs without a user edit in progress. Any
+            // new, top-level 3D sketch here came from the failed batch.
+            DeleteMarkerFeatures(model, feature => !previousNames.Contains(SafeFeatureName(feature))
+                && string.Equals(SafeFeatureType(feature), "3DProfileFeature", StringComparison.OrdinalIgnoreCase));
+        }
+
+        private void DeleteOldMarkers(ModelDoc2 model, IEnumerable<string> keepFeatureNames = null)
+        {
+            var keep = new HashSet<string>(keepFeatureNames ?? Enumerable.Empty<string>(), StringComparer.OrdinalIgnoreCase);
+            DeleteMarkerFeatures(model, feature => IsCheckHoleSketch(feature) && !keep.Contains(SafeFeatureName(feature)));
+        }
+
+        private void DeleteMarkerFeatures(ModelDoc2 model, Predicate<Feature> shouldDelete)
         {
             if (model == null)
                 return;
@@ -4261,47 +4057,29 @@ namespace ADDIN.Commands
                 feature = feature.GetNextFeature() as Feature)
             {
                 if (activeProfile != null) activeProfile.FeatureCalls++;
-                string name = SafeFeatureName(feature);
-                if (name.StartsWith(MarkerFeaturePrefix, StringComparison.OrdinalIgnoreCase)
-                    && !string.Equals(name, keepFeatureName, StringComparison.OrdinalIgnoreCase))
-                    oldFeatures.Add(feature);
+                if (shouldDelete(feature)) oldFeatures.Add(feature);
             }
             searchWatch.Stop();
             if (activeProfile != null)
                 activeProfile.MarkerSearchMs += searchWatch.ElapsedMilliseconds;
 
             Stopwatch deleteWatch = Stopwatch.StartNew();
-            foreach (Feature feature in oldFeatures)
-            {
-                try
-                {
-                    if (activeProfile != null) activeProfile.SelectionCalls++;
-                    model.ClearSelection2(true);
-                    if (activeProfile != null) activeProfile.SelectionCalls++;
-                    if (feature.Select2(false, 0))
-                    {
-                        bool deleted = false;
-                        try { deleted = model.Extension.DeleteSelection2(0); } catch { }
-                        if (!deleted)
-                            model.EditDelete();
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Debug.WriteLine("[CHECK HOLE ASSY] delete old marker failed. feature="
-                    + SafeFeatureName(feature) + ", error=" + ex.Message);
-                }
-            }
-            deleteWatch.Stop();
-            if (activeProfile != null)
-                activeProfile.MarkerDeleteMs += deleteWatch.ElapsedMilliseconds;
-            Debug.WriteLine("[CHECK HOLE ASSY] old marker features found=" + oldFeatures.Count);
             try
             {
-                if (activeProfile != null) activeProfile.SelectionCalls++;
-                model.ClearSelection2(true);
+                foreach (Feature feature in oldFeatures)
+                {
+                    if (activeProfile != null) activeProfile.SelectionCalls += 2;
+                    model.ClearSelection2(true);
+                    if (!feature.Select2(false, 0) || !model.Extension.DeleteSelection2(0))
+                        throw new InvalidOperationException("Không dọn được sketch Check Hole: " + SafeFeatureName(feature));
+                }
             }
-            catch { }
+            finally
+            {
+                deleteWatch.Stop();
+                if (activeProfile != null) activeProfile.MarkerDeleteMs += deleteWatch.ElapsedMilliseconds;
+                try { model.ClearSelection2(true); } catch { }
+            }
         }
 
         private static void LogStackCoverage(List<HoleAxis> holes, List<HoleStack> stacks)
@@ -4534,9 +4312,14 @@ namespace ADDIN.Commands
             return result;
         }
 
-        private static bool IsCanceled()
+        private bool IsCanceled()
         {
-            return (GetAsyncKeyState(Keys.Escape) & 0x8000) != 0;
+            if (solidWorksProcessId <= 0 || (GetAsyncKeyState(Keys.Escape) & 0x8000) == 0) return false;
+            IntPtr foreground = GetForegroundWindow();
+            uint foregroundProcessId;
+            return foreground != IntPtr.Zero
+                && GetWindowThreadProcessId(foreground, out foregroundProcessId) != 0
+                && foregroundProcessId == (uint)solidWorksProcessId;
         }
 
         private static bool ContainsNearPoint(List<double[]> points, double[] value, double tolerance)
@@ -6792,6 +6575,7 @@ namespace ADDIN.Commands
         private sealed class PatternIssue
         {
             public bool IsMissingHole;
+            public HoleAxis ObservedSeed;
             public string SkippedPatternName;
             public int SkippedInstanceIndex;
             public double[] DisplayNormal;

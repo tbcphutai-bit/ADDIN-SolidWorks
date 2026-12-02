@@ -47,7 +47,8 @@ namespace ADDIN.Commands
         /// mutates production stack verdicts, sketch markers, Part, Assembly or CSV.
         /// </summary>
         private void EnrichCg2BrepMaterialEvidence(
-            AssemblyDoc assembly, List<HoleAxis> holes, CheckHoleCg2Report report)
+            AssemblyDoc assembly, List<HoleAxis> holes, CheckHoleCg2Report report,
+            Dictionary<string, Cg2TargetBodyContext> sharedContexts = null)
         {
             if (assembly == null || holes == null || report == null)
                 return;
@@ -89,14 +90,15 @@ namespace ADDIN.Commands
                     lookup.Add(key, component);
             }
 
-            var cachedContexts = new Dictionary<string, Cg2TargetBodyContext>(
+            var cachedContexts = sharedContexts ?? new Dictionary<string, Cg2TargetBodyContext>(
                 StringComparer.OrdinalIgnoreCase);
 
             // Sort only the diagnostic traversal priority, never mutate candidate IDs,
             // the original hole list, CG1 stack order, or production CSV rows.
             List<CheckHoleCg2ExpectedHoleRow> prioritized =
                 report.ExpectedHoleCandidates
-                    .OrderBy(c => c.BoxSeparationMm)
+                    .OrderBy(c => string.IsNullOrEmpty(c.IntentHint) ? 1 : 0)
+                    .ThenBy(c => c.BoxSeparationMm)
                     .ThenBy(c => c.AxisToBoxMm)
                     .ThenBy(c => c.Id)
                     .ToList();

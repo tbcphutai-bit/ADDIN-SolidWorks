@@ -98,6 +98,8 @@ namespace ADDIN.Commands
                 }
                 if (showSuccess) MessageBox.Show("Da gan Hole Type cho " + families.Count + " ho lo (" + changed + " feature).",
                     "CHANGE NAME HOLE", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                try { model.SetSaveFlag(); }
+                catch (Exception ex) { Debug.WriteLine("[HOLE FAMILY] SetSaveFlag failed: " + ex.Message); }
             }
             catch (Exception ex)
             {

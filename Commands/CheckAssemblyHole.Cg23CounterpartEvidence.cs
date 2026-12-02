@@ -143,10 +143,11 @@ namespace ADDIN.Commands
         // Called only after CG2 BREP evidence is populated. The hole list is
         // unchanged and remains ordered as it was when CG2 candidate labels were set.
         private void Cg23AnalyzeCounterparts(
-            List<HoleAxis> holes, CheckHoleCg2Report report)
+            List<HoleAxis> holes, CheckHoleCg2Report report, List<HoleAxis> probeHoles = null)
         {
             if (holes == null || report == null || report.ExpectedHoleCandidates == null)
                 return;
+            var sourceHoles = probeHoles ?? holes;
             var targetIndex = holes.Where(h => h != null &&
                     !string.IsNullOrWhiteSpace(h.ComponentOccurrence))
                 .GroupBy(h => h.ComponentOccurrence, StringComparer.OrdinalIgnoreCase)
@@ -173,9 +174,9 @@ namespace ADDIN.Commands
                 try
                 {
                     int sourceIndex;
-                    if (!Cg2TryGetSourceIndex(row.SourceHoleLabel, holes.Count, out sourceIndex) ||
-                        holes[sourceIndex] == null ||
-                        !string.Equals(holes[sourceIndex].ComponentOccurrence,
+                    if (!Cg2TryGetSourceIndex(row.SourceHoleLabel, sourceHoles.Count, out sourceIndex) ||
+                        sourceHoles[sourceIndex] == null ||
+                        !string.Equals(sourceHoles[sourceIndex].ComponentOccurrence,
                             row.SourceOccurrence, StringComparison.OrdinalIgnoreCase))
                     {
                         row.Cg23State = "UNVERIFIED_SOURCE_INDEX";
@@ -186,8 +187,8 @@ namespace ADDIN.Commands
                     if (!targetIndex.TryGetValue(row.TargetOccurrence ?? "", out targetAxes))
                         targetAxes = new Cg23AxisSample[0];
                     Cg23Assessment assessment = Cg23AssessGeometry(
-                        holes[sourceIndex].Center,
-                        holes[sourceIndex].Direction,
+                        sourceHoles[sourceIndex].Center,
+                        sourceHoles[sourceIndex].Direction,
                         row.Cg23EntryWorldM,
                         row.Cg23ExitWorldM,
                         targetAxes);

@@ -126,11 +126,11 @@ namespace ADDIN.Commands
             string key = "MISSING|" + MissingBodyKey(expected.ComponentOccurrence, expected.BodyName)
                 + "|" + QuantizePoint(surface, SameHolePositionToleranceM);
             if (!keys.Add(key)) return false;
-            issues.Add(new PatternIssue { IsMissingHole = true, Kind = "NG THIEU LO", FirstComponent = expected.ComponentOccurrence,
+            issues.Add(new PatternIssue { IsMissingHole = true, Kind = "MISSING_HOLE_HINT", FirstComponent = expected.ComponentOccurrence,
                 SecondComponent = expected.ComponentOccurrence, ExpectedHole = expected, ExpectedCenter = ClonePoint(surface),
                 AnchorDirection = ClonePoint(expected.Direction), DisplayNormal = normal, ExpectedPitchM = skipped.PitchM,
-                SkippedPatternName = skipped.FeatureName, SkippedInstanceIndex = skipped.InstanceIndex });
-            Debug.WriteLine("[CHECK HOLE ASSY] MISSING_HOLE missingOn=" + expected.ComponentOccurrence + ", center=" + FormatPointMm(surface)
+                SkippedPatternName = skipped.FeatureName, SkippedInstanceIndex = skipped.InstanceIndex, ObservedSeed = skipped.Seed });
+            Debug.WriteLine("[CHECK HOLE ASSY] MISSING_HOLE_HINT missingOn=" + expected.ComponentOccurrence + ", center=" + FormatPointMm(surface)
                 + ", pattern=" + skipped.FeatureName + ", skippedIndex=" + skipped.InstanceIndex + ", evidence=SKIPPED_HOLE_INSTANCE_AND_TARGET_MATERIAL");
             return true;
         }

@@ -288,7 +288,7 @@ namespace ADDIN.UI
             get
             {
             string hint = "✓ chạy lệnh; ✕ hủy và khôi phục lựa chọn ban đầu.";
-            if (kind == NativeToolKind.SplineArcs) hint += "\nTự tính: theo sai số. Tắt tự tính: giữ đúng số cung đã nhập.\nClick gần đầu spline để chọn hướng chạy.\nChọn sẵn cạnh spline rồi bấm lệnh thì chạy ngay với thông số mặc định, không mở bảng này.";
+            if (kind == NativeToolKind.SplineArcs) hint += "\nTự tính: theo sai số. Tắt tự tính: giữ đúng số cung đã nhập.\nClick gần đầu spline để chọn hướng chạy.";
             if (kind == NativeToolKind.RepairSpline) hint += "\nEdit 3D Sketch rồi chọn Arc hoặc spline thường.\nArc sẽ được giữ làm Construction; fit spline trong cùng sketch.";
             if (kind == NativeToolKind.RenameHole) hint += "\nToàn bộ Seed / Pattern trong họ lỗ sẽ đổi tên; xem danh sách trước khi ✓.";
             if (kind == NativeToolKind.HoleDimensions) hint += "\nChọn View: danh sách lỗ tự cập nhật. ✓ tạo DIM.\n7 / 5 mm chỉ chỉnh vị trí chữ DIM trên giấy.\nDIM lỗ cũ do lệnh tạo sẽ được thay thế trong View đã chọn.";

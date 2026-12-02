@@ -149,6 +149,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                     string angle = F(joint.AngleDegrees);
                     sb.AppendLine("JOINT_STATUS: " + joint.Status);
                     sb.AppendLine("JOINT_ANGLE_DEG: " + angle);
+                    sb.AppendLine("JOINT_INTERIOR_ANGLE_DEG: " + F(joint.InteriorAngleDegrees) + " (" + joint.AngleClass + ")");
                     sb.AppendLine("JOINT_XYZ_MM: " + PointMm(joint.Midpoint));
                     sb.AppendLine("JOINT_NEAREST_A_MM: " + PointMm(joint.NearestA));
                     sb.AppendLine("JOINT_NEAREST_B_MM: " + PointMm(joint.NearestB));

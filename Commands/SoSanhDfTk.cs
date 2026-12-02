@@ -66,7 +66,13 @@ namespace ADDIN.Commands
                     if (row.IsNewRow || !Convert.ToBoolean(row.Cells[0].Value ?? false))
                         continue;
 
-                    List<DfTkResult> rowResults = CheckBomRow(row, checker, runResult.CheckLogs, ref debugIndex);
+                    int reviewCount = runResult.CheckedItems.Count;
+                    List<DfTkResult> rowResults = CheckBomRow(row, checker, runResult.CheckLogs, runResult.CheckedItems, ref debugIndex);
+                    if (runResult.CheckedItems.Count == reviewCount)
+                        runResult.CheckedItems.Add(new DfTkCheckedItem { BomRowIndex = row.Index,
+                            BuhinNo = Convert.ToString(row.Cells[1].Value ?? ""),
+                            BomFileName = Convert.ToString(row.Cells[5].Value ?? ""), Status = "CHECK",
+                            Reason = "Dòng BOM không có Component hoặc Part hợp lệ để kiểm tra." });
                     processedCount++;
                     runResult.ProcessedCount = processedCount;
                     progressChanged?.Invoke(processedCount, runResult.CheckedCount);
@@ -166,6 +172,7 @@ namespace ADDIN.Commands
             DataGridViewRow row,
             DfTkCheckerFromCustomBOM checker,
             List<string> checkLogs,
+            List<DfTkCheckedItem> checkedItems,
             ref int debugIndex)
         {
             List<DfTkResult> results = new List<DfTkResult>();
@@ -188,7 +195,7 @@ namespace ADDIN.Commands
                         checkedKeys.Add(key);
 
                     DfTkResult result = checker.CheckComponent(component);
-                    WriteCheckDfTkDebug(++debugIndex, row, component, result, checker);
+                    WriteCheckDfTkDebug(++debugIndex, row, component, result, checker, checkedItems);
                     if (result != null)
                         results.Add(result);
                     else
@@ -202,7 +209,7 @@ namespace ADDIN.Commands
             if (singleComponent != null)
             {
                 DfTkResult result = checker.CheckComponent(singleComponent);
-                WriteCheckDfTkDebug(++debugIndex, row, singleComponent, result, checker);
+                WriteCheckDfTkDebug(++debugIndex, row, singleComponent, result, checker, checkedItems);
                 if (result != null)
                     results.Add(result);
                 else
@@ -215,7 +222,7 @@ namespace ADDIN.Commands
             if (!string.IsNullOrWhiteSpace(partPath))
             {
                 DfTkResult result = checker.CheckPart(partPath);
-                WriteCheckDfTkDebug(++debugIndex, row, partPath, result, checker);
+                WriteCheckDfTkDebug(++debugIndex, row, partPath, result, checker, checkedItems);
                 if (result != null)
                     results.Add(result);
                 else
@@ -229,6 +236,10 @@ namespace ADDIN.Commands
                 row,
                 "",
                 "Grid khong co Component hoac Part path");
+            checkedItems.Add(new DfTkCheckedItem { BomRowIndex = row.Index,
+                BuhinNo = Convert.ToString(row.Cells[1].Value ?? ""),
+                BomFileName = Convert.ToString(row.Cells[5].Value ?? ""), Status = "CHECK",
+                Reason = "Không có Component hoặc đường dẫn Part trong dòng BOM." });
 
             return results;
         }
@@ -238,7 +249,8 @@ namespace ADDIN.Commands
             DataGridViewRow row,
             object source,
             DfTkResult result,
-            DfTkCheckerFromCustomBOM checker)
+            DfTkCheckerFromCustomBOM checker,
+            List<DfTkCheckedItem> checkedItems)
         {
             DfTkResult debugResult = result ?? checker.LastCheckedResult;
             string status = result != null
@@ -262,6 +274,11 @@ namespace ADDIN.Commands
             string innerTk = debugResult == null ? "" : debugResult.InnerTk;
             string areaDf = debugResult == null ? "" : debugResult.AreaDf.ToString("0.0");
             string areaTk = debugResult == null ? "" : debugResult.AreaTk.ToString("0.0");
+            checkedItems.Add(new DfTkCheckedItem { BomRowIndex = row.Index,
+                BuhinNo = buhinNo, BomFileName = Convert.ToString(row.Cells[5].Value ?? ""),
+                Component = component, PartPath = path, Status = status,
+                Reason = result == null ? checker.LastSkipReason : result.DiffText,
+                Result = debugResult });
             string reason = result == null && !string.IsNullOrWhiteSpace(checker.LastSkipReason)
                 ? " | Reason=" + checker.LastSkipReason
                 : "";
@@ -488,6 +505,19 @@ namespace ADDIN.Commands
         public List<DfTkResult> DiffResults { get; private set; }
         public List<string> CheckLogs { get; private set; }
         public HashSet<int> HighlightRowIndexes { get; private set; }
+        public List<DfTkCheckedItem> CheckedItems { get; } = new List<DfTkCheckedItem>();
+    }
+
+    public sealed class DfTkCheckedItem
+    {
+        public int BomRowIndex { get; set; }
+        public string BuhinNo { get; set; }
+        public string BomFileName { get; set; }
+        public string Component { get; set; }
+        public string PartPath { get; set; }
+        public string Status { get; set; }
+        public string Reason { get; set; }
+        public DfTkResult Result { get; set; }
     }
 
     public class DfTkCheckerFromCustomBOM
@@ -763,7 +793,7 @@ namespace ADDIN.Commands
                 }
 
                 double areaTk = Math.Round(GetSurfaceArea(swPart) * 1000000.0, 1);
-                GeometrySignature geometryTk = CaptureGeometrySignature(swPart);
+                GeometrySignature geometryTk = CaptureGeometrySignature(swPart, "TK");
                 string outerTk;
                 string innerTk;
                 GetCutListValues(swPart, false, out outerTk, out innerTk);
@@ -794,12 +824,17 @@ namespace ADDIN.Commands
                 bool diffArea = areaDf != areaTk;
                 GeometryComparison geometryComparison = CompareGeometry(geometryDf, geometryTk);
                 bool diffGeometry = geometryComparison.Compared && geometryComparison.IsDifferent;
+                DfTkFlatComparison flatComparison = DfTkFlatPatternOverlay.Compare(
+                    geometryDf == null ? null : geometryDf.FlatPattern,
+                    geometryTk == null ? null : geometryTk.FlatPattern);
 
                 DfTkResult checkedResult = new DfTkResult
                 {
                     Component = string.IsNullOrWhiteSpace(componentName) ? swPart.GetTitle() : componentName,
                     PartPath = swPart.GetPathName(),
                     BuhinNo = buhinNo,
+                    Configuration = confDef,
+                    FlatConfiguration = confFlat,
                     OuterDf = outerDf,
                     OuterTk = outerTk,
                     InnerDf = innerDf,
@@ -813,7 +848,8 @@ namespace ADDIN.Commands
                     GeometryCompared = geometryComparison.Compared,
                     GeometryDfSummary = geometryDf.Summary,
                     GeometryTkSummary = geometryTk.Summary,
-                    GeometryNote = geometryComparison.Detail
+                    GeometryNote = geometryComparison.Detail,
+                    FlatComparison = flatComparison
                 };
 
                 LastCheckedResult = checkedResult;
@@ -1043,19 +1079,22 @@ namespace ADDIN.Commands
 
             try
             {
-                // 1. Quét tìm tất cả các CutListFolder và các item con (Cut-List Item / SubWeldFolder)
-                Feature feat = swPart.FirstFeature() as Feature;
-                while (feat != null)
+                // 0. Nếu được phép cập nhật Cut-List (chỉ bật ở bản sao tạm DF),
+                // phải gọi UpdateCutList() trên thư mục cha SolidBodyFolder trước để
+                // SOLIDWORKS làm mới các Cut-List item con (Sheet<1>, ...).
+                if (updateCutList)
                 {
-                    string typeName = feat.GetTypeName2();
-                    if (string.Equals(typeName, "CutListFolder", StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(typeName, "SubWeldFolder", StringComparison.OrdinalIgnoreCase))
+                    Feature updateFeat = swPart.FirstFeature() as Feature;
+                    while (updateFeat != null)
                     {
-                        if (updateCutList)
+                        string updateType = updateFeat.GetTypeName2();
+                        if (string.Equals(updateType, "SolidBodyFolder", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(updateType, "CutListFolder", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(updateType, "SubWeldFolder", StringComparison.OrdinalIgnoreCase))
                         {
                             try
                             {
-                                BodyFolder bodyFolder = feat.GetSpecificFeature2() as BodyFolder;
+                                BodyFolder bodyFolder = updateFeat.GetSpecificFeature2() as BodyFolder;
                                 if (bodyFolder != null)
                                 {
                                     bodyFolder.SetAutomaticCutList(true);
@@ -1068,6 +1107,18 @@ namespace ADDIN.Commands
                             }
                         }
 
+                        updateFeat = updateFeat.GetNextFeature() as Feature;
+                    }
+                }
+
+                // 1. Quét tìm tất cả các CutListFolder và các item con (Cut-List Item / SubWeldFolder)
+                Feature feat = swPart.FirstFeature() as Feature;
+                while (feat != null)
+                {
+                    string typeName = feat.GetTypeName2();
+                    if (string.Equals(typeName, "CutListFolder", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(typeName, "SubWeldFolder", StringComparison.OrdinalIgnoreCase))
+                    {
                         // Kiểm tra thuộc tính trên chính folder
                         CheckCustomPropertiesForCutList(feat.CustomPropertyManager, ref outer, ref inner);
 
@@ -1086,8 +1137,8 @@ namespace ADDIN.Commands
                     feat = feat.GetNextFeature() as Feature;
                 }
 
-                // 2. Nếu vẫn chưa tìm thấy, quét toàn bộ cây tính năng (Feature tree) để phòng trường hợp Cut-List nằm ở vị trí đặc biệt
-                if (string.IsNullOrWhiteSpace(outer) && string.IsNullOrWhiteSpace(inner))
+                // 2. Nếu vẫn chưa tìm thấy giá trị số hợp lệ, quét toàn bộ cây tính năng (Feature tree)
+                if (!HasValidMeasurement(outer) && !HasValidMeasurement(inner))
                 {
                     Feature scanFeat = swPart.FirstFeature() as Feature;
                     while (scanFeat != null)
@@ -1097,14 +1148,14 @@ namespace ADDIN.Commands
                         {
                             CheckCustomPropertiesForCutList(sub.CustomPropertyManager, ref outer, ref inner);
                         }
-                        if (!string.IsNullOrWhiteSpace(outer) && !string.IsNullOrWhiteSpace(inner))
+                        if (HasValidMeasurement(outer) && HasValidMeasurement(inner))
                             break;
                         scanFeat = scanFeat.GetNextFeature() as Feature;
                     }
                 }
 
                 // 3. Quét CustomPropertyManager của Configuration và Document
-                if (string.IsNullOrWhiteSpace(outer) && string.IsNullOrWhiteSpace(inner))
+                if (!HasValidMeasurement(outer) && !HasValidMeasurement(inner))
                 {
                     try
                     {
@@ -1127,20 +1178,37 @@ namespace ADDIN.Commands
                 }
 
                 // 4. FALLBACK HÌNH HỌC (GEOMETRY LOOP CALCULATION):
-                // Nếu part không có bảng Cut-List hoặc SolidWorks chưa tạo thuộc tính tương ứng,
+                // Nếu Cut-List không có hoặc SOLIDWORKS không giải được biểu thức ra số (ví dụ trả chuỗi "SW-...@@@..."),
                 // tính toán trực tiếp chu vi vòng biên ngoài (外側) và tổng chu vi các vòng lỗ cắt bên trong (内側)
-                // từ chính mặt phẳng trải Flat-Pattern (largest planar face loops).
-                // Đảm bảo thông số 外側 và 内側 luôn hiển thị 100% chính xác, không bao giờ bị trống!
-                if (string.IsNullOrWhiteSpace(outer) || string.IsNullOrWhiteSpace(inner))
+                // từ chính mặt phẳng trải Flat-Pattern của cấu hình đang active (DF hoặc TK).
+                if (!HasValidMeasurement(outer) || !HasValidMeasurement(inner))
                 {
                     double geoOuterMm, geoInnerMm;
                     if (CalculateFlatPatternLoopPerimeters(swPart, out geoOuterMm, out geoInnerMm))
                     {
-                        if (string.IsNullOrWhiteSpace(outer) && geoOuterMm > 0)
-                            outer = geoOuterMm.ToString("0.0", CultureInfo.InvariantCulture);
+                        bool usedOuterFallback = false;
+                        bool usedInnerFallback = false;
 
-                        if (string.IsNullOrWhiteSpace(inner))
+                        if (!HasValidMeasurement(outer) && geoOuterMm > 0)
+                        {
+                            outer = geoOuterMm.ToString("0.0", CultureInfo.InvariantCulture);
+                            usedOuterFallback = true;
+                        }
+
+                        if (!HasValidMeasurement(inner))
+                        {
                             inner = geoInnerMm > 0 ? geoInnerMm.ToString("0.0", CultureInfo.InvariantCulture) : "0.0";
+                            usedInnerFallback = true;
+                        }
+
+                        if (usedOuterFallback || usedInnerFallback)
+                        {
+                            System.Diagnostics.Debug.WriteLine(
+                                "[CHECK DF/TK] Cut-List fallback to FlatPattern geometry ("
+                                + (updateCutList ? "DF" : "TK") + "): "
+                                + swPart.GetTitle()
+                                + " -> Outer=" + outer + ", Inner=" + inner);
+                        }
                     }
                 }
             }
@@ -1433,34 +1501,156 @@ namespace ADDIN.Commands
             }
         }
 
-        private string GetCutListProperty(CustomPropertyManager propMgr, string propName)
+        private static bool HasValidMeasurement(string text)
         {
-            if (propMgr == null || string.IsNullOrWhiteSpace(propName))
-                return "";
+            double parsed;
+            return !IsUnresolvedPropertyExpression(text) && TryParseMeasurement(text, out parsed);
+        }
 
-            string valOut = "";
-            string resolvedVal = "";
-            bool wasResolved = false;
+        private static bool IsUnresolvedPropertyExpression(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+                return true;
+
+            string trimmed = value.Trim();
+            if (trimmed.IndexOf("@@@", StringComparison.Ordinal) >= 0)
+                return true;
+
+            if (trimmed.StartsWith("\"SW-", StringComparison.OrdinalIgnoreCase)
+                || trimmed.StartsWith("SW-", StringComparison.OrdinalIgnoreCase)
+                || trimmed.StartsWith("$PRP", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool TryExtractNumericCutListValue(string candidate, out string numericText)
+        {
+            numericText = "";
+            if (string.IsNullOrWhiteSpace(candidate))
+                return false;
+
+            string trimmed = candidate.Trim();
+            if (IsUnresolvedPropertyExpression(trimmed))
+                return false;
+
+            double parsed;
+            if (!TryParseMeasurement(trimmed, out parsed))
+                return false;
+
+            numericText = trimmed;
+            return true;
+        }
+
+        private static bool TryReadCutListPropertyRaw(
+            CustomPropertyManager propMgr,
+            string propName,
+            bool useCached,
+            out int getResult,
+            out string valOut,
+            out string resolvedVal,
+            out bool wasResolved)
+        {
+            getResult = (int)swCustomInfoGetResult_e.swCustomInfoGetResult_NotPresent;
+            valOut = "";
+            resolvedVal = "";
+            wasResolved = false;
+
             bool linkToProp = false;
-
             try
             {
-                propMgr.Get6(propName, true, out valOut, out resolvedVal, out wasResolved, out linkToProp);
+                getResult = propMgr.Get6(
+                    propName,
+                    useCached,
+                    out valOut,
+                    out resolvedVal,
+                    out wasResolved,
+                    out linkToProp);
+                return true;
             }
             catch
             {
                 try
                 {
-                    propMgr.Get5(propName, true, out valOut, out resolvedVal, out wasResolved);
+                    getResult = propMgr.Get5(
+                        propName,
+                        useCached,
+                        out valOut,
+                        out resolvedVal,
+                        out wasResolved);
+                    return true;
                 }
                 catch
                 {
+                    return false;
+                }
+            }
+        }
+
+        private string GetCutListProperty(CustomPropertyManager propMgr, string propName)
+        {
+            if (propMgr == null || string.IsNullOrWhiteSpace(propName))
+                return "";
+
+            int cachedResult;
+            string cachedValOut;
+            string cachedResolvedVal;
+            bool cachedWasResolved;
+
+            // 1. Ưu tiên đọc giá trị cache (giữ nguyên 100% hành vi với mọi chi tiết đã có số trong Cut-List).
+            if (TryReadCutListPropertyRaw(
+                propMgr,
+                propName,
+                true,
+                out cachedResult,
+                out cachedValOut,
+                out cachedResolvedVal,
+                out cachedWasResolved))
+            {
+                string numericText;
+                if (TryExtractNumericCutListValue(cachedResolvedVal, out numericText))
+                    return numericText;
+
+                if (cachedResult == (int)swCustomInfoGetResult_e.swCustomInfoGetResult_NotPresent
+                    && string.IsNullOrWhiteSpace(cachedValOut)
+                    && string.IsNullOrWhiteSpace(cachedResolvedVal))
+                {
+                    return "";
                 }
             }
 
-            if (!string.IsNullOrWhiteSpace(resolvedVal))
-                return resolvedVal.Trim();
-            return (valOut ?? "").Trim();
+            // 2. Nếu cache trống hoặc còn ở dạng biểu thức chưa giải ("SW-...@@@..."),
+            // yêu cầu SOLIDWORKS đánh giá trực tiếp (useCached = false) trên cấu hình hiện tại.
+            int liveResult;
+            string liveValOut;
+            string liveResolvedVal;
+            bool liveWasResolved;
+
+            if (TryReadCutListPropertyRaw(
+                propMgr,
+                propName,
+                false,
+                out liveResult,
+                out liveValOut,
+                out liveResolvedVal,
+                out liveWasResolved))
+            {
+                string numericText;
+                if (TryExtractNumericCutListValue(liveResolvedVal, out numericText))
+                    return numericText;
+
+                // Chỉ nhận valOut khi nó thực sự là giá trị số thuần, tuyệt đối không trả về chuỗi công thức.
+                if (TryExtractNumericCutListValue(liveValOut, out numericText))
+                    return numericText;
+            }
+
+            string cachedPlainNumeric;
+            if (TryExtractNumericCutListValue(cachedValOut, out cachedPlainNumeric))
+                return cachedPlainNumeric;
+
+            return "";
         }
 
         private Feature FindFlatPatternFeature(ModelDoc2 swPart)
@@ -1592,7 +1782,7 @@ namespace ADDIN.Commands
                 tempPart.EditRebuild3();
 
                 areaDf = Math.Round(GetSurfaceArea(tempPart) * 1000000.0, 1);
-                geometryDf = CaptureGeometrySignature(tempPart);
+                geometryDf = CaptureGeometrySignature(tempPart, "DF");
                 GetCutListValues(tempPart, true, out outerDf, out innerDf);
 
                 System.Diagnostics.Debug.WriteLine(
@@ -1683,7 +1873,7 @@ namespace ADDIN.Commands
             return area;
         }
 
-        private GeometrySignature CaptureGeometrySignature(ModelDoc2 swPart)
+        private GeometrySignature CaptureGeometrySignature(ModelDoc2 swPart, string flatLabel = "Flat")
         {
             try
             {
@@ -1771,6 +1961,7 @@ namespace ADDIN.Commands
                 }
 
                 signature.BuildInvariantSeries();
+                signature.FlatPattern = DfTkFlatPatternOverlay.ExtractFromPlanarFace(largestPlanarFace, flatLabel);
                 signature.Valid = true;
                 signature.Summary = "InnerLoop=" + signature.InnerLoops.Count
                     + ", OuterRef=" + signature.OuterReferencePoints.Count;
@@ -2053,6 +2244,7 @@ namespace ADDIN.Commands
             public bool Valid { get; set; }
             public string FailureReason { get; set; }
             public string Summary { get; set; }
+            public DfTkFlatPattern2D FlatPattern { get; set; }
             public List<InnerLoopGeometry> InnerLoops { get; private set; }
             public List<Point3> OuterReferencePoints { get; private set; }
             public List<double> LoopPerimetersMm { get; private set; }
@@ -2590,6 +2782,8 @@ namespace ADDIN.Commands
         public string Component { get; set; }
         public string PartPath { get; set; }
         public string BuhinNo { get; set; }
+        public string Configuration { get; set; }
+        public string FlatConfiguration { get; set; }
 
         public string OuterDf { get; set; }
         public string OuterTk { get; set; }
@@ -2610,5 +2804,6 @@ namespace ADDIN.Commands
         public string GeometryDfSummary { get; set; }
         public string GeometryTkSummary { get; set; }
         public string GeometryNote { get; set; }
+        public DfTkFlatComparison FlatComparison { get; set; }
     }
 }

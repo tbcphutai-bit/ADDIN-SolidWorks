@@ -17,6 +17,11 @@ namespace ADDIN
         // Optional COM/CLI entry point. A normal button click uses the current loaded BOM.
         public void OpenStandaloneCurveMacro(string selectedPartNumbers)
         {
+            RunAddinCommand("Check đường", () => LaunchStandaloneCurveMacro(selectedPartNumbers));
+        }
+
+        private void LaunchStandaloneCurveMacro(string selectedPartNumbers)
+        {
             if (!string.IsNullOrWhiteSpace(selectedPartNumbers))
             {
                 btnLoadBom_Click(btnLoadBom, EventArgs.Empty);

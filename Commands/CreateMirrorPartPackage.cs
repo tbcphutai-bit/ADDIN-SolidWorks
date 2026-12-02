@@ -10328,6 +10328,7 @@ namespace ADDIN.Commands
         private static readonly bool UseAssemblyPropertyPage71 = true;
         // Held so the page is not collected while SOLIDWORKS shows it.
         private static ADDIN.UI.MirrorAssemblyPropertyManagerPage assemblyPage71;
+        internal static bool IsCommandActive => activeCommand != null || assemblyPage71 != null;
 
         private readonly ISldWorks swApp;
         private ModelDoc2 assemblyModel;

@@ -56,7 +56,8 @@ namespace ADDIN.Commands
 
         // Called AFTER CG2.2 + CG2.3. This only updates CG2.4 diagnostic fields.
         private void Cg24AnalyzeTopology(
-            AssemblyDoc assembly, List<HoleAxis> holes, CheckHoleCg2Report report)
+            AssemblyDoc assembly, List<HoleAxis> holes, CheckHoleCg2Report report,
+            Dictionary<string, Cg2TargetBodyContext> sharedContexts = null)
         {
             if (assembly == null || holes == null || report == null) return;
             Stopwatch timer = Stopwatch.StartNew();
@@ -75,7 +76,7 @@ namespace ADDIN.Commands
                 if (!string.IsNullOrWhiteSpace(key) && !components.ContainsKey(key))
                     components.Add(key, component);
             }
-            var contexts = new Dictionary<string, Cg2TargetBodyContext>(StringComparer.OrdinalIgnoreCase);
+            var contexts = sharedContexts ?? new Dictionary<string, Cg2TargetBodyContext>(StringComparer.OrdinalIgnoreCase);
             int reviewed = 0;
             foreach (CheckHoleCg2ExpectedHoleRow row in report.ExpectedHoleCandidates)
             {

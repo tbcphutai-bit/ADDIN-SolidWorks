@@ -3,6 +3,7 @@
     internal class MakeHoleOptions
     {
         public string HoleType;
+        public bool UsePlanarHoleWizard;
         public string LooseType;
         public string Direction;
         public double DiameterMm;

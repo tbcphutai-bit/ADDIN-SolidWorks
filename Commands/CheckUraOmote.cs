@@ -13,6 +13,7 @@ namespace ADDIN.Commands
     {
         private readonly ISldWorks swApp;
         private readonly DataGridView gridBom;
+        internal CheckPartWorkingCopy.ReuseScope WorkingCopies { get; set; }
 
         public CheckUraOmoteRunner(ISldWorks app, DataGridView grid)
         {
@@ -26,7 +27,7 @@ namespace ADDIN.Commands
             Func<bool> isCancellationRequested)
         {
             UraOmoteCheckResult result = new UraOmoteCheckResult();
-            UraOmoteChecker checker = new UraOmoteChecker(swApp);
+            UraOmoteChecker checker = new UraOmoteChecker(swApp) { WorkingCopies = WorkingCopies };
             HashSet<string> checkedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             Debug.WriteLine("[URA OMOTE] ===== RUN START =====");
@@ -259,6 +260,8 @@ namespace ADDIN.Commands
     {
         private readonly ISldWorks swApp;
 
+        internal CheckPartWorkingCopy.ReuseScope WorkingCopies { get; set; }
+
         public UraOmoteChecker(ISldWorks app)
         {
             swApp = app;
@@ -385,23 +388,24 @@ namespace ADDIN.Commands
             if (!string.Equals(Path.GetExtension(partPath), ".SLDPRT", StringComparison.OrdinalIgnoreCase))
                 return CreateSkippedResult(bomBuhinNo, bomFileName, componentName, partPath, "Kh\u00F4ng ph\u1EA3i part");
 
+            CheckPartWorkingCopy copy = null;
             try
             {
-                using (CheckPartWorkingCopy copy = CheckPartWorkingCopy.Open(swApp, partPath, configuration))
-                {
-                    UraOmoteRowResult result = CheckModel(copy.Model, bomBuhinNo, bomFileName,
-                        string.IsNullOrWhiteSpace(componentName) ? Path.GetFileNameWithoutExtension(partPath) : componentName);
-                    copy.ValidateSource();
-                    result.PartPath = copy.SourcePath;
-                    result.Note = "Kiem tra tren ban sao part da luu; " + result.Note;
-                    return result;
-                }
+                copy = CheckPartWorkingCopy.Open(swApp, partPath, configuration, useSavedAssemblyReferences: true);
+                UraOmoteRowResult result = CheckModel(copy.Model, bomBuhinNo, bomFileName,
+                    string.IsNullOrWhiteSpace(componentName) ? Path.GetFileNameWithoutExtension(partPath) : componentName);
+                copy.ValidateSource();
+                result.PartPath = copy.SourcePath;
+                result.Note = "Kiểm tra theo dữ liệu part và assembly tham chiếu đã lưu. " + result.Note;
+                if (WorkingCopies != null && WorkingCopies.TryRetain(copy)) copy = null;
+                return result;
             }
             catch (Exception ex)
             {
                 Debug.WriteLine("[URA OMOTE] Part check ERROR: " + ex);
                 return CreateCheckResult(bomBuhinNo, bomFileName, componentName, partPath, ex.Message);
             }
+            finally { copy?.Dispose(); }
         }
 
         private UraOmoteRowResult CreateCheckResult(string buhinNo, string fileName,

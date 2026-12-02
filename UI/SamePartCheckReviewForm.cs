@@ -12,15 +12,19 @@ namespace ADDIN.UI
 {
     internal sealed class SamePartCheckReviewForm : Form
     {
-        private readonly SamePartCheckResult result;
+        private const string ReviewStatus = "REVIEW";
+        private const string ExcludedStatus = SamePartReportV2Snapshot.ExcludedStatus;
+        private const string DiagnosticsFilter = "DIAGNOSTICS";
+
         private readonly SamePartReportV2Snapshot reportSnapshot;
+        private readonly List<SamePartGroupResult> displayEntries;
         private readonly string excelOutputDirectory;
         private readonly Action<SamePartItemResult, string> navigate;
 
         private readonly DataGridView groupGrid = Grid("groupGrid");
         private readonly DataGridView partGrid = Grid("partGrid");
 
-        private readonly Label selectedGroupTitle = TextLabel("Chọn nhóm để xem so sánh chi tiết.", true);
+        private readonly Label selectedGroupTitle = TextLabel("Chọn một mục để xem chi tiết.", true);
         private readonly Label selectedGroupSubtext = TextLabel("", false);
         private readonly Label groupCountBadge = new Label();
         private readonly Label calloutHeader = new Label();
@@ -34,18 +38,10 @@ namespace ADDIN.UI
         private readonly ModernButton btnOpenPart = Button("Mở Part 3D", true, 140);
         private readonly ModernButton btnOpenAssembly = Button("Mở Assembly", false, 130);
         private readonly ModernButton btnOpenFolder = Button("Mở thư mục", false, 120);
-        private readonly ModernButton btnTechnicalDetails = Button("🔍 Chi tiết kỹ thuật", false, 140);
+        private readonly ModernButton btnTechnicalDetails = Button("Chi tiết kỹ thuật", false, 140);
         private readonly ModernButton btnExportExcel = Button("Xuất Excel...", false, 130);
 
-        private readonly FilterPillButton pillAll;
-        private readonly FilterPillButton pillFull;
-        private readonly FilterPillButton pillTolerance;
-        private readonly FilterPillButton pillGeo;
-        private readonly FilterPillButton pillFlat;
-        private readonly FilterPillButton pillMirror;
-        private readonly FilterPillButton pillUnverified;
-        private readonly FilterPillButton pillError;
-        private readonly FilterPillButton pillNoMatch;
+        private readonly List<FilterPillButton> filterPills = new List<FilterPillButton>();
 
         private string activeFilter;
         private bool selecting;
@@ -64,9 +60,10 @@ namespace ADDIN.UI
             Action<SamePartItemResult, string> openLocation,
             string excelDir = null)
         {
-            result = completed ?? throw new ArgumentNullException(nameof(completed));
-            reportSnapshot = result.EnsureSnapshot();
-            excelOutputDirectory = !string.IsNullOrWhiteSpace(excelDir) ? excelDir : result.OutputDirectory;
+            if (completed == null) throw new ArgumentNullException(nameof(completed));
+            reportSnapshot = completed.EnsureSnapshot();
+            displayEntries = BuildDisplayEntries(reportSnapshot);
+            excelOutputDirectory = !string.IsNullOrWhiteSpace(excelDir) ? excelDir : completed.OutputDirectory;
             navigate = openLocation;
             Name = "SamePartCheckReviewForm";
             Text = "TAI TOOL — KẾT QUẢ CHECK SAME PART";
@@ -153,45 +150,14 @@ namespace ADDIN.UI
             filterBar.Layout += (s, e) => updateFilterHeight();
             Resize += (s, e) => updateFilterHeight();
 
-            int countFull = result.Groups.Count(g => g.Status == "SAME FULL");
-            int countTolerance = result.Groups.Count(g => g.Status == "SAME TOLERANCE");
-            int countGeo = result.Groups.Count(g => g.Status == "SAME GEOMETRY");
-            int countFlat = result.Groups.Count(g => g.Status == "SAME FLAT");
-            int countMirror = result.Groups.Count(g => g.Status == "CHECK MIRROR");
-            int countUnverified = reportSnapshot.NotVerifiedCount;
-            int countError = reportSnapshot.ErrorCount;
-            int countNoMatch = reportSnapshot.NoMatchCount;
-            int totalCards = result.Groups.Count + (countUnverified > 0 ? 1 : 0) + (countError > 0 ? 1 : 0) + (countNoMatch > 0 ? 1 : 0);
-
-            pillAll = new FilterPillButton("Tổng", totalCards, null, TaiTheme.Accent, TaiTheme.AccentSoft, TaiTheme.AccentBorder);
-            pillFull = new FilterPillButton("Trùng 100%", countFull, "FULL", TaiTheme.Success, TaiTheme.SuccessSoft, TaiTheme.SuccessBorder);
-            pillTolerance = new FilterPillButton("Dung sai", countTolerance, "TOLERANCE", Color.FromArgb(13, 148, 136), Color.FromArgb(204, 251, 241), Color.FromArgb(153, 246, 228));
-            pillGeo = new FilterPillButton("Trùng 3D", countGeo, "GEOMETRY", TaiTheme.Accent, TaiTheme.AccentSoft, TaiTheme.AccentBorder);
-            pillFlat = new FilterPillButton("Trùng Phôi", countFlat, "FLAT", TaiTheme.Warning, TaiTheme.WarningSoft, TaiTheme.WarningBorder);
-            pillMirror = new FilterPillButton("Mirror", countMirror, "MIRROR", Color.FromArgb(124, 58, 237), Color.FromArgb(245, 243, 255), Color.FromArgb(221, 214, 254));
-            pillUnverified = new FilterPillButton("Chưa xác minh", countUnverified, "UNVERIFIED", Color.FromArgb(217, 119, 6), Color.FromArgb(254, 243, 199), Color.FromArgb(253, 230, 138));
-            pillError = new FilterPillButton("Lỗi", countError, "ERROR", TaiTheme.Danger, TaiTheme.DangerSoft, TaiTheme.DangerBorder);
-            pillNoMatch = new FilterPillButton("Chưa tìm thấy nhóm trùng", countNoMatch, "NO_MATCH", Color.FromArgb(100, 116, 139), Color.FromArgb(241, 245, 249), Color.FromArgb(203, 213, 225));
-
-            pillAll.Click += (s, e) => ApplyFilter(null);
-            pillFull.Click += (s, e) => ApplyFilter(activeFilter == "FULL" ? null : "FULL");
-            pillTolerance.Click += (s, e) => ApplyFilter(activeFilter == "TOLERANCE" ? null : "TOLERANCE");
-            pillGeo.Click += (s, e) => ApplyFilter(activeFilter == "GEOMETRY" ? null : "GEOMETRY");
-            pillFlat.Click += (s, e) => ApplyFilter(activeFilter == "FLAT" ? null : "FLAT");
-            pillMirror.Click += (s, e) => ApplyFilter(activeFilter == "MIRROR" ? null : "MIRROR");
-            pillUnverified.Click += (s, e) => ApplyFilter(activeFilter == "UNVERIFIED" ? null : "UNVERIFIED");
-            pillError.Click += (s, e) => ApplyFilter(activeFilter == "ERROR" ? null : "ERROR");
-            pillNoMatch.Click += (s, e) => ApplyFilter(activeFilter == "NO_MATCH" ? null : "NO_MATCH");
-
-            filterBar.Controls.Add(pillAll);
-            filterBar.Controls.Add(pillFull);
-            if (countTolerance > 0) filterBar.Controls.Add(pillTolerance);
-            filterBar.Controls.Add(pillGeo);
-            filterBar.Controls.Add(pillFlat);
-            if (countMirror > 0 || (countFull == 0 && countTolerance == 0 && countGeo == 0 && countFlat == 0)) filterBar.Controls.Add(pillMirror);
-            if (countUnverified > 0) filterBar.Controls.Add(pillUnverified);
-            if (countError > 0) filterBar.Controls.Add(pillError);
-            if (countNoMatch > 0) filterBar.Controls.Add(pillNoMatch);
+            AddFilterPill(filterBar, null, TaiTheme.Accent, TaiTheme.AccentSoft, TaiTheme.AccentBorder);
+            AddFilterPill(filterBar, "SAME FULL", TaiTheme.Success, TaiTheme.SuccessSoft, TaiTheme.SuccessBorder);
+            AddFilterPill(filterBar, "SAME TOLERANCE",
+                Color.FromArgb(13, 148, 136), Color.FromArgb(204, 251, 241), Color.FromArgb(153, 246, 228));
+            AddFilterPill(filterBar, "CHECK MIRROR",
+                Color.FromArgb(124, 58, 237), Color.FromArgb(245, 243, 255), Color.FromArgb(221, 214, 254));
+            AddFilterPill(filterBar, DiagnosticsFilter,
+                Color.FromArgb(100, 116, 139), Color.FromArgb(241, 245, 249), Color.FromArgb(203, 213, 225));
 
             ribbon.Controls.Add(filterBar, 0, 1);
             ribbon.SetColumnSpan(filterBar, 3);
@@ -205,7 +171,11 @@ namespace ADDIN.UI
             reportWrap.Controls.Add(btnExportExcel);
             ribbon.Controls.Add(reportWrap, 2, 0);
 
-            summaryInfoLabel.Text = $"Quét BOM: {reportSnapshot.CheckedRows} chi tiết  ·  {result.Groups.Count} nhóm trùng ({reportSnapshot.GroupMembers} part)  ·  {countUnverified} chưa xác minh  ·  {countNoMatch} chưa tìm thấy nhóm trùng";
+            string assembly = Path.GetFileName(reportSnapshot.AssemblyPath);
+            string scanState = completed.Canceled ? "Đã dừng ở" : "Đã duyệt";
+            summaryInfoLabel.Text = $"Assembly {assembly}\r\n{scanState} {reportSnapshot.ProcessedRows}/{reportSnapshot.CheckedRows} dòng BOM";
+            if (reportSnapshot.ExcludedCount > 0)
+                summaryInfoLabel.Text += $" · {reportSnapshot.ExcludedCount} bỏ qua";
 
             ribbonCard.Controls.Add(ribbon);
             root.Controls.Add(ribbonCard, 0, 0);
@@ -219,8 +189,8 @@ namespace ADDIN.UI
                 Margin = new Padding(0, 10, 0, 0),
                 BackColor = TaiTheme.Page
             };
-            workbench.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 36F));
-            workbench.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 64F));
+            workbench.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 40F));
+            workbench.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 60F));
 
             // Left Master Card (Nhóm chi tiết trùng lặp)
             var itemCard = CreateCardPanel(new Padding(1));
@@ -247,7 +217,7 @@ namespace ADDIN.UI
             };
             itemHeader.Paint += PaintLeftHeader;
 
-            var itemTitle = TextLabel("NHÓM CHI TIẾT ĐỒNG DẠNG", true);
+            var itemTitle = TextLabel("KẾT QUẢ SO SÁNH", true);
             itemTitle.Font = new Font("Segoe UI", 10F, FontStyle.Bold);
             itemTitle.ForeColor = Color.White;
 
@@ -281,15 +251,15 @@ namespace ADDIN.UI
                 Padding = Padding.Empty,
                 Margin = Padding.Empty
             };
-            detailPane.RowStyles.Add(new RowStyle(SizeType.Absolute, 64));
+            detailPane.RowStyles.Add(new RowStyle(SizeType.Absolute, 58));
+            detailPane.RowStyles.Add(new RowStyle(SizeType.Absolute, 116));
             detailPane.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            detailPane.RowStyles.Add(new RowStyle(SizeType.Absolute, 130));
             detailPane.RowStyles.Add(new RowStyle(SizeType.Absolute, 52));
 
             // Selected Group Header Banner (Dark Navy)
             detailBanner.Dock = DockStyle.Fill;
             detailBanner.BackColor = Color.FromArgb(30, 41, 59);
-            detailBanner.Padding = new Padding(26, 10, 120, 8);
+            detailBanner.Padding = new Padding(26, 10, 190, 8);
             detailBanner.Margin = Padding.Empty;
             UIHelper.EnableDoubleBuffer(detailBanner);
             detailBanner.Paint += PaintDetailBanner;
@@ -315,7 +285,7 @@ namespace ADDIN.UI
 
             var partGridWrap = new Panel { Dock = DockStyle.Fill, Padding = new Padding(8, 4, 8, 4), BackColor = TaiTheme.Surface, Margin = Padding.Empty };
             partGridWrap.Controls.Add(partGrid);
-            detailPane.Controls.Add(partGridWrap, 0, 1);
+            detailPane.Controls.Add(partGridWrap, 0, 2);
 
             // Callout Card for Difference / Similarity Analysis
             var calloutWrap = new Panel { Dock = DockStyle.Fill, Padding = new Padding(12, 6, 12, 6), BackColor = TaiTheme.Surface, Margin = Padding.Empty };
@@ -347,7 +317,7 @@ namespace ADDIN.UI
             calloutCard.Controls.Add(calloutHeader);
             calloutCard.Controls.Add(calloutFooter);
             calloutWrap.Controls.Add(calloutCard);
-            detailPane.Controls.Add(calloutWrap, 0, 2);
+            detailPane.Controls.Add(calloutWrap, 0, 1);
 
             // Bottom Action Bar
             var actionFooter = new Panel
@@ -378,7 +348,7 @@ namespace ADDIN.UI
             actions.Controls.Add(btnOpenFolder);
             actions.Controls.Add(btnTechnicalDetails);
 
-            var hintLabel = TextLabel("Double-click vào dòng chi tiết để mở nhanh Part 3D trong SOLIDWORKS", false);
+            var hintLabel = TextLabel("Bấm đúp một dòng để mở Part 3D.", false);
             hintLabel.Dock = DockStyle.Fill;
             hintLabel.TextAlign = ContentAlignment.MiddleRight;
             hintLabel.Font = new Font("Segoe UI", 9.5F, FontStyle.Regular);
@@ -396,7 +366,6 @@ namespace ADDIN.UI
             // 3. Footer Status Bar
             var statusWrap = new Panel { Dock = DockStyle.Fill, BackColor = TaiTheme.Page, Padding = new Padding(6, 4, 6, 0), Margin = Padding.Empty };
             status.Name = "reviewStatus";
-            status.Text = result.Message;
             status.Font = new Font("Segoe UI", 9.5F, FontStyle.Regular);
             status.ForeColor = TaiTheme.TextMuted;
             status.AutoEllipsis = true;
@@ -406,14 +375,16 @@ namespace ADDIN.UI
             Controls.Add(root);
 
             // Events
-            groupGrid.SelectionChanged += (sender, args) =>
+            groupGrid.CurrentCellChanged += (sender, args) =>
             {
                 groupGrid.Invalidate();
                 SelectGroup();
             };
-            partGrid.SelectionChanged += (sender, args) =>
+            partGrid.CurrentCellChanged += (sender, args) =>
             {
+                if (selecting) return;
                 partGrid.Invalidate();
+                UpdateDifferenceCallout();
                 UpdateActionButtons();
             };
             partGrid.CellDoubleClick += (sender, args) =>
@@ -432,44 +403,45 @@ namespace ADDIN.UI
         private void ConfigureGrids()
         {
             // Left Master Grid (Groups)
-            groupGrid.Columns.Add("Status", "Kết quả");
-            groupGrid.Columns.Add("Group", "Nhóm");
-            groupGrid.Columns.Add("Count", "SL");
-            groupGrid.Columns.Add("Parts", "Chi tiết trong nhóm");
+            groupGrid.Columns.Add("Status", "Kết luận");
+            groupGrid.Columns.Add("Parts", "Số BOM");
+            groupGrid.Columns.Add("Deviation", "Sai lệch");
             groupGrid.Columns[0].Width = 175;
-            groupGrid.Columns[1].Width = 60;
-            groupGrid.Columns[1].DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
-            groupGrid.Columns[1].HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleCenter;
-            groupGrid.Columns[2].Width = 50;
+            groupGrid.Columns[1].AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
+            groupGrid.Columns[1].DefaultCellStyle.Font = new Font("Segoe UI", 10F, FontStyle.Bold);
+            groupGrid.Columns[2].Width = 100;
             groupGrid.Columns[2].DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
             groupGrid.Columns[2].HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleCenter;
-            groupGrid.Columns[3].AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
-            groupGrid.Columns[3].DefaultCellStyle.Font = new Font("Segoe UI", 10F, FontStyle.Bold);
 
             // Right Inspector Grid (Parts in selected group)
-            partGrid.Columns.Add("BuhinNo", "BOM (部品番号)");
-            partGrid.Columns.Add("ComponentName", "Tên chi tiết / Model");
+            partGrid.Columns.Add("BuhinNo", "Số BOM");
+            partGrid.Columns.Add("ComponentName", "Tên chi tiết");
             partGrid.Columns.Add("Material", "Vật liệu");
-            partGrid.Columns.Add("Thickness", "Bề dày");
-            partGrid.Columns.Add("Config", "Cấu hình");
-            partGrid.Columns.Add("FlatConfig", "Cấu hình trải");
-            partGrid.Columns.Add("PartPath", "Đường dẫn File Part");
-            partGrid.Columns[0].Width = 135;
+            partGrid.Columns.Add("Thickness", "Bề dày (mm)");
+            partGrid.Columns[0].Width = 90;
             partGrid.Columns[0].DefaultCellStyle.Font = new Font("Segoe UI", 10F, FontStyle.Bold);
-            partGrid.Columns[1].Width = 180;
-            partGrid.Columns[2].Width = 100;
-            partGrid.Columns[3].Width = 75;
-            partGrid.Columns[4].Width = 110;
-            partGrid.Columns[5].Width = 110;
-            partGrid.Columns[6].AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
-            partGrid.Columns[6].DefaultCellStyle.ForeColor = TaiTheme.TextMuted;
+            partGrid.Columns[1].AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
+            partGrid.Columns[2].Width = 95;
+            partGrid.Columns[3].Width = 110;
 
             groupGrid.CellPainting += PaintGroupCell;
         }
 
+        private void AddFilterPill(FlowLayoutPanel bar, string filterKey, Color hue, Color fill, Color border)
+        {
+            int count = displayEntries.Count(group => MatchesFilter(group, filterKey));
+            if (filterKey == DiagnosticsFilter && count == 0) return;
+            string label = filterKey == null ? "Tất cả kết quả" : FormatStatusLabel(filterKey);
+            var pill = new FilterPillButton(label, filterKey == DiagnosticsFilter ? (int?)null : count,
+                filterKey, hue, fill, border);
+            pill.Click += (s, e) => ApplyFilter(activeFilter == filterKey ? null : filterKey);
+            filterPills.Add(pill);
+            bar.Controls.Add(pill);
+        }
+
         private void ApplyFilter(string filter)
         {
-            if (string.Equals(activeFilter, filter, StringComparison.OrdinalIgnoreCase)) return;
+            if (activeFilter == filter) return;
             activeFilter = filter;
             UpdateFilterPills();
             DisplayGroups();
@@ -477,15 +449,8 @@ namespace ADDIN.UI
 
         private void UpdateFilterPills()
         {
-            pillAll.IsActive = activeFilter == null;
-            pillFull.IsActive = string.Equals(activeFilter, "FULL", StringComparison.OrdinalIgnoreCase);
-            pillTolerance.IsActive = string.Equals(activeFilter, "TOLERANCE", StringComparison.OrdinalIgnoreCase);
-            pillGeo.IsActive = string.Equals(activeFilter, "GEOMETRY", StringComparison.OrdinalIgnoreCase);
-            pillFlat.IsActive = string.Equals(activeFilter, "FLAT", StringComparison.OrdinalIgnoreCase);
-            pillMirror.IsActive = string.Equals(activeFilter, "MIRROR", StringComparison.OrdinalIgnoreCase);
-            pillUnverified.IsActive = string.Equals(activeFilter, "UNVERIFIED", StringComparison.OrdinalIgnoreCase);
-            pillError.IsActive = string.Equals(activeFilter, "ERROR", StringComparison.OrdinalIgnoreCase);
-            pillNoMatch.IsActive = string.Equals(activeFilter, "NO_MATCH", StringComparison.OrdinalIgnoreCase);
+            foreach (FilterPillButton pill in filterPills)
+                pill.IsActive = activeFilter == pill.FilterKey;
         }
 
         internal void PositionOnScreen(Rectangle workingArea)
@@ -497,107 +462,60 @@ namespace ADDIN.UI
             Top = workingArea.Top + Math.Max(0, (workingArea.Height - Height) / 2);
         }
 
+        private static List<SamePartGroupResult> BuildDisplayEntries(SamePartReportV2Snapshot snapshot)
+        {
+            var entries = snapshot.Rows.Where(row => row.GroupRef != null)
+                .Select(row => row.GroupRef).ToList();
+            foreach (string category in new[] { "UNVERIFIED", "ERROR", "NO_MATCH", ExcludedStatus })
+            {
+                var items = snapshot.Rows.Where(row => row.GroupRef == null && row.StatusCode == category)
+                    .SelectMany(row => row.Items).ToList();
+                if (items.Count == 0) continue;
+
+                var entry = new SamePartGroupResult { Status = category, Note = FormatStatusDescription(category) };
+                entry.Items.AddRange(items);
+                entries.Add(entry);
+            }
+            return entries;
+        }
+
+        private static string GetDisplayStatus(SamePartGroupResult group)
+        {
+            return group.GroupNumber > 0 && group.Status != "SAME FLAT" && group.VerificationStatus != "VERIFIED_SAME"
+                ? ReviewStatus : group.Status;
+        }
+
+        private static bool MatchesFilter(SamePartGroupResult group, string filter)
+        {
+            string status = GetDisplayStatus(group);
+            bool primary = status == "SAME FULL" || status == "SAME TOLERANCE" || status == "CHECK MIRROR";
+            if (filter == null) return primary;
+            if (filter == DiagnosticsFilter) return !primary;
+            return status == filter;
+        }
+
         private void DisplayGroups()
         {
             selecting = true;
             try
             {
                 groupGrid.Rows.Clear();
-                var allGroups = result.Groups.Where(g => g != null).ToList();
-
-                List<SamePartGroupResult> filtered = new List<SamePartGroupResult>();
-                if (string.IsNullOrEmpty(activeFilter))
+                foreach (SamePartGroupResult group in displayEntries.Where(group => MatchesFilter(group, activeFilter))
+                    .OrderBy(group => DisplayOrder(GetDisplayStatus(group))))
                 {
-                    filtered.AddRange(allGroups);
-                }
-                else if (string.Equals(activeFilter, "FULL", StringComparison.OrdinalIgnoreCase))
-                {
-                    filtered.AddRange(allGroups.Where(g => g.Status == "SAME FULL"));
-                }
-                else if (string.Equals(activeFilter, "TOLERANCE", StringComparison.OrdinalIgnoreCase))
-                {
-                    filtered.AddRange(allGroups.Where(g => g.Status == "SAME TOLERANCE"));
-                }
-                else if (string.Equals(activeFilter, "GEOMETRY", StringComparison.OrdinalIgnoreCase))
-                {
-                    filtered.AddRange(allGroups.Where(g => g.Status == "SAME GEOMETRY"));
-                }
-                else if (string.Equals(activeFilter, "FLAT", StringComparison.OrdinalIgnoreCase))
-                {
-                    filtered.AddRange(allGroups.Where(g => g.Status == "SAME FLAT"));
-                }
-                else if (string.Equals(activeFilter, "MIRROR", StringComparison.OrdinalIgnoreCase))
-                {
-                    filtered.AddRange(allGroups.Where(g => g.Status == "CHECK MIRROR"));
-                }
-
-                foreach (SamePartGroupResult group in filtered)
-                {
-                    string partList = FormatBuhinList(group.Items);
+                    string displayStatus = GetDisplayStatus(group);
+                    bool isGroup = group.GroupNumber > 0;
+                    string partList = isGroup ? FormatBuhinList(group.Items) : group.Items.Count + " chi tiết";
                     int index = groupGrid.Rows.Add(
-                        FormatStatusLabel(group.Status),
-                        "G" + group.GroupNumber,
-                        group.Items.Count.ToString(),
-                        partList);
-                    groupGrid.Rows[index].Tag = group;
-                    ColorGroupRow(groupGrid.Rows[index], group.Status);
+                        FormatStatusLabel(displayStatus),
+                        partList,
+                        FormatDeviation(group));
+                    DataGridViewRow row = groupGrid.Rows[index];
+                    row.Tag = group;
+                    row.Cells["Parts"].ToolTipText = partList;
                 }
 
-                // Unverified items (from result.Errors classified as UNVERIFIED)
-                var unverifiedItems = result.Errors.Where(e => e != null && SamePartReportV2Snapshot.ClassifyFailure(e.Error) == "UNVERIFIED").ToList();
-                if ((string.IsNullOrEmpty(activeFilter) || string.Equals(activeFilter, "UNVERIFIED", StringComparison.OrdinalIgnoreCase)) && unverifiedItems.Count > 0)
-                {
-                    var fakeUnverifiedGroup = new SamePartGroupResult
-                    {
-                        GroupNumber = 0,
-                        Status = "UNVERIFIED",
-                        Note = "Chi tiết chưa đủ dữ liệu hình học hoặc biên dạng cong phức tạp để xác minh tự động (chưa chứng minh khác nhau từng cặp)."
-                    };
-                    fakeUnverifiedGroup.Items.AddRange(unverifiedItems);
-                    string partList = FormatBuhinList(unverifiedItems);
-                    int index = groupGrid.Rows.Add("Chưa xác minh", "UNV", unverifiedItems.Count.ToString(), partList);
-                    groupGrid.Rows[index].Tag = fakeUnverifiedGroup;
-                    ColorGroupRow(groupGrid.Rows[index], "UNVERIFIED");
-                }
-
-                // Error items (from result.Errors classified as ERROR)
-                var errorItems = result.Errors.Where(e => e != null && SamePartReportV2Snapshot.ClassifyFailure(e.Error) == "ERROR").ToList();
-                if ((string.IsNullOrEmpty(activeFilter) || string.Equals(activeFilter, "ERROR", StringComparison.OrdinalIgnoreCase)) && errorItems.Count > 0)
-                {
-                    var fakeErrorGroup = new SamePartGroupResult
-                    {
-                        GroupNumber = 0,
-                        Status = "ERROR",
-                        Note = "Chi tiết gặp lỗi đọc file hoặc lỗi SOLIDWORKS API khi xử lý."
-                    };
-                    fakeErrorGroup.Items.AddRange(errorItems);
-                    string partList = FormatBuhinList(errorItems);
-                    int index = groupGrid.Rows.Add("Lỗi", "ERR", errorItems.Count.ToString(), partList);
-                    groupGrid.Rows[index].Tag = fakeErrorGroup;
-                    ColorGroupRow(groupGrid.Rows[index], "ERROR");
-                }
-
-                // Unmatched items (from result.UnmatchedItems)
-                var unmatchedItems = (result.UnmatchedItems ?? new List<SamePartItemResult>()).Where(u => u != null).ToList();
-                if ((string.IsNullOrEmpty(activeFilter) || string.Equals(activeFilter, "NO_MATCH", StringComparison.OrdinalIgnoreCase)) && unmatchedItems.Count > 0)
-                {
-                    var fakeNoMatchGroup = new SamePartGroupResult
-                    {
-                        GroupNumber = 0,
-                        Status = "NO_MATCH",
-                        Note = "Chưa tìm thấy nhóm trùng trong lần quét này; chưa chứng minh khác nhau từng cặp."
-                    };
-                    fakeNoMatchGroup.Items.AddRange(unmatchedItems);
-                    string partList = FormatBuhinList(unmatchedItems);
-                    int index = groupGrid.Rows.Add("Chưa tìm thấy nhóm trùng", "-", unmatchedItems.Count.ToString(), partList);
-                    groupGrid.Rows[index].Tag = fakeNoMatchGroup;
-                    ColorGroupRow(groupGrid.Rows[index], "NO_MATCH");
-                }
-
-                int totalCount = allGroups.Count + (unverifiedItems.Count > 0 ? 1 : 0) + (errorItems.Count > 0 ? 1 : 0) + (unmatchedItems.Count > 0 ? 1 : 0);
-                groupCountBadge.Text = activeFilter == null
-                    ? totalCount + " nhóm"
-                    : groupGrid.Rows.Count + " / " + totalCount + " nhóm";
+                groupCountBadge.Text = groupGrid.Rows.Count + (activeFilter == DiagnosticsFilter ? " mục" : " cặp");
 
                 if (groupGrid.Rows.Count > 0)
                     groupGrid.CurrentCell = groupGrid.Rows[0].Cells[0];
@@ -608,17 +526,37 @@ namespace ADDIN.UI
 
         private static string FormatBuhinList(IEnumerable<SamePartItemResult> items)
         {
-            if (items == null) return "";
-            Dictionary<string, int> counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            foreach (var item in items)
+            var byNumber = items.GroupBy(item =>
             {
                 string id = (item.BuhinNo ?? "").Trim();
                 if (id.Length == 0) id = Path.GetFileName(item.PartPath ?? "");
-                if (id.Length == 0) id = "?";
-                if (!counts.ContainsKey(id)) counts[id] = 0;
-                counts[id]++;
+                return id.Length == 0 ? "?" : id;
+            }, StringComparer.OrdinalIgnoreCase);
+            return string.Join(" ↔ ", byNumber.Select(group =>
+            {
+                int records = group.Count();
+                if (records == 1) return group.Key;
+                int files = group.Select(item => (item.PartPath ?? "").Trim()).Where(path => path.Length > 0)
+                    .Distinct(StringComparer.OrdinalIgnoreCase).Count();
+                return files > 1 ? $"{group.Key} ({files} tệp)" : $"{group.Key} ({records} bản ghi)";
+            }));
+        }
+
+        private static int DisplayOrder(string status)
+        {
+            switch (status)
+            {
+                case "SAME FULL": return 0;
+                case "SAME TOLERANCE": return 1;
+                case "CHECK MIRROR": return 2;
+                default: return 3;
             }
-            return string.Join(", ", counts.Select(kv => kv.Value > 1 ? kv.Key + " x" + kv.Value : kv.Key));
+        }
+
+        private static string FormatDeviation(SamePartGroupResult group)
+        {
+            return group.AppliedToleranceMm.HasValue && group.ActualDeviationMm.HasValue
+                ? group.ActualDeviationMm.Value.ToString("0.####") + " mm" : "—";
         }
 
         private void SelectGroup()
@@ -632,37 +570,27 @@ namespace ADDIN.UI
                 if (group == null)
                 {
                     selectedGroupTitle.Text = string.IsNullOrEmpty(activeFilter)
-                        ? "Không tìm thấy nhóm chi tiết đồng dạng."
-                        : "Không có nhóm ở bộ lọc đã chọn.";
-                    selectedGroupSubtext.Text = "Chọn bộ lọc khác trên thanh thống kê để xem danh sách.";
+                        ? "Chưa phát hiện cặp phù hợp"
+                        : "Chưa có kết quả ở mục này";
+                    selectedGroupSubtext.Text = "";
                 }
                 else
                 {
-                    string statusDesc = FormatStatusDescription(group.Status);
-                    string prefix = group.Status == "UNVERIFIED" ? "Chưa xác minh: "
-                        : (group.Status == "ERROR" ? "Lỗi: "
-                        : (group.Status == "NO_MATCH" ? ""
-                        : (group.GroupNumber > 0 ? "Nhóm " + group.GroupNumber + "  ·  " : "")));
-                    string titleText = group.Status == "NO_MATCH"
-                        ? "Chưa tìm thấy nhóm trùng (" + group.Items.Count + " chi tiết)"
-                        : prefix + FormatStatusLabel(group.Status) + " (" + group.Items.Count + " chi tiết)";
-                    selectedGroupTitle.Text = titleText;
-                    selectedGroupSubtext.Text = !string.IsNullOrWhiteSpace(group.Note)
-                        ? group.Note
-                        : statusDesc;
+                    selectedGroupTitle.Text = group.GroupNumber > 0
+                        ? "BOM " + FormatBuhinList(group.Items) : FormatStatusLabel(GetDisplayStatus(group));
+                    selectedGroupSubtext.Text = group.GroupNumber > 0 ? "" : group.Items.Count + " chi tiết";
 
                     foreach (SamePartItemResult item in group.Items)
                     {
+                        string modelName = GetPartName(item);
                         int index = partGrid.Rows.Add(
                             item.BuhinNo ?? "",
-                            item.ComponentName ?? item.BomFileName ?? "",
+                            modelName,
                             item.Material ?? "",
-                            item.Thickness ?? "",
-                            item.Configuration ?? "",
-                            item.FlatConfiguration ?? "",
-                            item.PartPath ?? "");
-                        partGrid.Rows[index].Tag = item;
-                        ColorPartRow(partGrid.Rows[index]);
+                            item.Thickness ?? "");
+                        DataGridViewRow row = partGrid.Rows[index];
+                        row.Tag = item;
+                        row.Cells["ComponentName"].ToolTipText = modelName;
                     }
 
                     if (partGrid.Rows.Count > 0)
@@ -676,20 +604,32 @@ namespace ADDIN.UI
             UpdateActionButtons();
         }
 
+        private static string GetPartName(SamePartItemResult item)
+        {
+            string path = item.PartPath ?? "";
+            int separator = path.LastIndexOfAny(new[] { '\\', '/' });
+            string name = path.Substring(separator + 1);
+            if (name.EndsWith(".SLDPRT", StringComparison.OrdinalIgnoreCase))
+                name = name.Substring(0, name.Length - ".SLDPRT".Length);
+            if (!string.IsNullOrWhiteSpace(name)) return name;
+            return !string.IsNullOrWhiteSpace(item.BomFileName) ? item.BomFileName : item.ComponentName ?? "";
+        }
+
         private void UpdateDifferenceCallout()
         {
             SamePartGroupResult group = SelectedGroup;
             if (group == null)
             {
-                calloutHeader.Text = "THÔNG TIN CHI TIẾT";
+                calloutHeader.Text = "KẾT QUẢ LẦN QUÉT";
                 calloutHeader.ForeColor = TaiTheme.TextMuted;
-                calloutBody.Text = "Chọn một nhóm để xem phân tích so sánh chi tiết giữa các Part.";
+                calloutBody.Text = filterPills.Any(pill => pill.FilterKey == DiagnosticsFilter)
+                    ? "Bấm Chi tiết quét để xem những chi tiết cần đối chiếu thêm." : "";
                 calloutFooter.Text = "";
                 calloutCard.Invalidate();
                 return;
             }
 
-            string status = group.Status ?? "";
+            string status = GetDisplayStatus(group);
             SamePartItemResult selItem = SelectedItem;
 
             string headerTitle = "THÔNG TIN CHI TIẾT";
@@ -698,35 +638,45 @@ namespace ADDIN.UI
             switch (status)
             {
                 case "SAME FULL":
-                    headerTitle = "✔ TRÙNG KHỚP HOÀN TOÀN  ·  [ VERIFIED_SAME ]";
+                    headerTitle = "TRÙNG NHAU";
                     headerColor = TaiTheme.Success;
                     break;
                 case "SAME TOLERANCE":
-                    headerTitle = "✔ TRÙNG KHỚP TRONG DUNG SAI  ·  [ VERIFIED_SAME ]";
+                    headerTitle = "LỆCH TRONG DUNG SAI";
                     headerColor = Color.FromArgb(13, 148, 136);
                     break;
                 case "SAME GEOMETRY":
-                    headerTitle = "● TRÙNG HÌNH HỌC 3D (KHÁC VẬT LIỆU/BỀ DÀY)  ·  [ VERIFIED_SAME ]";
+                    headerTitle = "TRÙNG HÌNH HỌC 3D";
                     headerColor = TaiTheme.Accent;
                     break;
                 case "SAME FLAT":
-                    headerTitle = "▲ TRÙNG PHÔI TRẢI FLAT-PATTERN (UỐN KHÁC NHAU)  ·  [ VERIFIED_SAME ]";
+                    headerTitle = "CHỈ XÁC MINH PHÔI TRẢI";
                     headerColor = TaiTheme.Warning;
                     break;
                 case "CHECK MIRROR":
-                    headerTitle = "◆ CHI TIẾT ĐỐI XỨNG GƯƠNG (MIRROR)  ·  [ VERIFIED_SAME ]";
+                    headerTitle = "ĐỐI XỨNG GƯƠNG";
                     headerColor = Color.FromArgb(124, 58, 237);
                     break;
+                case ReviewStatus:
+                    headerTitle = group.FlatCheckStatus == "VERIFIED_SAME"
+                        ? "TRÙNG PHÔI TRẢI · 3D CHƯA XÁC MINH"
+                        : "CẦN XEM LẠI KẾT QUẢ SO SÁNH";
+                    headerColor = TaiTheme.Warning;
+                    break;
                 case "UNVERIFIED":
-                    headerTitle = "⚠ CHƯA ĐỦ DỮ LIỆU HÌNH HỌC ĐỂ XÁC MINH  ·  [ INCONCLUSIVE ]";
+                    headerTitle = "CHƯA ĐỦ DỮ LIỆU HÌNH HỌC";
                     headerColor = Color.FromArgb(217, 119, 6);
                     break;
                 case "NO_MATCH":
-                    headerTitle = "○ CHƯA TÌM THẤY NHÓM TRÙNG  ·  [ INCONCLUSIVE ]";
+                    headerTitle = "CHƯA TÌM THẤY CẶP PHÙ HỢP";
                     headerColor = Color.FromArgb(100, 116, 139);
                     break;
-                default:
-                    headerTitle = "■ LỖI ĐỌC FILE HOẶC SOLIDWORKS API  ·  [ ERROR ]";
+                case ExcludedStatus:
+                    headerTitle = "BỎ QUA NGOÀI PHẠM VI";
+                    headerColor = Color.FromArgb(100, 116, 139);
+                    break;
+                case "ERROR":
+                    headerTitle = "LỖI ĐỌC TỆP HOẶC SOLIDWORKS API";
                     headerColor = TaiTheme.Danger;
                     break;
             }
@@ -734,20 +684,21 @@ namespace ADDIN.UI
             calloutHeader.Text = headerTitle;
             calloutHeader.ForeColor = headerColor;
 
-            string meaning = !string.IsNullOrWhiteSpace(group.MeaningExplanation) ? group.MeaningExplanation : group.Note;
-            string comparison = !string.IsNullOrWhiteSpace(group.ComparisonExplanation) ? group.ComparisonExplanation : group.Note;
-            string nextStep = !string.IsNullOrWhiteSpace(group.NextStepGuidance) ? group.NextStepGuidance : "Bấm 'Mở Part 3D' để kiểm tra mô hình.";
-
+            string meaning = status == ReviewStatus || string.IsNullOrWhiteSpace(group.MeaningExplanation)
+                ? group.Note : group.MeaningExplanation;
             if (status == "UNVERIFIED" && selItem != null && !string.IsNullOrWhiteSpace(selItem.UnverifiedReasonFriendly))
             {
-                comparison = $"Chi tiết BOM {selItem.BuhinNo} ({Path.GetFileName(selItem.PartPath)}): {selItem.UnverifiedReasonFriendly}";
+                meaning = $"BOM {selItem.BuhinNo} · {selItem.UnverifiedReasonFriendly}";
+            }
+            else if (status == ExcludedStatus && selItem != null)
+            {
+                meaning = $"BOM {selItem.BuhinNo} · {selItem.Error}";
             }
 
-            calloutBody.Text = $"💡 Ý nghĩa: {meaning}\r\n🔍 Chi tiết: {comparison}\r\n📋 Khuyến nghị: {nextStep}";
-
-            string tolText = group.AppliedToleranceMm.HasValue ? group.AppliedToleranceMm.Value.ToString("F3") + " mm" : "N/A";
-            string devText = group.ActualDeviationMm.HasValue ? group.ActualDeviationMm.Value.ToString("F4") + " mm" : "N/A";
-            calloutFooter.Text = $"Trạng thái: {group.VerificationStatus}  ·  Dung sai: {tolText}  ·  Sai lệch: {devText}  ·  Flat: {group.FlatCheckStatus}  ·  Folded: {group.FoldedCheckStatus}";
+            calloutBody.Text = meaning;
+            calloutFooter.Text = group.AppliedToleranceMm.HasValue && group.ActualDeviationMm.HasValue
+                ? $"Sai lệch lớn nhất {FormatDeviation(group)} · Dung sai biên dạng {group.AppliedToleranceMm.Value:0.####} mm"
+                : "";
 
             calloutCard.Invalidate();
         }
@@ -755,7 +706,7 @@ namespace ADDIN.UI
         private void UpdateActionButtons()
         {
             SamePartItemResult item = SelectedItem;
-            bool hasItem = item != null && !string.IsNullOrWhiteSpace(item.PartPath);
+            bool hasItem = item != null && item.StatusCode != ExcludedStatus && !string.IsNullOrWhiteSpace(item.PartPath);
             btnOpenPart.Enabled = hasItem && File.Exists(item.PartPath);
             btnOpenAssembly.Enabled = hasItem && item.AssemblyPaths != null && item.AssemblyPaths.Any(p => File.Exists(p));
             btnOpenFolder.Enabled = hasItem;
@@ -764,7 +715,7 @@ namespace ADDIN.UI
         private void NavigateSelected(string targetType)
         {
             SamePartItemResult item = SelectedItem;
-            if (item == null || navigate == null) return;
+            if (item == null || item.StatusCode == ExcludedStatus || navigate == null) return;
             try
             {
                 navigate(item, targetType);
@@ -801,14 +752,17 @@ namespace ADDIN.UI
         {
             switch (status)
             {
-                case "SAME FULL": return "Trùng 100%";
-                case "SAME TOLERANCE": return "Dung sai";
-                case "SAME GEOMETRY": return "Trùng 3D";
-                case "SAME FLAT": return "Trùng Phôi";
-                case "CHECK MIRROR": return "Mirror";
-                case "UNVERIFIED": return "Chưa xác minh";
+                case "SAME FULL": return "Trùng nhau";
+                case "SAME TOLERANCE": return "Lệch trong dung sai";
+                case "SAME GEOMETRY": return "Khác vật liệu/bề dày";
+                case "SAME FLAT": return "Chỉ xác minh phôi";
+                case "CHECK MIRROR": return "Đối xứng gương";
+                case DiagnosticsFilter: return "Chi tiết quét";
+                case ReviewStatus: return "Cần xem lại";
+                case "UNVERIFIED": return "Thiếu dữ liệu";
                 case "ERROR": return "Lỗi";
-                case "NO_MATCH": return "Chưa tìm thấy nhóm trùng";
+                case "NO_MATCH": return "Chưa thấy cặp phù hợp";
+                case ExcludedStatus: return "Bỏ qua";
                 default: return status ?? "";
             }
         }
@@ -817,30 +771,12 @@ namespace ADDIN.UI
         {
             switch (status)
             {
-                case "SAME FULL": return "Các chi tiết hoàn toàn giống nhau về cả hình học 3D, vật liệu, bề dày và phôi trải.";
-                case "SAME TOLERANCE": return "Các chi tiết giống nhau trong phạm vi dung sai cho phép.";
-                case "SAME GEOMETRY": return "Biên dạng 3D giống nhau nhưng vật liệu hoặc bề dày tôn khác nhau.";
-                case "SAME FLAT": return "Biên dạng trải phẳng giống nhau nhưng trạng thái uốn/chấn khác nhau.";
-                case "CHECK MIRROR": return "Biên dạng tương đương đối xứng Mirror qua mặt phẳng.";
-                case "UNVERIFIED": return "Chi tiết chưa đủ dữ liệu hình học hoặc biên dạng cong phức tạp để xác minh tự động.";
-                case "ERROR": return "Có lỗi phát sinh trong quá trình đọc chi tiết.";
-                case "NO_MATCH": return "Chưa tìm thấy nhóm trùng trong lần quét này; chưa chứng minh khác nhau từng cặp.";
+                case "UNVERIFIED": return "Chưa đủ dữ liệu hình học để xác minh tự động. Chọn từng bản ghi để xem lý do.";
+                case "ERROR": return "Chọn bản ghi và mở Chi tiết kỹ thuật để xem lỗi đọc.";
+                case "NO_MATCH": return "Lần quét này chưa phát hiện cặp phù hợp cho các chi tiết trong danh sách.";
+                case ExcludedStatus: return "Chọn từng tham chiếu để xem đường dẫn và lý do bỏ qua.";
                 default: return "";
             }
-        }
-
-        private static void ColorGroupRow(DataGridViewRow row, string status)
-        {
-            row.DefaultCellStyle.BackColor = TaiTheme.Surface;
-            row.DefaultCellStyle.SelectionBackColor = TaiTheme.AccentSoft;
-            row.DefaultCellStyle.SelectionForeColor = TaiTheme.Text;
-        }
-
-        private static void ColorPartRow(DataGridViewRow row)
-        {
-            row.DefaultCellStyle.BackColor = TaiTheme.Surface;
-            row.DefaultCellStyle.SelectionBackColor = TaiTheme.AccentSoft;
-            row.DefaultCellStyle.SelectionForeColor = TaiTheme.Text;
         }
 
         private void PaintBrandHeader(object sender, PaintEventArgs e)
@@ -902,7 +838,7 @@ namespace ADDIN.UI
             if (group == null) return;
 
             Rectangle badgeRect = new Rectangle(detailBanner.Width - 180, (detailBanner.Height - 28) / 2, 168, 28);
-            DrawStatusPill(g, badgeRect, group.Status);
+            DrawStatusPill(g, badgeRect, GetDisplayStatus(group));
         }
 
         private void PaintCalloutCard(object sender, PaintEventArgs e)
@@ -910,7 +846,8 @@ namespace ADDIN.UI
             Graphics g = e.Graphics;
             TaiTheme.Prepare(g);
 
-            string status = SelectedGroup?.Status ?? "SAME FULL";
+            SamePartGroupResult group = SelectedGroup;
+            string status = group == null ? "NO_MATCH" : GetDisplayStatus(group);
 
             Color fill = TaiTheme.SuccessSoft;
             Color border = TaiTheme.SuccessBorder;
@@ -928,7 +865,7 @@ namespace ADDIN.UI
                 border = TaiTheme.AccentBorder;
                 stripe = TaiTheme.Accent;
             }
-            else if (status == "SAME FLAT")
+            else if (status == "SAME FLAT" || status == ReviewStatus)
             {
                 fill = TaiTheme.WarningSoft;
                 border = TaiTheme.WarningBorder;
@@ -946,7 +883,7 @@ namespace ADDIN.UI
                 border = Color.FromArgb(253, 230, 138);
                 stripe = Color.FromArgb(217, 119, 6);
             }
-            else if (status == "NO_MATCH")
+            else if (status == "NO_MATCH" || status == ExcludedStatus)
             {
                 fill = Color.FromArgb(241, 245, 249);
                 border = Color.FromArgb(203, 213, 225);
@@ -987,9 +924,8 @@ namespace ADDIN.UI
                         e.Graphics.FillRectangle(accentBrush, e.CellBounds.X, e.CellBounds.Y, 3.5F, e.CellBounds.Height);
                 }
 
-                string cellStatus = "SAME FULL";
                 object tag = grid.Rows[e.RowIndex].Tag;
-                if (tag is SamePartGroupResult groupTag) cellStatus = groupTag.Status;
+                string cellStatus = tag is SamePartGroupResult groupTag ? GetDisplayStatus(groupTag) : "NO_MATCH";
 
                 int pillW = Math.Min(165, e.CellBounds.Width - 10);
                 int pillH = 24;
@@ -1024,7 +960,7 @@ namespace ADDIN.UI
                 border = TaiTheme.AccentBorder;
                 fg = TaiTheme.Accent;
             }
-            else if (status == "SAME FLAT")
+            else if (status == "SAME FLAT" || status == ReviewStatus)
             {
                 fill = TaiTheme.WarningSoft;
                 border = TaiTheme.WarningBorder;
@@ -1042,7 +978,7 @@ namespace ADDIN.UI
                 border = Color.FromArgb(253, 230, 138);
                 fg = Color.FromArgb(217, 119, 6);
             }
-            else if (status == "NO_MATCH")
+            else if (status == "NO_MATCH" || status == ExcludedStatus)
             {
                 fill = Color.FromArgb(241, 245, 249);
                 border = Color.FromArgb(203, 213, 225);
@@ -1067,7 +1003,8 @@ namespace ADDIN.UI
             using (var font = new Font("Segoe UI", 8.5F, FontStyle.Bold))
             {
                 TextRenderer.DrawText(g, FormatStatusLabel(status), font, textRect, fg,
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis |
+                    TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
             }
         }
 
@@ -1079,7 +1016,7 @@ namespace ADDIN.UI
 
             var sb = new System.Text.StringBuilder();
             sb.AppendLine("=== THÔNG TIN KỸ THUẬT CHECK SAME PART ===");
-            if (group != null)
+            if (group != null && group.GroupNumber > 0)
             {
                 sb.AppendLine($"Nhóm: {group.GroupNumber} ({group.Status})");
                 sb.AppendLine($"VerificationStatus: {group.VerificationStatus}");
@@ -1095,10 +1032,13 @@ namespace ADDIN.UI
                 sb.AppendLine();
                 sb.AppendLine($"Chi tiết đang chọn: BOM {item.BuhinNo} - {item.ComponentName}");
                 sb.AppendLine($"PartPath: {item.PartPath}");
+                sb.AppendLine($"Cấu hình 3D: {item.Configuration}");
+                sb.AppendLine($"Cấu hình trải: {item.FlatConfiguration}");
                 sb.AppendLine($"Material: {item.Material} | Thickness: {item.Thickness}");
-                sb.AppendLine($"FoldedChirality: {item.FoldedChiralitySignature}");
-                sb.AppendLine($"FeatureMirror: {item.FeatureMirrorSignature}");
-                sb.AppendLine($"Raw Error/Reason: {item.Error}");
+                if (!string.IsNullOrWhiteSpace(item.Error))
+                    sb.AppendLine($"Lý do: {item.Error}");
+                if (!string.IsNullOrWhiteSpace(item.TechnicalDetails) && item.TechnicalDetails != item.Error)
+                    sb.AppendLine(item.TechnicalDetails);
                 if (item.FoldedBroadMetrics != null)
                 {
                     sb.AppendLine($"Folded COM: ({item.FoldedBroadMetrics.CenterOfMassX:F2}, {item.FoldedBroadMetrics.CenterOfMassY:F2}, {item.FoldedBroadMetrics.CenterOfMassZ:F2}) mm");
@@ -1213,12 +1153,14 @@ namespace ADDIN.UI
         private sealed class FilterPillButton : Control
         {
             private readonly string label;
-            private readonly int count;
+            private readonly int? count;
             private readonly Color hue;
             private readonly Color softFill;
             private readonly Color softBorder;
             private bool hovered;
             private bool isActive;
+
+            public string FilterKey { get; }
 
             public bool IsActive
             {
@@ -1226,10 +1168,11 @@ namespace ADDIN.UI
                 set { if (isActive != value) { isActive = value; Invalidate(); } }
             }
 
-            public FilterPillButton(string label, int count, string filterKey, Color hue, Color softFill, Color softBorder)
+            public FilterPillButton(string label, int? count, string filterKey, Color hue, Color softFill, Color softBorder)
             {
                 this.label = label;
                 this.count = count;
+                FilterKey = filterKey;
                 this.hue = hue;
                 this.softFill = softFill;
                 this.softBorder = softBorder;
@@ -1241,14 +1184,14 @@ namespace ADDIN.UI
                 Margin = new Padding(6, 0, 0, 0);
             }
 
-            private static int MeasureWidth(string text, int num)
+            private static int MeasureWidth(string text, int? num)
             {
                 using (var f1 = new Font("Segoe UI", 9.5F, FontStyle.Regular))
                 using (var f2 = new Font("Segoe UI", 10.5F, FontStyle.Bold))
                 {
                     int w1 = TextRenderer.MeasureText(text, f1).Width;
-                    int w2 = TextRenderer.MeasureText(num.ToString(), f2).Width;
-                    return Math.Max(88, w1 + w2 + 36);
+                    int w2 = num.HasValue ? TextRenderer.MeasureText(num.Value.ToString(), f2).Width + 11 : 0;
+                    return Math.Max(88, w1 + w2 + 40);
                 }
             }
 
@@ -1293,18 +1236,20 @@ namespace ADDIN.UI
                 using (var cntFont = new Font("Segoe UI", 10.5F, FontStyle.Bold))
                 {
                     Color lblColor = isActive ? hue : TaiTheme.TextMuted;
-                    Color cntColor = isActive ? hue : (count > 0 ? hue : TaiTheme.Text);
-
                     Size lblSize = TextRenderer.MeasureText(g, label, lblFont, Size.Empty, TextFormatFlags.NoPadding);
                     int textY = (Height - lblSize.Height) / 2;
                     TextRenderer.DrawText(g, label, lblFont, new Point(dotX + dotSize + 7, textY), lblColor,
                         TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
 
-                    string cntText = count.ToString();
-                    Size cntSize = TextRenderer.MeasureText(g, cntText, cntFont, Size.Empty, TextFormatFlags.NoPadding);
-                    int cntY = (Height - cntSize.Height) / 2;
-                    TextRenderer.DrawText(g, cntText, cntFont, new Point(Width - cntSize.Width - 13, cntY), cntColor,
-                        TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+                    if (count.HasValue)
+                    {
+                        Color cntColor = isActive || count.Value > 0 ? hue : TaiTheme.TextMuted;
+                        string cntText = count.Value.ToString();
+                        Size cntSize = TextRenderer.MeasureText(g, cntText, cntFont, Size.Empty, TextFormatFlags.NoPadding);
+                        int cntY = (Height - cntSize.Height) / 2;
+                        TextRenderer.DrawText(g, cntText, cntFont, new Point(Width - cntSize.Width - 13, cntY), cntColor,
+                            TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+                    }
                 }
             }
         }

@@ -58,8 +58,7 @@ namespace ADDIN
                 Button tile = activeTiles[i];
                 int column = index % columns, row = index / columns;
                 int left = pad + column * (width + gap);
-                bool lastOdd = columns == 2 && column == 0 && i == activeTiles.Length - 1;
-                int tileW = lastOdd ? inner : (column == columns - 1 ? pad + inner - left : width);
+                int tileW = column == columns - 1 ? pad + inner - left : width;
                 SetCommandBounds(tile, left, top + row * (tileHeight + gap), tileW, tileHeight);
                 index++;
             }
@@ -385,13 +384,15 @@ namespace ADDIN
         {
             EnsureBendMinimumButton();
             EnsureAutoFrameJointButton();
+            EnsureCircleAlongFaceButton();
+            EnsureKadaiMacroButton();
             if (tabModelMacroPage == null || cardMacroCommands != null) return;
 
             cardMacroCommands = new ModernCard { Name = "cardMacroCommands", Text = "Lệnh macro" };
             tabModelMacroPage.Controls.Add(cardMacroCommands);
             foreach (Button tile in new Button[] { btnCheckAssemblyHole, btnMirrorPart, btnEdgeToEqualSpline,
                 btnRepair3DSpline, btnVCutPropertySetup, btnCheckDxfMacro, btnCheckBendMinimum,
-                btnAutoFrameJoint })
+                btnAutoFrameJoint, btnCircleAlongFace, btnKadai })
                 MoveControlToCard(tile, cardMacroCommands);
             btnToggleMacroCommands = new ModernButton
             {
@@ -408,7 +409,7 @@ namespace ADDIN
             cardInspectionMonitor = new ModernCard { Name = "cardInspectionMonitor", Text = "Kết quả kiểm tra" };
             tabModelMacroPage.Controls.Add(cardInspectionMonitor);
             btnClearInspection = new ModernButton { Name = "btnClearInspection", Kind = ModernButtonKind.Subtle, Icon = TaiIcon.Eraser, Text = "Xóa", TabStop = false };
-            btnClearInspection.Click += (s, e) => ClearModelInspectionReport();
+            BindAddinCommand(btnClearInspection, (s, e) => ClearModelInspectionReport());
             cardInspectionMonitor.Controls.Add(btnClearInspection);
             modelInspectionReport = new RichTextBox
             {
@@ -449,18 +450,23 @@ namespace ADDIN
             if (IsDisposed || Disposing || view == null || view.IsDisposed) return;
             if (InvokeRequired) { BeginInvoke((Action)(() => ShowCheckHoleResultsView(view))); return; }
             EnsureModelMacroControls();
+            if (checkHoleResultsView != null && !checkHoleResultsView.IsDisposed && !ReferenceEquals(checkHoleResultsView, view))
+                checkHoleResultsView.Hide();
             checkHoleResultsView = view;
-            cardInspectionMonitor.Controls.Add(view);
+            if (view.Parent != cardInspectionMonitor) cardInspectionMonitor.Controls.Add(view);
+            SetModelMacroCommandsCollapsed(true);
             view.Bounds = lblCheckAssemblyHoleResult.Bounds;
             lblCheckAssemblyHoleResult.Visible = false;
             modelInspectionReport.Visible = false;
             view.Show(); view.BringToFront();
+            LayoutModelMacroCommands();
         }
 
         private void ShowCheckHoleInspectionReport(string text)
         {
             if (IsDisposed || Disposing) return;
             if (InvokeRequired) { BeginInvoke((Action)(() => ShowCheckHoleInspectionReport(text))); return; }
+            if (checkHoleModeChoice != null && ReferenceEquals(checkHoleResultsView, checkHoleModeChoice)) return;
             ShowModelInspectionReport(text);
             if (checkHoleResultsView == null || checkHoleResultsView.IsDisposed) return;
             modelInspectionReport.Visible = false;
@@ -470,9 +476,12 @@ namespace ADDIN
 
         private void ClearModelInspectionReport()
         {
+            CloseCheckHoleModeChoice();
+            assemblyHoleChecker?.ClearHolePreview();
             if (checkHoleResultsView != null && !checkHoleResultsView.IsDisposed) checkHoleResultsView.Visible = false;
             if (modelInspectionReport != null) { modelInspectionReport.Clear(); modelInspectionReport.Visible = false; }
             if (lblCheckAssemblyHoleResult != null) lblCheckAssemblyHoleResult.Visible = true;
+            SetModelMacroCommandsCollapsed(false);
         }
 
         private int LayoutModelMacroViewport(int viewportWidth, int viewportHeight)
@@ -488,7 +497,7 @@ namespace ADDIN
 
             Button[] macroTiles = { btnCheckAssemblyHole, btnMirrorPart, btnEdgeToEqualSpline,
                 btnRepair3DSpline, btnVCutPropertySetup, btnCheckDxfMacro, btnCheckBendMinimum,
-                btnAutoFrameJoint };
+                btnAutoFrameJoint, btnCircleAlongFace, btnKadai };
             foreach (Button tile in macroTiles)
                 if (tile != null) tile.Visible = !macroCommandsCollapsed;
 
@@ -501,7 +510,9 @@ namespace ADDIN
             SetCommandBounds(cardMacroCommands, margin, top, width, height);
 
             int monitorTop = top + height + gap;
-            int minWorkspaceHeight = CommandPixels(vCutOpen ? 280 : 160);
+            bool inspectionActive = (checkHoleResultsView != null && checkHoleResultsView.Visible) ||
+                                    (modelInspectionReport != null && modelInspectionReport.Visible);
+            int minWorkspaceHeight = CommandPixels(vCutOpen ? 280 : (inspectionActive ? 280 : 160));
             int monitorHeight = Math.Max(minWorkspaceHeight, viewportHeight - monitorTop - margin);
 
             cardInspectionMonitor.Visible = !vCutOpen;

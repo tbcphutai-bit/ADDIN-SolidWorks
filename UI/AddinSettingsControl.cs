@@ -217,7 +217,7 @@ namespace ADDIN.UI
             StyleButton(btnScanExcel, "⚡ Quét lại Excel", ModernButtonKind.Primary, TaiIcon.None, 0);
             btnScanExcel.Dock = DockStyle.Fill;
             btnScanExcel.Margin = new Padding(0, 0, 3, 4);
-            btnScanExcel.Click += (s, e) => ScanAndSyncExcel();
+            btnScanExcel.Click += (s, e) => ExecuteSettingsCommand(ScanAndSyncExcel);
 
             StyleButton(btnOpenFolder, "📂 Mở thư mục", ModernButtonKind.Standard, TaiIcon.None, 0);
             btnOpenFolder.Dock = DockStyle.Fill;
@@ -227,13 +227,13 @@ namespace ADDIN.UI
             StyleButton(btnUseDefault, "↺ Mặc định", ModernButtonKind.Standard, TaiIcon.None, 0);
             btnUseDefault.Dock = DockStyle.Fill;
             btnUseDefault.Margin = new Padding(0, 0, 3, 0);
-            btnUseDefault.Click += (s, e) => ResetExcelToDefault();
+            btnUseDefault.Click += (s, e) => ExecuteSettingsCommand(ResetExcelToDefault);
 
             StyleButton(btnDetailFiles, "⚙ Gán chi tiết…", ModernButtonKind.Standard, TaiIcon.None, 0);
             btnDetailFiles.Name = "chooseBendStandards";
             btnDetailFiles.Dock = DockStyle.Fill;
             btnDetailFiles.Margin = new Padding(3, 0, 0, 0);
-            btnDetailFiles.Click += (s, e) => OpenBendStandardFilesDialog();
+            btnDetailFiles.Click += (s, e) => ExecuteSettingsCommand(OpenBendStandardFilesDialog);
 
             buttonsGrid.Controls.Add(btnScanExcel, 0, 0);
             buttonsGrid.Controls.Add(btnOpenFolder, 1, 0);
@@ -317,7 +317,7 @@ namespace ADDIN.UI
             StyleButton(btnReset, "↺ Đặt lại đường dẫn mặc định", ModernButtonKind.Standard, TaiIcon.None, 0);
             btnReset.Dock = DockStyle.Top;
             btnReset.Height = 34;
-            btnReset.Click += (s, e) => ResetSolidWorksDefaultReferences();
+            btnReset.Click += (s, e) => ExecuteSettingsCommand(ResetSolidWorksDefaultReferences);
             content.Controls.Add(btnReset, 0, 1);
 
             card.Controls.Add(content);
@@ -379,6 +379,15 @@ namespace ADDIN.UI
             return container;
         }
 
+        internal Action<Action> RunCommand { get; set; }
+        internal bool IsSaving => settingsSaving;
+
+        private void ExecuteSettingsCommand(Action action)
+        {
+            if (RunCommand == null) action();
+            else RunCommand(action);
+        }
+
         private void WireEvents()
         {
             excelFolderBox.TextChanged += (s, e) => ExcelDirectoryChanged();
@@ -391,7 +400,7 @@ namespace ADDIN.UI
                 if (!chkCustomCache.Checked) cacheFolderBox.Text = settings.DefaultDirectory;
                 DraftChanged();
             };
-            saveButton.Click += (s, e) => SaveChanges();
+            saveButton.Click += (s, e) => ExecuteSettingsCommand(SaveChanges);
             cancelButton.Click += (s, e) => LoadSavedLocation();
         }
 

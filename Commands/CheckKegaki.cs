@@ -13,6 +13,7 @@ namespace ADDIN.Commands
     {
         private readonly ISldWorks swApp;
         private readonly DataGridView gridBom;
+        internal CheckPartWorkingCopy.ReuseScope WorkingCopies { get; set; }
 
         public CheckKegakiRunner(ISldWorks app, DataGridView grid)
         {
@@ -26,7 +27,7 @@ namespace ADDIN.Commands
             Func<bool> isCancellationRequested)
         {
             KegakiCheckResult result = new KegakiCheckResult();
-            KegakiChecker checker = new KegakiChecker(swApp);
+            KegakiChecker checker = new KegakiChecker(swApp) { WorkingCopies = WorkingCopies };
             HashSet<string> checkedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             bool oldCommandInProgress = swApp.CommandInProgress;
             ModelView activeView = null;
@@ -224,6 +225,8 @@ namespace ADDIN.Commands
         private readonly ISldWorks swApp;
         private readonly BendTableDeepReader bendTableReader;
 
+        internal CheckPartWorkingCopy.ReuseScope WorkingCopies { get; set; }
+
         public KegakiChecker(ISldWorks app)
         {
             swApp = app;
@@ -273,14 +276,16 @@ namespace ADDIN.Commands
 
             try
             {
-                using (CheckPartWorkingCopy copy = CheckPartWorkingCopy.Open(swApp, partPath, configuration))
+                using (CheckPartWorkingCopy copy = WorkingCopies == null
+                    ? CheckPartWorkingCopy.Open(swApp, partPath, configuration, useSavedAssemblyReferences: true)
+                    : WorkingCopies.Open(swApp, partPath, configuration))
                 {
                     List<KegakiBendResult> results = CheckModel(copy.Model, buhinNo, bomFileName,
                         string.IsNullOrWhiteSpace(componentName) ? Path.GetFileNameWithoutExtension(partPath) : componentName,
                         copy.SourcePath);
                     copy.ValidateSource();
                     foreach (KegakiBendResult row in results)
-                        row.Note = "Kiem tra tren ban sao part da luu; " + row.Note;
+                        row.Note = "Kiểm tra theo dữ liệu part và assembly tham chiếu đã lưu. " + row.Note;
                     return results;
                 }
             }
@@ -310,7 +315,8 @@ namespace ADDIN.Commands
             }
 
             CheckPartWorkingCopy.RequireWorkingCopy(model);
-            List<Feature> features = CollectFeatures(model);
+            Dictionary<int, Feature> parentByChildId = new Dictionary<int, Feature>();
+            List<Feature> features = CollectFeatures(model, parentByChildId);
             string materialDatabase;
             string materialCategory;
             string materialName = ReadComponentMaterialName(model, out materialDatabase, out materialCategory);
@@ -354,6 +360,17 @@ namespace ADDIN.Commands
                 }
                 else if (IsBendFeatureType(typeName))
                 {
+                    if (IsFeatureOrAncestorSuppressed(feature, parentByChildId)
+                        || HasAncestorFeatureType(feature, parentByChildId, "FlatPattern"))
+                        continue;
+
+                    // Khi feature cha (EdgeFlange, MiterFlange, Hem, Jog...) đã có các
+                    // sub-feature OneBend đang bật bên trong thì chỉ kiểm tra các OneBend
+                    // con (từng cạnh bẻ thực tế), tránh đếm trùng feature cha.
+                    if (!string.Equals(typeName, "OneBend", StringComparison.OrdinalIgnoreCase)
+                        && HasActiveOneBendChild(feature, 0))
+                        continue;
+
                     bends.Add(feature);
                 }
                 else if (IsFoldUnfoldFeatureType(typeName))
@@ -383,13 +400,25 @@ namespace ADDIN.Commands
                 return SingleStatus("SKIP", buhinNo, bomFileName, componentName, partPath, "Khong phai sheet metal");
 
             string defaultSummary = JoinDefaultSummaries(defaults);
+            if (bends.Count == 0 && curvedFeatures.Count == 0 && !hasCurvedGeometry)
+            {
+                var flatSheet = NewResult(buhinNo, bomFileName, componentName, partPath);
+                flatSheet.BendName = "Tấm phẳng";
+                flatSheet.Status = "SKIP";
+                flatSheet.MaterialName = materialName;
+                flatSheet.MaterialGroup = ResolveMaterialGroup(materialName, materialCategory);
+                flatSheet.SheetThicknessMm = sheetThicknesses.Count == 1 ? sheetThicknesses[0] * 1000.0 : 0.0;
+                flatSheet.DefaultSetting = defaultSummary;
+                flatSheet.Note = "Tấm phẳng không có cạnh bẻ. Bỏ qua đối chiếu hệ số.";
+                return new List<KegakiBendResult> { flatSheet };
+            }
+
             MaterialTableCheck materialCheck = CheckMaterialAgainstDefaultBendTables(
                 materialName,
                 materialDatabase,
                 materialCategory,
                 defaults,
-                sheetThicknesses,
-                bends.Count == 0 && curvedFeatures.Count == 0 && !hasCurvedGeometry);
+                sheetThicknesses);
             if (bends.Count == 0 && curvedFeatures.Count == 0)
             {
                 foreach (Feature feature in features)
@@ -424,10 +453,14 @@ namespace ADDIN.Commands
             }
 
             List<KegakiBendResult> results = new List<KegakiBendResult>();
+            GrooveAssignments grooveAssignments = ReadGrooveAssignments(features);
             foreach (Feature bendFeature in bends)
             {
                 KegakiBendResult bendResult = CheckBend(
+                    model,
                     bendFeature,
+                    parentByChildId,
+                    grooveAssignments,
                     defaults,
                     defaultSummary,
                     materialCheck,
@@ -461,17 +494,14 @@ namespace ADDIN.Commands
                     bendResult.Status = MergeStatus(bendResult.Status, materialCheck.Status);
                     if (materialCheck.Status == "CHECK")
                         bendResult.Note = AppendNote(bendResult.Note, materialCheck.Note);
-                    if (IsGrooveRadius(bendResult.RadiusMm))
-                    {
+                    if (bendResult.HasBendGeometry && IsGrooveBend(bendResult))
                         bendResult.BendTableGroup = "溝加工";
-                        CaptureIntendedGrooveLevel(model, bendFeature, bendResult);
-                    }
                 }
                 results.Add(bendResult);
             }
 
-            Dictionary<int, FlatBendMeasurement> flatMeasurements = KegakiFlatPatternReader.Measure(
-                model, features, bends, results);
+            Dictionary<int, FlatBendMeasurement> flatMeasurements = KegakiFlatPatternReader.MeasureSaved(
+                swApp, model, features, bends, results);
             for (int i = 0; i < results.Count; i++)
             {
                 FlatBendMeasurement measurement;
@@ -594,8 +624,7 @@ namespace ADDIN.Commands
             string materialDatabase,
             string materialCategory,
             List<BendAllowanceInfo> defaults,
-            List<double> sheetThicknesses,
-            bool isFlatSheet)
+            List<double> sheetThicknesses)
         {
             MaterialTableCheck result = new MaterialTableCheck
             {
@@ -605,10 +634,9 @@ namespace ADDIN.Commands
                 MaterialGroup = ResolveMaterialGroup(materialName, materialCategory),
                 Status = "OK"
             };
-            if (isFlatSheet && IsAlpolicMaterial(materialName)) result.MaterialGroup = "AL";
             if (sheetThicknesses != null && sheetThicknesses.Count == 1)
                 result.SheetThicknessMm = sheetThicknesses[0] * 1000.0;
-            if (!isFlatSheet && !IsAlpolicMaterial(materialName))
+            if (!IsAlpolicMaterial(materialName))
             {
                 var storedNames = new List<string>();
                 if (defaults != null) foreach (BendAllowanceInfo allowance in defaults)
@@ -649,7 +677,7 @@ namespace ADDIN.Commands
                 string name = allowance.GetBendTableFileName();
                 if (!names.Contains(name)) names.Add(name);
                 BendTableContentAssessment assessment = AssessTableContent(allowance, materialName,
-                    result.MaterialGroup, result.SheetThicknessMm, isFlatSheet);
+                    result.MaterialGroup, result.SheetThicknessMm, false);
                 CopyContentAssessment(result, assessment);
                 result.Status = MergeStatus(result.Status, assessment.Status);
                 deepStatus = MergeStatus(deepStatus, assessment.Status);
@@ -658,7 +686,6 @@ namespace ADDIN.Commands
             result.BendTableName = string.Join(" | ", names.ToArray());
             result.DeepStatus = deepStatus;
             result.DeepNote = result.Note;
-            result.Note = (isFlatSheet ? "Tam phang; " : "") + result.Note;
             Debug.WriteLine("[CHECK KEGAKI] material=" + result.MaterialName
                 + ", materialGroup=" + result.MaterialGroup
                 + ", bendTable=" + result.BendTableName
@@ -748,7 +775,10 @@ namespace ADDIN.Commands
         }
 
         private KegakiBendResult CheckBend(
+            ModelDoc2 model,
             Feature feature,
+            Dictionary<int, Feature> parentByChildId,
+            GrooveAssignments grooveAssignments,
             List<BendAllowanceInfo> defaults,
             string defaultSummary,
             MaterialTableCheck materialCheck,
@@ -834,8 +864,37 @@ namespace ADDIN.Commands
                 }
 
                 BendAllowanceInfo bendAllowance = BendAllowanceInfo.Capture(customAllowanceObj);
-                result.EffectiveAllowance = useDefault
-                    ? ResolveUniqueStoredDefaultAllowance(defaults) : bendAllowance;
+                bool effectiveUseDefault = useDefault;
+                BendAllowanceInfo effectiveAllowance = null;
+                if (!useDefault)
+                {
+                    effectiveAllowance = bendAllowance;
+                }
+                else
+                {
+                    // Trong SOLIDWORKS, OneBend con nằm dưới EdgeFlange (hoặc feature bend cha)
+                    // thường báo UseDefaultBendAllowance = true ngay cả khi feature cha đã đặt
+                    // Custom Bend Allowance riêng. Kế thừa đúng override của feature cha trước
+                    // khi rơi về mặc định của Sheet-Metal.
+                    BendAllowanceInfo parentOverride;
+                    string inheritedParentName;
+                    if (TryReadParentBendOverride(feature, parentByChildId, out parentOverride, out inheritedParentName))
+                    {
+                        effectiveUseDefault = false;
+                        bendAllowance = parentOverride;
+                        effectiveAllowance = parentOverride;
+                        Debug.WriteLine("[CHECK KEGAKI] bend=" + result.BendName
+                            + " inherited CustomBendAllowance from parent=" + inheritedParentName
+                            + ": " + parentOverride.Summary());
+                    }
+                    else
+                    {
+                        effectiveAllowance = ResolveUniqueStoredDefaultAllowance(defaults);
+                    }
+                }
+
+                result.IsOverride = !effectiveUseDefault;
+                result.EffectiveAllowance = effectiveAllowance;
                 result.EffectiveBendSetting = result.EffectiveAllowance == null
                     ? "Khong xac dinh" : result.EffectiveAllowance.Summary();
 
@@ -884,9 +943,9 @@ namespace ADDIN.Commands
                     return result;
                 }
 
-                result.IsOverride = !useDefault;
-                result.BendSetting = useDefault ? "Default Sheet-Metal" : result.EffectiveBendSetting;
-                if (!useDefault && bendAllowance != null && bendAllowance.HasBendTableFile())
+                result.IsOverride = !effectiveUseDefault;
+                result.BendSetting = effectiveUseDefault ? "Default Sheet-Metal" : result.EffectiveBendSetting;
+                if (!effectiveUseDefault && bendAllowance != null && bendAllowance.HasBendTableFile())
                     result.OverrideBendTablePath = bendAllowance.GetBendTableFilePath();
 
                 // Alpolic retains its existing .8 table check and inverse skip.
@@ -900,18 +959,18 @@ namespace ADDIN.Commands
                     return result;
                 }
 
-                bool grooveRadius = IsGrooveRadius(result.RadiusMm);
-                if (!grooveRadius && Math.Abs(result.RadiusMm - 0.1) > 0.03)
+                CaptureIntendedGrooveLevel(model, feature, result, grooveAssignments);
+                bool grooveBend = IsGrooveBend(result);
+                if (!grooveBend && Math.Abs(result.RadiusMm - 0.1) > 0.03)
                 {
                     result.Status = "NG";
-                    result.Note = "Canh be thuong phai R=0.1mm; canh bao phai R=0.2mm (Hien tai R="
+                    result.Note = "Cạnh chấn thường yêu cầu R0.1 (R hiện tại="
                         + result.RadiusMm.ToString("0.###") + "mm).";
                     return result;
                 }
-                result.BendTableGroup = grooveRadius ? "溝加工" : materialCheck == null ? "" : materialCheck.MaterialGroup;
                 result.Status = "OK";
-                result.Note = grooveRadius
-                    ? "R=0.2mm: cho doi chieu he so thuc te voi muc bao da chi dinh."
+                result.Note = grooveBend
+                    ? "Đối chiếu hệ số thực tế với mức bào đã gán."
                     : "R=0.1mm: cho doi chieu he so thuc te voi database theo vat lieu.";
                 return result;
             }
@@ -1517,14 +1576,16 @@ namespace ADDIN.Commands
                 .ToUpperInvariant();
         }
 
-        private static List<Feature> CollectFeatures(ModelDoc2 model)
+        private static List<Feature> CollectFeatures(
+            ModelDoc2 model,
+            Dictionary<int, Feature> parentByChildId = null)
         {
             List<Feature> result = new List<Feature>();
             HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             Feature feature = model.FirstFeature() as Feature;
             while (feature != null)
             {
-                AddFeatureAndChildren(feature, result, seen, 0);
+                AddFeatureAndChildren(feature, null, result, seen, parentByChildId, 0);
                 feature = feature.GetNextFeature() as Feature;
             }
 
@@ -1533,12 +1594,21 @@ namespace ADDIN.Commands
 
         private static void AddFeatureAndChildren(
             Feature feature,
+            Feature parentFeature,
             List<Feature> result,
             HashSet<string> seen,
+            Dictionary<int, Feature> parentByChildId,
             int depth)
         {
             if (feature == null || depth > 12)
                 return;
+
+            if (parentFeature != null && parentByChildId != null)
+            {
+                int childId = SafeFeatureId(feature);
+                if (childId > 0 && !parentByChildId.ContainsKey(childId))
+                    parentByChildId[childId] = parentFeature;
+            }
 
             string key = SafeFeatureType(feature) + "|" + SafeFeatureName(feature);
             if (!seen.Add(key))
@@ -1552,9 +1622,221 @@ namespace ADDIN.Commands
                 Feature nextChild = null;
                 try { nextChild = child.GetNextSubFeature() as Feature; } catch { }
 
-                AddFeatureAndChildren(child, result, seen, depth + 1);
+                AddFeatureAndChildren(child, feature, result, seen, parentByChildId, depth + 1);
                 child = nextChild;
             }
+        }
+
+        private static int SafeFeatureId(Feature feature)
+        {
+            if (feature == null)
+                return 0;
+
+            try { return feature.GetID(); }
+            catch { return 0; }
+        }
+
+        private static bool IsSuppressedInCurrentConfiguration(Feature feature)
+        {
+            if (feature == null)
+                return true;
+
+            try
+            {
+                object states = feature.IsSuppressed2(
+                    (int)swInConfigurationOpts_e.swThisConfiguration,
+                    null);
+                if (states is bool)
+                    return (bool)states;
+
+                Array values = states as Array;
+                if (values != null && values.Length > 0)
+                    return Convert.ToBoolean(values.GetValue(values.GetLowerBound(0)));
+            }
+            catch
+            {
+            }
+
+            return IsFeatureSuppressed(feature);
+        }
+
+        private static bool IsFeatureOrAncestorSuppressed(
+            Feature feature,
+            Dictionary<int, Feature> parentByChildId)
+        {
+            if (IsSuppressedInCurrentConfiguration(feature))
+                return true;
+
+            if (parentByChildId == null)
+                return false;
+
+            HashSet<int> visited = new HashSet<int>();
+            int currentId = SafeFeatureId(feature);
+            int depth = 0;
+            while (currentId > 0 && visited.Add(currentId) && depth++ < 12)
+            {
+                Feature parent;
+                if (!parentByChildId.TryGetValue(currentId, out parent) || parent == null)
+                    break;
+
+                if (IsSuppressedInCurrentConfiguration(parent))
+                    return true;
+
+                currentId = SafeFeatureId(parent);
+            }
+
+            return false;
+        }
+
+        private static bool HasAncestorFeatureType(
+            Feature feature,
+            Dictionary<int, Feature> parentByChildId,
+            string ancestorType)
+        {
+            if (feature == null || parentByChildId == null || string.IsNullOrWhiteSpace(ancestorType))
+                return false;
+
+            HashSet<int> visited = new HashSet<int>();
+            int currentId = SafeFeatureId(feature);
+            int depth = 0;
+            while (currentId > 0 && visited.Add(currentId) && depth++ < 12)
+            {
+                Feature parent;
+                if (!parentByChildId.TryGetValue(currentId, out parent) || parent == null)
+                    break;
+
+                if (string.Equals(SafeFeatureType(parent), ancestorType, StringComparison.OrdinalIgnoreCase))
+                    return true;
+
+                currentId = SafeFeatureId(parent);
+            }
+
+            return false;
+        }
+
+        private static bool HasActiveOneBendChild(Feature feature, int depth)
+        {
+            if (feature == null || depth >= 12)
+                return false;
+
+            Feature child = null;
+            try { child = feature.GetFirstSubFeature() as Feature; } catch { }
+            while (child != null)
+            {
+                if (!IsSuppressedInCurrentConfiguration(child))
+                {
+                    string childType = SafeFeatureType(child);
+                    if (string.Equals(childType, "OneBend", StringComparison.OrdinalIgnoreCase)
+                        || HasActiveOneBendChild(child, depth + 1))
+                        return true;
+                }
+
+                Feature nextChild = null;
+                try { nextChild = child.GetNextSubFeature() as Feature; } catch { }
+                child = nextChild;
+            }
+
+            return false;
+        }
+
+        private static bool TryReadParentBendOverride(
+            Feature bendFeature,
+            Dictionary<int, Feature> parentByChildId,
+            out BendAllowanceInfo parentAllowance,
+            out string parentFeatureName)
+        {
+            parentAllowance = null;
+            parentFeatureName = "";
+            if (bendFeature == null || parentByChildId == null)
+                return false;
+
+            HashSet<int> visited = new HashSet<int>();
+            int currentId = SafeFeatureId(bendFeature);
+            int depth = 0;
+            while (currentId > 0 && visited.Add(currentId) && depth++ < 12)
+            {
+                Feature parent;
+                if (!parentByChildId.TryGetValue(currentId, out parent) || parent == null)
+                    break;
+
+                if (IsBendFeatureType(SafeFeatureType(parent)))
+                {
+                    bool parentUseDefault;
+                    BendAllowanceInfo candidate;
+                    if (TryReadFeatureBendAllowance(parent, out parentUseDefault, out candidate)
+                        && !parentUseDefault
+                        && candidate != null)
+                    {
+                        parentAllowance = candidate;
+                        parentFeatureName = SafeFeatureName(parent);
+                        return true;
+                    }
+                }
+
+                currentId = SafeFeatureId(parent);
+            }
+
+            return false;
+        }
+
+        private static bool TryReadFeatureBendAllowance(
+            Feature feature,
+            out bool useDefault,
+            out BendAllowanceInfo allowance)
+        {
+            useDefault = true;
+            allowance = null;
+            if (feature == null)
+                return false;
+
+            object defObj = null;
+            try { defObj = feature.GetDefinition(); } catch { }
+            if (defObj == null)
+                return false;
+
+            bool defaultRead = false;
+            object customAllowanceObj = null;
+
+            IEdgeFlangeFeatureData edgeFlange = defObj as IEdgeFlangeFeatureData;
+            if (edgeFlange != null)
+            {
+                try { useDefault = edgeFlange.UseDefaultBendAllowance; defaultRead = true; } catch { }
+                try { customAllowanceObj = edgeFlange.GetCustomBendAllowance(); } catch { }
+            }
+            else
+            {
+                IOneBendFeatureData oneBend = defObj as IOneBendFeatureData;
+                if (oneBend != null)
+                {
+                    try { useDefault = oneBend.UseDefaultBendAllowance; defaultRead = true; } catch { }
+                    try { customAllowanceObj = oneBend.GetCustomBendAllowance(); } catch { }
+                }
+                else
+                {
+                    ISketchedBendFeatureData sketchBend = defObj as ISketchedBendFeatureData;
+                    if (sketchBend != null)
+                    {
+                        try { useDefault = sketchBend.UseDefaultBendAllowance; defaultRead = true; } catch { }
+                        try { customAllowanceObj = sketchBend.GetCustomBendAllowance(); } catch { }
+                    }
+                    else
+                    {
+                        try
+                        {
+                            dynamic dynamicData = defObj;
+                            try { useDefault = Convert.ToBoolean(dynamicData.UseDefaultBendAllowance); defaultRead = true; } catch { }
+                            try { customAllowanceObj = dynamicData.GetCustomBendAllowance(); } catch { }
+                        }
+                        catch { }
+                    }
+                }
+            }
+
+            if (!defaultRead)
+                return false;
+
+            allowance = BendAllowanceInfo.Capture(customAllowanceObj);
+            return true;
         }
 
         private static string JoinDefaultSummaries(List<BendAllowanceInfo> defaults)

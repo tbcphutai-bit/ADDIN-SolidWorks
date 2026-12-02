@@ -55,23 +55,18 @@ namespace ADDIN.Commands
                     return;
                 }
 
-                double viewW;
-                double viewH;
-                if (!TryGetViewSize(view, out viewW, out viewH) || viewW <= 0 || viewH <= 0)
+                if (!TryGetSheetSize(drawing, out double sheetW, out double sheetH) ||
+                    !FitViewScaleByAspectRule(model, view, sheetW, sheetH))
                 {
-                    MessageBox.Show("Kich thuoc view khong hop le.", "Fix ti le", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    MessageBox.Show("Kich thuoc view hoac kho giay khong hop le.", "Fix ti le",
+                        MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return;
                 }
 
-                double aspect = viewW / viewH;
-                Debug.WriteLine("View name = " + view.Name);
-                Debug.WriteLine("Initial aspect = " + aspect);
-                Debug.WriteLine("Initial scale = " + view.ScaleDecimal);
-
-                if (aspect > 5.0)
-                    FitLongView(model, drawing, view);
-                else
-                    FitShortView(model, drawing, view);
+                SetViewOutlineCenter(view, sheetW / 2.0, sheetH / 2.0);
+                model.ClearSelection2(true);
+                model.ForceRebuild3(false);
+                model.GraphicsRedraw2();
 
                 Debug.WriteLine("FitSelectedViewByAspectRule END");
             }
@@ -82,76 +77,23 @@ namespace ADDIN.Commands
             }
         }
 
-        private void FitLongView(ModelDoc2 model, DrawingDoc drawing, SolidWorks.Interop.sldworks.View view)
+        internal static bool FitViewScaleByAspectRule(ModelDoc2 model, SolidWorks.Interop.sldworks.View view,
+            double sheetW, double sheetH)
         {
-            double sheetW;
-            double sheetH;
-            if (!TryGetSheetSize(drawing, out sheetW, out sheetH))
-                return;
+            if (sheetW <= 0 || sheetH <= 0 ||
+                !TryGetViewSize(view, out double viewW, out double viewH) || viewW <= 0 || viewH <= 0)
+                return false;
 
-            double viewW;
-            double viewH;
-            if (!TryGetViewSize(view, out viewW, out viewH))
-                return;
-
-            double aspect = viewW / viewH;
-            if (aspect <= 5.0)
-            {
-                MessageBox.Show("Case nay dang chi xu ly cho aspect > 5.", "Fix ti le", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
-            }
-
-            double targetViewWidth = 0.7 * sheetW;
-            double newScale = view.ScaleDecimal * (targetViewWidth / viewW);
-            SetViewScale(view, newScale);
-            model.GraphicsRedraw2();
-
-            if (!TryGetViewSize(view, out viewW, out viewH))
-                return;
-
-            SetViewOutlineCenter(view, sheetW / 2.0, sheetH / 2.0);
-            model.ClearSelection2(true);
-            model.ForceRebuild3(false);
-            model.GraphicsRedraw2();
+            double maxViewWidth = (viewW / viewH > 5.0 ? .7 : .8) * sheetW;
+            double factor = Math.Min(maxViewWidth / viewW, sheetH / (2.3 * viewH));
+            double scale = view.ScaleDecimal * factor;
+            if (scale <= 0 || double.IsNaN(scale) || double.IsInfinity(scale)) return false;
+            SetViewScale(view, scale);
+            model.EditRebuild3();
+            return true;
         }
 
-        private void FitShortView(ModelDoc2 model, DrawingDoc drawing, SolidWorks.Interop.sldworks.View view)
-        {
-            double sheetW;
-            double sheetH;
-            if (!TryGetSheetSize(drawing, out sheetW, out sheetH))
-                return;
-
-            double viewW;
-            double viewH;
-            if (!TryGetViewSize(view, out viewW, out viewH))
-                return;
-
-            double aspect = viewW / viewH;
-            if (aspect > 5.0)
-            {
-                MessageBox.Show("Case nay chi xu ly cho aspect <= 5.", "Fix ti le", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
-            }
-
-            double maxViewHeight = sheetH / 2.3;
-            double maxViewWidth = 0.8 * sheetW;
-            double scaleFactor = Math.Min(maxViewHeight / viewH, maxViewWidth / viewW);
-            double newScale = view.ScaleDecimal * scaleFactor;
-
-            SetViewScale(view, newScale);
-            model.GraphicsRedraw2();
-
-            if (!TryGetViewSize(view, out viewW, out viewH))
-                return;
-
-            SetViewOutlineCenter(view, sheetW / 2.0, sheetH / 2.0);
-            model.ClearSelection2(true);
-            model.ForceRebuild3(false);
-            model.GraphicsRedraw2();
-        }
-
-        private void SetViewScale(SolidWorks.Interop.sldworks.View view, double scale)
+        private static void SetViewScale(SolidWorks.Interop.sldworks.View view, double scale)
         {
             double numerator;
             double denominator;
@@ -162,7 +104,7 @@ namespace ADDIN.Commands
             view.ScaleDecimal = numerator / denominator;
         }
 
-        private void NormalizeScaleToIntegerRatio(double scale, out double numerator, out double denominator)
+        private static void NormalizeScaleToIntegerRatio(double scale, out double numerator, out double denominator)
         {
             numerator = 1.0;
             denominator = 1.0;
@@ -216,7 +158,7 @@ namespace ADDIN.Commands
             return sheetW > 0 && sheetH > 0;
         }
 
-        private bool TryGetViewSize(SolidWorks.Interop.sldworks.View view, out double width, out double height)
+        private static bool TryGetViewSize(SolidWorks.Interop.sldworks.View view, out double width, out double height)
         {
             width = 0;
             height = 0;
@@ -230,7 +172,7 @@ namespace ADDIN.Commands
             return true;
         }
 
-        private double[] ToDoubleArray(object value, int minLength)
+        private static double[] ToDoubleArray(object value, int minLength)
         {
             double[] doubleArray = value as double[];
             if (doubleArray != null && doubleArray.Length >= minLength)

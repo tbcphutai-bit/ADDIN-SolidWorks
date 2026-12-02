@@ -56,7 +56,7 @@ namespace ADDIN
             Act(btnDeleteText, ModernButtonKind.Subtle, TaiIcon.Trash, "", ModernButtonTone.Danger);
             Command(dimvang, TaiIcon.Eraser, "Xóa DIM vàng", "DIM, Balloon, Text", ModernButtonTone.Danger);
             Command(btnDimMatCat, TaiIcon.DimSection, "DIM mặt cắt", "Chọn cạnh trước");
-            Command(btnSplineToArcs, TaiIcon.ArcRadius, "Spline → cung R", "Chọn spline trước");
+            Command(btnSplineToArcs, TaiIcon.ArcRadius, "Spline → cung R", "Nhập thông số");
             Command(btnDimKegaki, TaiIcon.DimScribe, "DIM Kegaki", "Chọn View trước");
             Command(btnDimKichThuocLo, TaiIcon.DimHole, "DIM lỗ", "Chọn View trước");
             Command(btnFixScale, TaiIcon.FitView, "Fix tỉ lệ View", "Chọn View trước");
@@ -79,6 +79,7 @@ namespace ADDIN
             Act(btnDeleteMakeHoleSize, ModernButtonKind.Danger, TaiIcon.None, null);
             Act(btnManageHoleTypes, ModernButtonKind.Standard, TaiIcon.More, "");
             Act(btnChangeHoleName, ModernButtonKind.Standard, TaiIcon.Tag, "Change name hole");
+            Act(btnNameStud, ModernButtonKind.Standard, TaiIcon.Tag, "Đặt tên スタッド");
             Act(btnMarkFeature, ModernButtonKind.Warning, TaiIcon.Mark, "MARK (khắc dấu)");
             Act(btnShowMarks, ModernButtonKind.Standard, TaiIcon.None, "Xem MARK");
             if (lstMarkInfo != null) { lstMarkInfo.Font = TaiTheme.Small; TaiInputFrame.Attach(lstMarkInfo); }
@@ -263,8 +264,10 @@ namespace ADDIN
             cboHoleType.SetBounds(margin, next + 26, Math.Max(100, width - 38), 30);
             btnManageHoleTypes.SetBounds(margin + width - 32, next + 26, 32, 30);
             btnChangeHoleName.SetBounds(margin, next + 64, width, 36);
-            int markRow = LayoutMarkFeatureControls(margin, next + 108, width);
-            if (!makeHoleActionsOnly) grpMakeHoleOptions.Location = new Point(margin, next + 116 + markRow);
+            btnNameStud?.SetBounds(margin, next + 108, width, 36);
+            int markTop = next + (btnNameStud == null ? 108 : 152);
+            int markRow = LayoutMarkFeatureControls(margin, markTop, width);
+            if (!makeHoleActionsOnly) grpMakeHoleOptions.Location = new Point(margin, markTop + markRow + 8);
 
             // The tile of the command whose PropertyManager is open stays lit.
             ModernButton make = btnMakeHole as ModernButton, repair = btnRepairHole as ModernButton;
