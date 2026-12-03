@@ -339,6 +339,7 @@ namespace ADDIN.Commands
                 profile.LegacyRecoveryMs = recoveryWatch.ElapsedMilliseconds;
                 Stopwatch farWatch = Stopwatch.StartNew();
                 stacks = BuildFarMisalignmentStacks(holes, primaryStacks, stacks, spatialIndex);
+                var slotRowReviews = RecoverRoundSlotRows(holes, stacks);
                 farWatch.Stop();
                 profile.FarRecoveryMs = farWatch.ElapsedMilliseconds;
                 LogStackCoverage(holes, stacks);
@@ -365,7 +366,7 @@ namespace ADDIN.Commands
                 if (!string.Equals(inputState, CaptureModelState(model), StringComparison.Ordinal))
                     throw new InvalidOperationException("Model đã thay đổi trong lúc kiểm tra. Hãy chạy lại.");
                 Stopwatch reportWatch = Stopwatch.StartNew();
-                lastReport = BuildReport(model.GetTitle(), SafeConfigurationName(model), holes, results, patternIssues, 0);
+                lastReport = BuildReport(model.GetTitle(), SafeConfigurationName(model), holes, results, patternIssues, 0, slotRowReviews);
                 lastReport.ConnectionCoverage = BuildConnectionCoverage(holes, results);
                 // CG2: broad-phase component screening only. Never changes production NG.
                 // AABB overlap is not proof of solid contact or a missing hole.
@@ -2518,6 +2519,7 @@ namespace ADDIN.Commands
                 && referenceCandidates.Any(item => !stack.FarActualHoles.Contains(item)))
                 referenceCandidates = referenceCandidates.Where(
                     item => !stack.FarActualHoles.Contains(item));
+            if (stack.OutsideSlotM.HasValue) referenceCandidates = referenceCandidates.Take(1);
             HoleAxis reference = referenceCandidates.First();
             double bestScore = double.MaxValue;
             foreach (HoleAxis candidate in referenceCandidates)
@@ -2543,7 +2545,9 @@ namespace ADDIN.Commands
                 double angle = AxisAngleDeg(reference.Direction, item.Direction);
                 result.MaxOffsetM = Math.Max(result.MaxOffsetM, offset);
                 result.MaxAngleDeg = Math.Max(result.MaxAngleDeg, angle);
-                bool positionNg = offset > PositionToleranceM;
+                bool positionNg = stack.OutsideSlotM.HasValue
+                    ? !ReferenceEquals(reference, item) && stack.OutsideSlotM.Value > PositionToleranceM
+                    : offset > PositionToleranceM;
                 bool angleNg = !containsRecoveredDeformed && angle > AngleToleranceDeg;
                 if (positionNg || angleNg)
                     result.Outliers.Add(item);
@@ -4789,7 +4793,10 @@ namespace ADDIN.Commands
                     {
                         Local = local,
                         Center = center,
-                        Normal = normal
+                        Normal = normal,
+                        Profile = local.Profile == null ? null : new OpeningProfile(
+                            owner.TransformPoint(local.Profile.First, transform),
+                            owner.TransformPoint(local.Profile.Last, transform), local.Profile.Radius)
                     });
                     candidateCount++;
                     if (VerboseHoleDebug)
@@ -4877,6 +4884,10 @@ namespace ADDIN.Commands
                         IsRecoveredDuplicateOfKnownHole(productionHole, item));
                     if (duplicate != null)
                     {
+                        if (productionHole.Profile != null && duplicate.Profile == null
+                            && duplicate.IsSlot == productionHole.Profile.IsSlot
+                            && TransverseCenterDistance(productionHole, duplicate) <= PositionToleranceM)
+                            duplicate.Profile = productionHole.Profile;
                         duplicateSkipped++;
                         LogInjection(recovered, "DUPLICATE", "ANALYTIC_PRIORITY:"
                             + GetHoleSourceName(duplicate));
@@ -4940,6 +4951,7 @@ namespace ADDIN.Commands
                     MinProjection = minProjection,
                     MaxProjection = maxProjection,
                     RadiusM = recovered.ApproximateDiameterM * 0.5,
+                    Profile = recovered.Profile,
                     SourceFaceCount = 2,
                     SweepRad = Math.PI * 2.0
                 };
@@ -5455,6 +5467,7 @@ namespace ADDIN.Commands
                     segments.Add(new DeformedEdgeSegment
                     {
                         Edge = edge,
+                        Curve = curve,
                         Samples = sampleCache,
                         UStart = u0,
                         UEnd = u1,
@@ -5686,6 +5699,7 @@ namespace ADDIN.Commands
                     PlanarityErrorM = planarity,
                     BoundingMaximumM = span,
                     SampleCount = samples.Count,
+                    Profile = status == "LOOP_PAIRED" && normalReliable ? ReadExactOpening(cheap.Segments) : null,
                     Status = status,
                     Confidence = confidence
                 };
@@ -5783,6 +5797,7 @@ namespace ADDIN.Commands
                         PlanarityErrorM = Math.Max(a.Local.PlanarityErrorM, b.Local.PlanarityErrorM),
                         Confidence = ambiguous ? "LOW" : CombineConfidence(a.Local.Confidence, b.Local.Confidence),
                         IsAmbiguous = ambiguous,
+                        Profile = ambiguous ? null : MatchOpeningMouths(a.Profile, b.Profile, recoveredDirection),
                         LoopIdA = a.Local.LoopId,
                         LoopIdB = b.Local.LoopId
                     });
@@ -6097,6 +6112,7 @@ namespace ADDIN.Commands
         private sealed class DeformedEdgeSegment
         {
             public Edge Edge;
+            public Curve Curve;
             public CheckHolePointCache Samples;
             public double UStart;
             public double UEnd;
@@ -6106,6 +6122,7 @@ namespace ADDIN.Commands
         private sealed class DeformedLoopCandidate
         {
             public int LoopId;
+            public OpeningProfile Profile;
             public double[] Center;
             public double[] Normal;
             public bool SupportingNormalReliable;
@@ -6121,12 +6138,14 @@ namespace ADDIN.Commands
         private sealed class DeformedWorldCandidate
         {
             public DeformedLoopCandidate Local;
+            public OpeningProfile Profile;
             public double[] Center;
             public double[] Normal;
         }
 
         private sealed class DeformedRecoveredHole
         {
+            public OpeningProfile Profile;
             public string ComponentOccurrence;
             public string ComponentPath;
             public string BodyName;
@@ -6172,6 +6191,7 @@ namespace ADDIN.Commands
 
         private sealed class HoleAxis
         {
+            public OpeningProfile Profile;
             public string ComponentOccurrence;
             public string ComponentPath;
             public string BodyName;
@@ -6209,6 +6229,7 @@ namespace ADDIN.Commands
                     RadiusM = RadiusM,
                     SourceFaceCount = SourceFaceCount,
                     SweepRad = SweepRad,
+                    Profile = Profile,
                     IsSlotEnd = IsSlotEnd,
                     IsSlot = IsSlot,
                     IsCurvedBoundaryFallback = IsCurvedBoundaryFallback
@@ -6219,6 +6240,7 @@ namespace ADDIN.Commands
         private sealed class HoleStack
         {
             public readonly List<HoleAxis> Holes = new List<HoleAxis>();
+            public double? OutsideSlotM;
             public HoleMatchSource MatchSource = HoleMatchSource.Normal;
             public readonly HashSet<HoleAxis> FarActualHoles = new HashSet<HoleAxis>();
             public readonly List<FarMatchCandidate> FarMatches = new List<FarMatchCandidate>();

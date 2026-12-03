@@ -14,6 +14,7 @@ namespace ADDIN
         private Control checkHoleModeChoice;
         private Control checkHoleReportBeforeChoice;
         private CheckStudResultsView studResults;
+        private ModelDoc2 studResultsModel;
 
         private void btnCheckAssemblyHole_Click(object sender, EventArgs e)
         {
@@ -80,6 +81,7 @@ namespace ADDIN
             if (stud) RunStudInspection();
             else
             {
+                ClearStudInspectionSketch();
                 if (previous is CheckHoleResultsForm && !previous.IsDisposed) ShowCheckHoleResultsView(previous);
                 RunCheckAssemblyHole();
             }
@@ -122,7 +124,20 @@ namespace ADDIN
                     if (solidWorksClosing || resultView.IsDisposed || resultView.CancelRequested || !Equals(swApp.ActiveDoc, model))
                         throw new OperationCanceledException();
                 });
-                if (resultView.IsDisposed) return;
+                if (resultView.IsDisposed || solidWorksClosing || resultView.CancelRequested || !Equals(swApp.ActiveDoc, model))
+                    throw new OperationCanceledException();
+                string sketchNotice = null;
+                try
+                {
+                    if (report.Issues.Any(issue => issue.SlotCenter != null) || !model.IsOpenedReadOnly())
+                        new CheckAssemblyHole(swApp).ReplaceStudSketch(model, report.Issues);
+                }
+                catch (Exception ex)
+                {
+                    Debug.WriteLine("[CHECK STUD] Không vẽ được sketch: " + ex);
+                    sketchNotice = "Chưa vẽ được line đỏ. " + ex.Message;
+                }
+                studResultsModel = model;
                 int stamp = model.GetUpdateStamp();
                 resultView.SetResult(report, issue => RunAddinCommand("Xem vị trí スタッド", () =>
                 {
@@ -137,8 +152,8 @@ namespace ADDIN
                         var math = swApp.GetMathUtility() as MathUtility;
                         var orientation = view?.Orientation3;
                         if (math == null || orientation == null) return;
-                        var positions = issue.ProjectedLayoutPoint == null ? new[] { issue.Center }
-                            : new[] { issue.Center, issue.ProjectedLayoutPoint };
+                        var positions = issue.SlotCenter != null ? new[] { issue.StudTip, issue.SlotCenter }
+                            : issue.ProjectedLayoutPoint == null ? new[] { issue.Center } : new[] { issue.Center, issue.ProjectedLayoutPoint };
                         var projected = positions.Select(position =>
                         {
                             var point = math.CreatePoint(position) as MathPoint;
@@ -154,7 +169,7 @@ namespace ADDIN
                     {
                         resultView.SetNotice("Không định vị được vị trí. Hãy kiểm tra lại Assembly.");
                     }
-                }));
+                }), sketchNotice);
             }
             catch (OperationCanceledException)
             {
@@ -193,10 +208,26 @@ namespace ADDIN
 
         private void CloseStudResults()
         {
+            studResultsModel = null;
             if (studResults == null) return;
             if (ReferenceEquals(checkHoleResultsView, studResults)) checkHoleResultsView = null;
             studResults.Dispose();
             studResults = null;
+        }
+
+        private void ClearStudInspectionSketch()
+        {
+            if (studResultsModel == null || solidWorksClosing) return;
+            try
+            {
+                if (Equals(swApp?.ActiveDoc, studResultsModel) && GetStudEditModeNotice(studResultsModel) == null)
+                    new CheckAssemblyHole(swApp).ClearStudSketch(studResultsModel);
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("[CHECK STUD] Không dọn được sketch: " + ex);
+                studResults?.SetNotice(ex.Message);
+            }
         }
 
         private void ResetCheckHoleModes()

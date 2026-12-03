@@ -26,6 +26,8 @@ namespace ADDIN.Commands
         public bool OrientFromReferenceSide { get; set; }
         public double ViewRadiusM { get; set; }
         public bool CanMark { get; set; }
+        internal bool ReviewSlotPair { get; set; }
+        internal bool IsReview => ReviewSlotPair || MissingIntent?.Verdict == MissingHoleVerdict.REVIEW_REQUIRED;
         public int? MarkNumber { get; set; }
         public double? DiameterMm { get { return MissingIntent?.Evidence.DiameterMm; } }
         public string PositionMm { get { return MissingIntent?.Evidence.Position.Mm ?? new MissingHolePoint(ActualCenter).Mm; } }
@@ -55,6 +57,7 @@ namespace ADDIN.Commands
         public string IntentPreviewStatus;
         public string IntentRuleNotice;
         public readonly List<CheckHoleReportRow> Rows = new List<CheckHoleReportRow>();
+        internal int ReviewCount => Rows.Count(row => row.IsReview);
 
         public void SetMissingIntent(MissingHoleSnapshot value)
         {
@@ -720,7 +723,7 @@ namespace ADDIN.Commands
             }
 
             int ng = report.Rows.Count(x => x.Status == "NG");
-            int review = report.MissingIntent?.Review ?? 0;
+            int review = report.ReviewCount;
             string previous = FilterKey();
 
             bindingFilter = true;
@@ -759,9 +762,9 @@ namespace ADDIN.Commands
             string selected = FilterKey();
             IEnumerable<CheckHoleReportRow> rows = report.Rows;
             if (string.IsNullOrEmpty(selected) || selected == "Vấn đề")
-                rows = rows.Where(x => x.Status == "NG" || x.MissingIntent?.Verdict == MissingHoleVerdict.REVIEW_REQUIRED);
+                rows = rows.Where(x => x.Status == "NG" || x.IsReview);
             else if (selected == "Lỗ đối ứng") rows = rows.Where(x => x.MissingIntent != null);
-            else if (selected == "Cần xem") rows = rows.Where(x => x.MissingIntent?.Verdict == MissingHoleVerdict.REVIEW_REQUIRED);
+            else if (selected == "Cần xem") rows = rows.Where(x => x.IsReview);
             else if (selected != "Tất cả") rows = rows.Where(x => x.Status == selected);
             var property = sortProperty == null ? null : typeof(CheckHoleReportRow).GetProperty(sortProperty);
             if (property == null) rows = rows.OrderBy(x => CheckHoleUiPolicy.Priority(CheckHoleUiPolicy.Verdict(x)));

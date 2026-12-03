@@ -117,9 +117,9 @@ namespace ADDIN.Commands
             return new LayoutDefinition { Points = points.ToArray(), Normal = normal };
         }
 
-        private void CheckLayouts(List<StudLayout> layouts, List<Occurrence> occurrences, Result result, Action checkpoint)
+        private void CheckLayouts(List<StudLayout> layouts, List<Occurrence> occurrences,
+            Dictionary<Occurrence, List<SlottedFace>> openingCache, Result result, Action checkpoint)
         {
-            var openingCache = new Dictionary<Occurrence, List<SlottedFace>>();
             foreach (var layout in layouts)
             {
                 checkpoint?.Invoke();
@@ -144,17 +144,7 @@ namespace ADDIN.Commands
                     if (target.Name == layout.Owner || !target.Name.StartsWith(scopePrefix, StringComparison.OrdinalIgnoreCase) ||
                         !CanReachLayout(target.Bounds, layout.Normal, rowAxis, plane, stations, maxStationShift)) continue;
                     checkpoint?.Invoke();
-                    if (!openingCache.TryGetValue(target, out var faces))
-                    {
-                        try { faces = ReadSlottedFaces(target, checkpoint); }
-                        catch (COMException ex)
-                        {
-                            Debug.WriteLine("[CHECK STUD LAYOUT] Không đọc được biên rãnh: " + target.Name + " " + ex.Message);
-                            faces = new List<SlottedFace>();
-                            result.Incomplete++;
-                        }
-                        openingCache.Add(target, faces);
-                    }
+                    var faces = GetSlottedFaces(target, openingCache, result, checkpoint);
                     foreach (var face in faces)
                     {
                         double cosine = Dot(face.Normal, layout.Normal);
@@ -210,6 +200,21 @@ namespace ADDIN.Commands
                 min += Math.Min(first, second);
                 max += Math.Max(first, second);
             }
+        }
+
+        private List<SlottedFace> GetSlottedFaces(Occurrence target, Dictionary<Occurrence, List<SlottedFace>> cache,
+            Result result, Action checkpoint)
+        {
+            if (cache.TryGetValue(target, out var faces)) return faces;
+            try { faces = ReadSlottedFaces(target, checkpoint); }
+            catch (COMException ex)
+            {
+                Debug.WriteLine("[CHECK STUD] Không đọc được biên rãnh: " + target.Name + " " + ex.Message);
+                faces = new List<SlottedFace>();
+                result.Incomplete++;
+            }
+            cache.Add(target, faces);
+            return faces;
         }
 
         private List<SlottedFace> ReadSlottedFaces(Occurrence target, Action checkpoint)

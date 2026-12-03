@@ -477,6 +477,7 @@ namespace ADDIN
         private void ClearModelInspectionReport()
         {
             CloseCheckHoleModeChoice();
+            ClearStudInspectionSketch();
             assemblyHoleChecker?.ClearHolePreview();
             if (checkHoleResultsView != null && !checkHoleResultsView.IsDisposed) checkHoleResultsView.Visible = false;
             if (modelInspectionReport != null) { modelInspectionReport.Clear(); modelInspectionReport.Visible = false; }

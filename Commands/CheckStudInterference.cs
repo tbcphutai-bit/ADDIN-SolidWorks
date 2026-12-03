@@ -27,6 +27,8 @@ namespace ADDIN.Commands
             public string Detail;
             public double[] Center;
             public double[] ProjectedLayoutPoint;
+            public double[] StudTip;
+            public double[] SlotCenter;
             public double Radius;
         }
 
@@ -35,6 +37,7 @@ namespace ADDIN.Commands
             public string Name;
             public double[] Start;
             public double[] End;
+            public double[] Tip;
             public double Radius;
         }
 
@@ -69,6 +72,7 @@ namespace ADDIN.Commands
             var layouts = new List<StudLayout>();
             var layoutCache = new Dictionary<(ModelDoc2, string), LayoutDefinition>();
             var studCache = new Dictionary<string, List<Stud>>(StringComparer.OrdinalIgnoreCase);
+            var openingCache = new Dictionary<Occurrence, List<SlottedFace>>();
             var root = (ModelDoc2)assembly;
             CollectLayout(root, root.ConfigurationManager.ActiveConfiguration.Name, null, null, layouts, layoutCache, result);
             foreach (var component in Objects(assembly.GetComponents(false)).OfType<Component2>())
@@ -99,6 +103,8 @@ namespace ADDIN.Commands
                     studs = ReadStuds(source.Component, result, checkpoint);
                     studCache.Add(key, studs);
                 }
+                var placed = new List<Stud>();
+                var collisions = new Dictionary<Occurrence, List<(Stud Shaft, Issue Issue)>>();
                 foreach (var stud in studs)
                 {
                     var start = Transform(stud.Start, source.Placement);
@@ -107,6 +113,9 @@ namespace ADDIN.Commands
                     double[] direction = end.Zip(start, (b, a) => b - a).ToArray();
                     double length = Math.Sqrt(Dot(direction, direction));
                     if (length <= MinLength) { result.Incomplete++; continue; }
+                    var placedStud = new Stud { Start = start, End = end, Radius = stud.Radius,
+                        Tip = stud.Tip == null ? null : Transform(stud.Tip, source.Placement) };
+                    placed.Add(placedStud);
                     for (int i = 0; i < 3; i++) direction[i] /= length;
                     var bounds = Enumerable.Range(0, 3).Select(i => Math.Min(start[i], end[i]) - stud.Radius)
                         .Concat(Enumerable.Range(0, 3).Select(i => Math.Max(start[i], end[i]) + stud.Radius)).ToArray();
@@ -133,10 +142,14 @@ namespace ADDIN.Commands
                             if (overlaps.Length == 0) continue;
                             var box = Doubles(overlaps[0].Body.GetBodyBox(), 6);
                             if (box == null) { result.Incomplete++; continue; }
-                            result.Issues.Add(new Issue { Source = ShortName(source.Component) + " · " + stud.Name,
+                            var issue = new Issue { Source = ShortName(source.Component) + " · " + stud.Name,
                                 Target = ShortName(target.Component), Radius = stud.Radius,
                                 Center = Enumerable.Range(0, 3).Select(i => (box[i] + box[i + 3]) * 0.5).ToArray(),
-                                VolumeMm3 = overlaps.Sum(x => x.Volume) * 1e9 });
+                                VolumeMm3 = overlaps.Sum(x => x.Volume) * 1e9 };
+                            result.Issues.Add(issue);
+                            if (!collisions.TryGetValue(target, out var targetIssues))
+                                collisions.Add(target, targetIssues = new List<(Stud, Issue)>());
+                            targetIssues.Add((placedStud, issue));
                         }
                         catch (System.Runtime.InteropServices.COMException ex)
                         {
@@ -150,8 +163,10 @@ namespace ADDIN.Commands
                         }
                     }
                 }
+                foreach (var target in collisions)
+                    MatchPhysicalStudSlots(placed, target.Value, GetSlottedFaces(target.Key, openingCache, result, checkpoint), checkpoint);
             }
-            CheckLayouts(layouts, occurrences, result, checkpoint);
+            CheckLayouts(layouts, occurrences, openingCache, result, checkpoint);
             return result;
         }
 
@@ -164,12 +179,11 @@ namespace ADDIN.Commands
                 checkpoint?.Invoke();
                 string name = feature.Name ?? string.Empty;
                 bool namedBoss = IsStudName(name) && IsBossExtrusion(feature);
-                string type = namedBoss || knownSeeds.Count == 0 ? null : feature.GetTypeName2();
-                if (!namedBoss && type != "CurvePattern" && type != "LPattern") continue;
+                if (!namedBoss && (knownSeeds.Count == 0 || !IsStudPattern(feature))) continue;
                 var suppressed = feature.IsSuppressed2((int)swInConfigurationOpts_e.swSpecifyConfiguration,
                     new[] { component.ReferencedConfiguration }) as bool[];
                 if (suppressed != null && suppressed.Length > 0 && suppressed[0]) continue;
-                var found = namedBoss ? ReadFeatureShafts(feature, name).ToArray() : ReadPatternShafts(feature, knownSeeds, result);
+                var found = namedBoss ? ReadFeatureShafts(feature, name, findTip: true).ToArray() : ReadPatternShafts(feature, knownSeeds, result);
                 if (namedBoss)
                 {
                     if (found.Length == 0) result.Incomplete++;
@@ -178,7 +192,9 @@ namespace ADDIN.Commands
                 foreach (var stud in found)
                 {
                     // Several topological faces can describe the same trimmed cylindrical shaft.
-                    if (!studs.Any(existing => SameShaft(existing, stud))) studs.Add(stud);
+                    var existing = studs.FirstOrDefault(shaft => SameShaft(shaft, stud));
+                    if (existing == null) studs.Add(stud);
+                    else if (existing.Tip == null) existing.Tip = stud.Tip;
                 }
             }
             return studs;
@@ -188,8 +204,8 @@ namespace ADDIN.Commands
         {
             try
             {
-                if (Objects(feature.GetParents()).OfType<Feature>().Any(parent => knownSeeds.Contains(parent.GetID())))
-                    return ReadFeatureShafts(feature, feature.Name, knownSeeds).ToArray();
+                if (HasStudPatternParent(feature, knownSeeds))
+                    return ReadFeatureShafts(feature, feature.Name, knownSeeds, findTip: true).ToArray();
             }
             catch (System.Runtime.InteropServices.COMException ex)
             {
@@ -215,17 +231,53 @@ namespace ADDIN.Commands
 
         internal static bool HasStudShaft(Feature feature) => ReadFeatureShafts(feature, feature.Name).Any();
 
-        private static IEnumerable<Stud> ReadFeatureShafts(Feature feature, string name, HashSet<int> patternSeeds = null)
+        internal static bool IsStudPattern(Feature feature)
         {
-            var faces = Objects(feature.GetFaces()).OfType<Face2>();
-            if (patternSeeds != null)
+            string type = feature.GetTypeName2();
+            return type == "CurvePattern" || type == "LPattern" || type == "CirPattern" || type == "SketchPattern"
+                || type == "TablePattern" || type == "FillPattern";
+        }
+
+        private static bool HasStudPatternParent(Feature feature, HashSet<int> seeds) =>
+            Objects(feature.GetParents()).OfType<Feature>().Any(parent => seeds.Contains(parent.GetID()));
+
+        private static IEnumerable<Face2> PatternOwnedFaces(Feature feature)
+        {
+            int id = feature.GetID();
+            return Objects(feature.GetFaces()).OfType<Face2>().Where(face => (face.GetFeature() as Feature)?.GetID() == id);
+        }
+
+        internal static bool IsPatternOfStuds(Feature feature, HashSet<int> seeds)
+        {
+            if (!HasStudPatternParent(feature, seeds)) return false;
+            bool foundShaft = false;
+            foreach (var face in PatternOwnedFaces(feature))
             {
-                int id = feature.GetID();
-                // Each generated face can have a different seed in a mixed pattern.
-                faces = faces.Where(face => (face.GetFeature() as Feature)?.GetID() == id &&
-                    face.GetPatternSeedFeature() is Feature seed && patternSeeds.Contains(seed.GetID()));
+                var seed = face.GetPatternSeedFeature() as Feature;
+                if (seed != null && !seeds.Contains(seed.GetID())) return false;
+                if (ReadShaft(face, "") == null) continue;
+                if (seed == null) return false;
+                foundShaft = true;
             }
-            return faces.Select(face => ReadShaft(face, name)).Where(stud => stud != null);
+            return foundShaft;
+        }
+
+        private static IEnumerable<Stud> ReadFeatureShafts(Feature feature, string name, HashSet<int> patternSeeds = null, bool findTip = false)
+        {
+            var faces = patternSeeds == null ? Objects(feature.GetFaces()).OfType<Face2>() :
+                PatternOwnedFaces(feature).Where(face => face.GetPatternSeedFeature() is Feature seed && patternSeeds.Contains(seed.GetID()));
+            foreach (var face in faces)
+            {
+                var shaft = ReadShaft(face, name);
+                if (shaft == null) continue;
+                if (findTip)
+                {
+                    try { shaft.Tip = ReadStudTip(face, shaft); }
+                    catch (System.Runtime.InteropServices.COMException ex)
+                    { System.Diagnostics.Debug.WriteLine("[CHECK STUD] Không đọc được đầu stud: " + ex.Message); }
+                }
+                yield return shaft;
+            }
         }
 
         private static Stud ReadShaft(Face2 face, string name)

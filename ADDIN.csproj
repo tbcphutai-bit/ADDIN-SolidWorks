@@ -324,6 +324,8 @@
     </Compile>
     <Compile Include="Commands\CheckAssemblyHole.cs" />
     <Compile Include="Commands\CheckAssemblyHole.Results.cs" />
+    <Compile Include="Commands\CheckAssemblyHole.RoundSlotRows.cs" />
+    <Compile Include="Commands\CheckHoleRoundSlotRowMatcher.cs" />
     <Compile Include="Commands\CheckAssemblyHole.MissingPattern.cs" />
     <Compile Include="Commands\CheckAssemblyHole.SkippedPattern.cs" />
     <Compile Include="UI\AutoFrameJointTaskPaneLauncher.cs">
@@ -336,6 +338,7 @@
     <Compile Include="Commands\AutoFrameJoint\AutoFrameJointGhostPreview.cs" />
     <Compile Include="Commands\AutoFrameJoint\AutoFrameJointLayerSolver.cs" />
     <Compile Include="Commands\AutoFrameJoint\AutoFrameJointLayerSolver.UnequalStepped.cs" />
+    <Compile Include="Commands\AutoFrameJoint\AutoFrameJointLayerSolver.OneWayLinks.cs" />
     <Compile Include="Commands\AutoFrameJoint\AutoFrameJointGhostSessionManager.cs" />
     <Compile Include="UI\CircleFaceTubeLayoutTaskPaneLauncher.cs">
       <SubType>UserControl</SubType>
@@ -399,6 +402,7 @@
     <Compile Include="Commands\CheckHoleResultsForm.cs" />
     <Compile Include="Commands\CheckStudInterference.cs" />
     <Compile Include="Commands\CheckStudInterference.Layout.cs" />
+    <Compile Include="Commands\CheckStudInterference.SlotLinks.cs" />
     <Compile Include="Commands\NameStudFeatureCommand.cs" />
     <Compile Include="Commands\CheckStudResultsView.cs">
       <SubType>UserControl</SubType>

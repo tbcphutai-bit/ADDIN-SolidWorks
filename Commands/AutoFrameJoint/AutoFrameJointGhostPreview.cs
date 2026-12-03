@@ -2937,6 +2937,27 @@ namespace ADDIN.Commands.AutoFrameJoint
                 try
                 {
                     var result=SolveBodies(sw, assembly, a, b, pfa, pfb, pa, pb, ta, tb, orientation, equalLengthCoverChoice);
+                    if (result.Plan.RuleId == AfjMeasuredContactRules.RuleId &&
+                        result.Plan.A.Operations.Concat(result.Plan.B.Operations)
+                            .SelectMany(operation => operation.Tools)
+                            .Any(tool => tool.SheetSlice != null && tool.SheetSlice.MeasuredUnequalWidthButtClosure))
+                    {
+                        try
+                        {
+                            // The miter and its closing slice both need stable seam references
+                            // when the two members slide relative to each other.
+                            var layered = AutoFrameJointLayerSolver.Solve(sw, assembly, ca, cb, equalLengthCoverChoice);
+                            if (layered.CoverA == result.CoverA)
+                            {
+                                Trace.WriteLine("[AFJ-LAYER] ORTHOGONAL_UNEQUAL_WIDTH_SEAM_LINKS");
+                                result = layered;
+                            }
+                        }
+                        catch (InvalidOperationException error) when (error.Message.StartsWith("UNVERIFIED_RULE", StringComparison.Ordinal))
+                        {
+                            Trace.WriteLine("[AFJ-LAYER] Unequal-width seam links unavailable: " + error.Message);
+                        }
+                    }
                     timing.Mark("SolveBodies_END");
                     return result;
                 }

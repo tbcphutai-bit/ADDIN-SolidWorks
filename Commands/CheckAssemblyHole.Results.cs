@@ -78,7 +78,7 @@ namespace ADDIN.Commands
         {
             var previous = preserveViewed ? reviewedEvidenceIds.ToArray() : Array.Empty<int>();
             ResetReviewRegions();
-            var rows = lastReport.Rows.Where(r => CheckHoleUiPolicy.Verdict(r) == CheckHoleUiVerdict.Review).ToArray();
+            var rows = lastReport.Rows.Where(r => r.MissingIntent?.Verdict == MissingHoleVerdict.REVIEW_REQUIRED).ToArray();
             if (rows.Length != 0)
             {
                 reviewBox = ToDoubleArray((reportModel as AssemblyDoc)?.GetBox(0));
@@ -561,7 +561,7 @@ namespace ADDIN.Commands
         }
 
         private CheckHoleReport BuildReport(string title, string configuration, List<HoleAxis> holes,
-            List<HoleStackResult> results, List<PatternIssue> patterns, double engineSeconds)
+            List<HoleStackResult> results, List<PatternIssue> patterns, double engineSeconds, HashSet<HoleAxis> slotRowReviews)
         {
             markerRows.Clear();
             var report = new CheckHoleReport { AssemblyTitle = title, Configuration = configuration,
@@ -579,9 +579,13 @@ namespace ADDIN.Commands
                     double offset = TransverseCenterDistance(result.Reference, hole);
                     double angle = AxisAngleDeg(result.Reference.Direction, hole.Direction);
                     string reason = ng ? (offset > PositionToleranceM ? "Lệch tâm vượt dung sai" : "Lệch góc vượt dung sai") : "Trong dung sai đã đánh giá";
-                    if (deformed) reason += "; góc trong cụm có lỗ biến dạng chưa được kết luận";
+                    bool recoveredSlotRow = result.Stack.OutsideSlotM.HasValue;
+                    if (recoveredSlotRow)
+                        reason = ng ? "Vượt biên slot " + FormatMm(result.Stack.OutsideSlotM.Value) + " mm · Ghép theo hàng"
+                            : "Lỗ tròn nằm trong biên slot · Ghép theo hàng";
+                    else if (deformed) reason += "; góc trong cụm có lỗ biến dạng chưa được kết luận";
                     var row = new CheckHoleReportRow { Id = report.Rows.Count, Status = ng ? "NG" : "OK",
-                        Kind = hole.IsSlot ? "SLOT" : hole.Source == HoleSource.RecoveredDeformed ? "Biến dạng" : "Tròn",
+                        Kind = recoveredSlotRow ? "Tròn–Slot" : hole.IsSlot ? "SLOT" : hole.Source == HoleSource.RecoveredDeformed ? "Biến dạng" : "Tròn",
                         ReferenceComponent = result.Reference.ComponentOccurrence, ActualComponent = hole.ComponentOccurrence,
                         OffsetMm = offset * 1000.0, AngleDeg = deformed ? (double?)null : angle, Reason = reason,
                         ReferenceCenter = ClonePoint(result.Reference.Center), ActualCenter = ClonePoint(hole.Center),
@@ -603,10 +607,15 @@ namespace ADDIN.Commands
                 report.Rows.Add(row); markerRows.Add(row.Id, new MarkerRow { Pattern = issue });
             }
             foreach (HoleAxis hole in holes.Where(x => !grouped.Contains(x)))
-                report.Rows.Add(new CheckHoleReportRow { Id = report.Rows.Count, Status = "Chưa ghép",
+            {
+                bool reviewSlotPair = slotRowReviews.Contains(hole);
+                report.Rows.Add(new CheckHoleReportRow { Id = report.Rows.Count, Status = reviewSlotPair ? "Xem lại" : "Chưa ghép",
+                    ReviewSlotPair = reviewSlotPair,
                     Kind = hole.IsSlot ? "SLOT" : hole.Source == HoleSource.RecoveredDeformed ? "Biến dạng" : "Tròn",
                     ActualComponent = hole.ComponentOccurrence, ActualCenter = ClonePoint(hole.Center), ViewAxis = ClonePoint(hole.Direction), ViewRadiusM = hole.RadiusM,
-                    Reason = "Chưa tìm được đối ứng; cần xem xét chức năng của lỗ." });
+                    Reason = reviewSlotPair ? "Có nhiều slot đối ứng theo hàng. Cần xác minh cặp lắp."
+                        : "Chưa tìm được đối ứng; cần xem xét chức năng của lỗ." });
+            }
             report.GroupedHoles = grouped.Count;
             report.UnmatchedHoles = holes.Count - grouped.Count;
             return report;
@@ -857,6 +866,52 @@ namespace ADDIN.Commands
         }
 
         private bool HasNativeSketchReport => lastReport != null && ReferenceEquals(nativeSketchReport, lastReport);
+
+        private const string StudMarkerFeaturePrefix = "CHECK-STUD-NG";
+
+        internal int ReplaceStudSketch(ModelDoc2 model, IEnumerable<CheckStudInterference.Issue> issues)
+        {
+            if (model.IsOpenedReadOnly() || model.IsOpenedViewOnly())
+                throw new InvalidOperationException("Assembly đang mở chỉ đọc hoặc chỉ xem.");
+            if (!model.IsEditingSelf() || model.SketchManager.ActiveSketch != null)
+                throw new InvalidOperationException("Thoát chế độ sửa Sketch hoặc Part rồi kiểm tra lại.");
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var marks = issues.Where(issue => issue.StudTip != null && issue.SlotCenter != null)
+                .Where(issue => seen.Add(QuantizePoint(issue.StudTip, 0.00002) + "|" + QuantizePoint(issue.SlotCenter, 0.00002)))
+                .Select(issue => new CheckHoleDirectMark { ConnectionStart = issue.StudTip, Entry = issue.SlotCenter }).ToArray();
+            if (marks.Length == 0)
+            {
+                ClearStudSketch(model);
+                return 0;
+            }
+
+            var before = GetTopLevelFeatureNames(model);
+            try
+            {
+                var sketch = CreateHoleMarkerSketch(model, marks, System.Drawing.Color.Red, StudMarkerFeaturePrefix, before);
+                var keepName = SafeFeatureName(sketch);
+                DeleteMarkerFeatures(model, feature => IsStudSketch(feature) && !string.Equals(SafeFeatureName(feature), keepName, StringComparison.OrdinalIgnoreCase));
+                sketch.Name = StudMarkerFeaturePrefix + "-" + marks.Length.ToString("000", CultureInfo.InvariantCulture);
+            }
+            catch
+            {
+                try { DeleteNewMarkerSketches(model, before); }
+                catch (Exception ex) { Debug.WriteLine("[CHECK STUD] Sketch cleanup failed: " + ex.Message); }
+                throw;
+            }
+            model.GraphicsRedraw2();
+            return marks.Length;
+        }
+
+        internal void ClearStudSketch(ModelDoc2 model)
+        {
+            if (model.IsOpenedReadOnly() || model.IsOpenedViewOnly()) return;
+            DeleteMarkerFeatures(model, IsStudSketch);
+        }
+
+        private static bool IsStudSketch(Feature feature) =>
+            string.Equals(SafeFeatureType(feature), "3DProfileFeature", StringComparison.OrdinalIgnoreCase)
+            && HasMarkerName(SafeFeatureName(feature), StudMarkerFeaturePrefix);
 
         private void ValidateNativeSketchEditTarget()
         {

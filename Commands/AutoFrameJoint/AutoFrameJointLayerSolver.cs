@@ -194,7 +194,9 @@ namespace ADDIN.Commands.AutoFrameJoint
                         InterceptL = eqAL,
                         SlopeL = eqBL,
                         NearWorld = nearPt,
-                        FarWorld = farPt
+                        FarWorld = farPt,
+                        FarAtHighW = Dot(Mul(axisL, -1.0), uW) < 0,
+                        FarAtHighL = Dot(Mul(axisW, -1.0), uL) < 0
                     };
                     return true;
                 }
@@ -2054,8 +2056,12 @@ namespace ADDIN.Commands.AutoFrameJoint
 
         private static double ComputeSafeCapX(LayerStrip strip, double x0, double x1)
         {
-            double capMargin = Math.Max(0.002, strip.Thickness + strip.DefaultRadius);
-            return Math.Max(strip.High + capMargin, Math.Max(x0, x1) + 0.002);
+            double capMargin = Math.Max(0.020, strip.Thickness + strip.DefaultRadius);
+            double capX = Math.Max(strip.High + capMargin, Math.Max(x0, x1) + 0.005);
+            // Guarantee gCap from Part Origin (x = 0) to CapX is never degenerate even if Origin lies near strip.High.
+            if (Math.Abs(capX) < 0.010)
+                capX += 0.020;
+            return capX;
         }
 
         private static IEnumerable<LayerSliceSpec> EmitSingleSlice(
@@ -2903,6 +2909,21 @@ namespace ADDIN.Commands.AutoFrameJoint
                 bool narrowTerminalContact = sL.IsTerminalOneBend &&
                     bandHigh - bandLow <= edgeBand &&
                     (bandLow <= sL.PhysicalMinV + fitGap || bandHigh >= sL.PhysicalMaxV - fitGap);
+                if (narrowTerminalContact)
+                {
+                    LayerInterval terminalSloped;
+                    if (TryPlanPeerAlignedSlopedLoserStrip(
+                        app, assembly, sL, rawIntervals, miterPairs, winnerKeptWorld, fitGap,
+                        out terminalSloped))
+                    {
+                        Trace.WriteLine("[AFJ-LAYER] TERMINAL_SLOPED_FLUSH frame=" + loserFrameLabel + " strip=" + sL.Index +
+                            " measured=" + String.Join(",", rawIntervals.Select(DescribeInterval)) +
+                            " line=" + DescribeInterval(terminalSloped));
+                        result.AddRange(EmitSkinAwareSlices(sL, loserFrameLabel, "TERMINAL_SLOPED", false,
+                            sL.PhysicalMinV, sL.PhysicalMaxV, terminalSloped.Intercept, terminalSloped.Slope));
+                        continue;
+                    }
+                }
                 if (narrowTerminalContact &&
                     CandidateLineClearsWinner(app, assembly, sL, squareStation, 0.0,
                         sL.PhysicalMinV, sL.PhysicalMaxV, winnerKeptWorld, fitGap))
@@ -2925,6 +2946,15 @@ namespace ADDIN.Commands.AutoFrameJoint
                 Trace.WriteLine("[AFJ-LAYER] CONTACT_RANGES frame=" + loserFrameLabel + " strip=" + sL.Index +
                     " measured=" + String.Join(",", rawIntervals.Select(DescribeInterval)) +
                     " planned=" + String.Join(",", simplified.Select(DescribeInterval)));
+
+                // Non-orthogonal peer-aligned sloped continuation (eliminates STRAIGHT_CONTACT_CONTINUATION kinks
+                // on Loser horizontal/oblique flanges while leaving 90-degree joints untouched).
+                if (simplified.Count > 1)
+                {
+                    simplified = TryContinuePeerAlignedSlopedIntervals(
+                        app, assembly, sL, simplified, miterPairs, winnerKeptWorld, fitGap,
+                        loserFrameLabel);
+                }
 
                 // Rule A3 (2222-style shallower continuous flattening + grazing-edge unification):
                 // When simplified still has >1 intervals, test candidate lines from shallowest to deepest across
@@ -4398,6 +4428,7 @@ namespace ADDIN.Commands.AutoFrameJoint
             internal HashSet<int> OriginalFeatureIds;
             internal string[] BeforeTopTree;
             internal readonly List<int> CreatedFeatureIds = new List<int>();
+            internal readonly List<int> SharedMiterSketchIds = new List<int>();
         }
 
         private const string PreviousMatingThickness = "AFJ_MatingSheetThickness";
@@ -4848,20 +4879,40 @@ namespace ADDIN.Commands.AutoFrameJoint
                     anchorsVerified = true;
                 }
 
-                // Apply Winner first, then Loser (clean deterministic order).
+                // Strict Two-Tier Feature-Level Acyclic Linking:
+                // - Stage 1 (Winner / Master): links ONLY to Slave's immutable uncut SMBaseFlange longitudinal edges.
+                // - Stage 2 (Loser / Slave): links strictly one-way (->) to Master's already-committed finished solid.
                 if (result.CoverA)
                 {
-                    ApplyPartSlicesInAssemblyContext(app, assembly, asm, mutA, ctx.StripsA, ctx.SlicesA, result.Plan.A, result.A.Kept.Single(), report);
-                    ApplyPartSlicesInAssemblyContext(app, assembly, asm, mutB, ctx.StripsB, ctx.SlicesB, result.Plan.B, result.B.Kept.Single(), report);
+                    ImmutableBaseEdgeCache slaveBaseCache = CaptureSlaveImmutableBaseEdges(
+                        mutB, result.TransformB.ArrayData as double[], ctx.StripsB);
+                    ApplyPartSlicesInAssemblyContext(
+                        app, assembly, asm, mutA, ctx.StripsA, ctx.SlicesA, result.Plan.A, result.A.Kept.Single(),
+                        report, masterMut: null, masterWorldMat: null, slaveBaseCache: slaveBaseCache);
+                    ApplyPartSlicesInAssemblyContext(
+                        app, assembly, asm, mutB, ctx.StripsB, ctx.SlicesB, result.Plan.B, result.B.Kept.Single(),
+                        report, masterMut: mutA, masterWorldMat: result.TransformA.ArrayData as double[],
+                        allowBlockingFaceLink: ctx.AngleClass != "RIGHT_90");
                 }
                 else
                 {
-                    ApplyPartSlicesInAssemblyContext(app, assembly, asm, mutB, ctx.StripsB, ctx.SlicesB, result.Plan.B, result.B.Kept.Single(), report);
-                    ApplyPartSlicesInAssemblyContext(app, assembly, asm, mutA, ctx.StripsA, ctx.SlicesA, result.Plan.A, result.A.Kept.Single(), report);
+                    ImmutableBaseEdgeCache slaveBaseCache = CaptureSlaveImmutableBaseEdges(
+                        mutA, result.TransformA.ArrayData as double[], ctx.StripsA);
+                    ApplyPartSlicesInAssemblyContext(
+                        app, assembly, asm, mutB, ctx.StripsB, ctx.SlicesB, result.Plan.B, result.B.Kept.Single(),
+                        report, masterMut: null, masterWorldMat: null, slaveBaseCache: slaveBaseCache);
+                    ApplyPartSlicesInAssemblyContext(
+                        app, assembly, asm, mutA, ctx.StripsA, ctx.SlicesA, result.Plan.A, result.A.Kept.Single(),
+                        report, masterMut: mutB, masterWorldMat: result.TransformB.ArrayData as double[],
+                        allowBlockingFaceLink: ctx.AngleClass != "RIGHT_90");
                 }
 
                 // Restore Assembly context and verify placement, sheet-metal bodies, non-interference, and 0.10 mm gap.
                 EnsureAssemblyRestored(app, assembly, asm);
+                foreach (var owner in new[] { mutA, mutB })
+                    foreach (int id in owner.SharedMiterSketchIds)
+                        Need(IsHealthySharedMiterSketch(FindFeatureById(owner.Part, id)),
+                            "APPLY: đường giao chung mất ràng buộc sau khi cắt hai Frame");
                 foreach (var anchor in priorAnchors)
                     VerifyPriorAnchor(anchor, false);
 
@@ -5005,14 +5056,25 @@ namespace ADDIN.Commands.AutoFrameJoint
         private static void ApplyPartSlicesInAssemblyContext(
             ISldWorks app, ModelDoc2 assembly, AssemblyDoc asm, OwnedPartMutation mut,
             LayerStrip[] strips, List<LayerSliceSpec> slices, AfjCutPlan activePlan, Body2 expectedFinalBody,
-            AfjNativeApplyReport report)
+            AfjNativeApplyReport report, OwnedPartMutation masterMut = null, double[] masterWorldMat = null,
+            ImmutableBaseEdgeCache slaveBaseCache = null, bool allowBlockingFaceLink = false)
         {
             if (slices == null || slices.Count == 0) return;
 
+            bool isMasterStage = (masterMut == null && slaveBaseCache != null);
+            List<LayerSliceSpec> activeSlices = isMasterStage
+                ? OrderMasterSlicesForExactSkinFirst(strips, slices, slaveBaseCache)
+                : slices;
+            var sharedMiters = isMasterStage
+                ? CreateSharedMiterSeams(app, assembly, asm, mut, strips, activeSlices, slaveBaseCache)
+                : null;
+
             int stepIndex = 0;
-            for (int sliceIdx = 0; sliceIdx < slices.Count; sliceIdx++)
+            int linkedCount = 0;
+            var ownSeamPoints = isMasterStage ? new List<OwnSeamSketchPointRecord>() : null;
+            for (int sliceIdx = 0; sliceIdx < activeSlices.Count; sliceIdx++)
             {
-                LayerSliceSpec sl = slices[sliceIdx];
+                LayerSliceSpec sl = activeSlices[sliceIdx];
                 LayerStrip strip = strips[sl.StripIndex];
                 Body2 liveBodyBefore = AfjTemporaryBoolean.Copy(AfjNativeCutCommit.CurrentBody(mut.Part));
 
@@ -5056,41 +5118,59 @@ namespace ADDIN.Commands.AutoFrameJoint
 
                 EnsureAssemblyRestored(app, assembly, asm);
 
-                // Reacquire live support Face2 on mut.Part and map B-rep topology via GetCorrespondingEntity BEFORE EditPart2 (exact R59Datum pattern).
+                // Reacquire the support face and longitudinal base-flange edge before EditPart2.
                 Face2 nativeFace = ReacquireLiveSupportFace(mut.Part, strip, sl.UseInnerSkin, mut.OriginalFeatureIds);
                 Edge refLongEdge;
-                Vertex refKeptVertex;
-                FindKeptEndDatumOnFace(nativeFace, strip, sl, out refLongEdge, out refKeptVertex);
+                double vRefOnStrip;
+                FindImmutableLongitudinalEdgeOnFace(nativeFace, strip, sl, out refLongEdge, out vRefOnStrip);
 
                 Face2 ctxFace = (mut.Component.GetCorrespondingEntity(nativeFace) ?? mut.Component.GetCorresponding(nativeFace)) as Face2;
                 Edge ctxRefEdge = (mut.Component.GetCorrespondingEntity(refLongEdge) ?? mut.Component.GetCorresponding(refLongEdge)) as Edge;
-                Vertex ctxRefVertex = (mut.Component.GetCorrespondingEntity(refKeptVertex) ?? mut.Component.GetCorresponding(refKeptVertex)) as Vertex;
-                if (ctxFace == null || ctxRefEdge == null || ctxRefVertex == null ||
+                if (ctxFace == null || ctxRefEdge == null ||
                     app.IsSame(((IEntity)ctxFace).GetComponent(), mut.Component) != (int)swObjectEquality.swObjectSame)
                 {
-                    throw new InvalidOperationException("APPLY: không ánh xạ được Face2/Edge/Vertex gốc sang ngữ cảnh Component (GetCorrespondingEntity)");
+                    throw new InvalidOperationException("APPLY: không ánh xạ được mặt và cạnh gốc sang ngữ cảnh Component");
+                }
+
+                // Resolve two-tier feature-level link candidates BEFORE EditPart2:
+                // - Stage 1 (Master): Slave's immutable SMBaseFlange longitudinal edges (or own-part exact sibling edge).
+                // - Stage 2 (Slave): Master's already-committed finished solid edges.
+                List<ResolvedPeerEdgeLink> peerLinks = new List<ResolvedPeerEdgeLink>();
+                if (isMasterStage)
+                {
+                    if (sharedMiters.TryGetValue(sl, out SharedMiterSeam shared))
+                        peerLinks.Add(ResolveSharedMiterLine(mut, shared));
+                    else
+                        peerLinks = ResolveMasterBaseLinksForWinnerSlice(app, mut, strip, sl, activeSlices, slaveBaseCache, ownSeamPoints);
+                }
+                else if (masterMut != null)
+                {
+                    ResolvedPeerEdgeLink slaveLink = TryResolveOneWayPeerLinkForLoserSlice(
+                        app, masterMut, masterWorldMat, strip, sl, AfjManufacturingConventions.AssemblyFitGap);
+                    if (allowBlockingFaceLink)
+                    {
+                        var faceLink = TryResolveBlockingFaceLink(app, masterMut, masterWorldMat, strip, sl, slaveLink);
+                        if (faceLink != null) peerLinks.Add(faceLink);
+                    }
+                    if (slaveLink != null) peerLinks.Add(slaveLink);
                 }
 
                 // Enter in-context Part edit inside Assembly (crash-free R60 pattern).
-                assembly.ClearSelection2(true);
-                if (!mut.Component.Select4(false, null, false))
-                    throw new InvalidOperationException("APPLY: không chọn được Component " + mut.FrameLabel);
-                int editInfo = 0;
-                asm.EditPart2(true, false, ref editInfo);
-                if (app.IsSame(asm.GetEditTarget(), mut.Part) != (int)swObjectEquality.swObjectSame)
-                    throw new InvalidOperationException("APPLY: không vào được chế độ EditPart cho Frame " + mut.FrameLabel);
+                EnterLayerPartEdit(app, assembly, asm, mut);
 
                 string stepNumber = (++stepIndex).ToString(CultureInfo.InvariantCulture);
                 string sketchName = mut.Prefix + "_Sk" + stepNumber;
                 int sketchFeatId;
                 int sketchStatus, relCount, dimCount, refType;
-                bool reverseDir;
+                bool reverseDir, linkedExternally;
+                string linkStageTag = isMasterStage ? "MASTER_BASE_BOUND" : "ONE_WAY_BOUND";
 
                 // 1. Create and fully constrain 2D Sketch on existing ctxFace (0 new Reference Planes!).
                 CreateFullyConstrainedLayerSketch(
                     app, assembly, mut, strip, sl,
-                    refKeptVertex, ctxFace, ctxRefEdge, ctxRefVertex,
-                    out sketchFeatId, out sketchStatus, out relCount, out refType, out reverseDir);
+                    vRefOnStrip, ctxFace, ctxRefEdge, peerLinks, linkStageTag,
+                    out sketchFeatId, out sketchStatus, out relCount, out refType, out reverseDir, out linkedExternally);
+                if (linkedExternally) linkedCount++;
 
                 // Close EditPart FIRST before renaming or reading Part-side Feature metadata (exact R59/R60 NameOwned pattern).
                 asm.EditAssembly();
@@ -5100,6 +5180,11 @@ namespace ADDIN.Commands.AutoFrameJoint
                 if (skFeatClosed == null)
                     throw new InvalidOperationException("APPLY: không tìm thấy Sketch vừa đóng trong cây thiết kế Part");
                 skFeatClosed.Name = sketchName;
+                if (isMasterStage)
+                {
+                    double[] auxPt = peerLinks == null ? null : peerLinks.Select(l => l.AuxSetbackPointNative).FirstOrDefault(p => p != null);
+                    RecordMasterSeamSketchPoints(ownSeamPoints, strip, sl, sketchFeatId, auxPt);
+                }
 
                 dimCount = 0;
                 for (DisplayDimension dd = skFeatClosed.GetFirstDisplayDimension() as DisplayDimension;
@@ -5191,7 +5276,29 @@ namespace ADDIN.Commands.AutoFrameJoint
                 });
             }
 
+            if (isMasterStage)
+            {
+                Trace.WriteLine("[AFJ-LAYER-LINK] MASTER_BASE_COMMITTED frame=" + mut.FrameLabel +
+                    " slave_base=" + slaveBaseCache.SlaveMut.FrameLabel + " linked_slices=" + linkedCount + "/" + stepIndex);
+            }
+            else if (masterMut != null)
+            {
+                Trace.WriteLine("[AFJ-LAYER-LINK] SLAVE_COMMITTED frame=" + mut.FrameLabel +
+                    " master=" + masterMut.FrameLabel + " linked_slices=" + linkedCount + "/" + stepIndex);
+            }
+
             VerifyBodyMatchesPreview(AfjNativeCutCommit.CurrentBody(mut.Part), expectedFinalBody, mut.FrameLabel);
+        }
+
+        private static void EnterLayerPartEdit(ISldWorks app, ModelDoc2 assembly, AssemblyDoc asm, OwnedPartMutation mut)
+        {
+            assembly.ClearSelection2(true);
+            if (!mut.Component.Select4(false, null, false))
+                throw new InvalidOperationException("APPLY: không chọn được Component " + mut.FrameLabel);
+            int editInfo = 0;
+            asm.EditPart2(true, false, ref editInfo);
+            if (app.IsSame(asm.GetEditTarget(), mut.Part) != (int)swObjectEquality.swObjectSame)
+                throw new InvalidOperationException("APPLY: không vào được chế độ EditPart cho Frame " + mut.FrameLabel);
         }
 
         private static Face2 ReacquireLiveSupportFace(
@@ -5224,61 +5331,6 @@ namespace ADDIN.Commands.AutoFrameJoint
             if (matches.Count == 0)
                 throw new InvalidOperationException("APPLY: không tìm thấy mặt phẳng Face2 gốc của lớp " + strip.Index);
             return matches.OrderByDescending(f => f.GetArea()).First();
-        }
-
-        /// <summary>
-        /// Finds an untouched longitudinal straight Edge on supportFace and its kept-end Vertex (minimum axial station).
-        /// Prefers an edge collinear with the slice low/high longitudinal boundary (no helper line needed);
-        /// otherwise picks the edge farthest from lowV so the perpendicular helper G_v0 is never degenerate.
-        /// Because keptVertex lies at the uncut rear end of the Frame, it NEVER disappears when joint cuts execute!
-        /// </summary>
-        private static void FindKeptEndDatumOnFace(
-            Face2 supportFace, LayerStrip strip, LayerSliceSpec sl,
-            out Edge primaryLongEdge, out Vertex keptVertex)
-        {
-            primaryLongEdge = null;
-            keptVertex = null;
-            double lowV = sl.LowV;
-            double highV = sl.HighV;
-            double sliceMinX = Math.Min(sl.Intercept + sl.Slope * lowV, sl.Intercept + sl.Slope * highV);
-
-            var longEdges = new List<Tuple<Edge, Vertex, double, double>>(); // Edge, minXVertex, minX, vCoord
-            foreach (Edge e in ArrayOf(supportFace.GetEdges()).OfType<Edge>())
-            {
-                Curve c = e.GetCurve() as Curve;
-                if (c == null || !c.IsLine()) continue;
-                Vertex v1 = e.GetStartVertex() as Vertex, v2 = e.GetEndVertex() as Vertex;
-                if (v1 == null || v2 == null) continue;
-                double[] p1 = v1.GetPoint() as double[], p2 = v2.GetPoint() as double[];
-                if (p1 == null || p2 == null || p1.Length < 3 || p2.Length < 3) continue;
-                double[] d = LayerMath.Sub(p2, p1);
-                double len = LayerMath.Norm(d);
-                if (len < 1e-4) continue;
-                if (Math.Abs(LayerMath.Dot(LayerMath.Mul(d, 1.0 / len), strip.Axis)) < 0.99999) continue;
-
-                double x1 = LayerMath.Dot(p1, strip.Axis), x2 = LayerMath.Dot(p2, strip.Axis);
-                Vertex vMin = x1 <= x2 ? v1 : v2;
-                double xMin = Math.Min(x1, x2);
-                double vCoord = LayerMath.Dot(LayerMath.Sub(p1, strip.A), strip.U);
-                if (xMin < sliceMinX - 1e-3)
-                    longEdges.Add(Tuple.Create(e, vMin, xMin, vCoord));
-            }
-
-            if (longEdges.Count == 0)
-                throw new InvalidOperationException("APPLY: Face2 không có cạnh dọc gốc ở đầu giữ lại để neo Sketch");
-
-            var collinear = longEdges
-                .Where(t => Math.Abs(t.Item4 - lowV) <= 2e-6 || Math.Abs(t.Item4 - highV) <= 2e-6)
-                .OrderBy(t => Math.Abs(t.Item4 - lowV) <= 2e-6 ? 0 : 1)
-                .ThenBy(t => t.Item3)
-                .FirstOrDefault();
-            var chosen = collinear ?? longEdges
-                .OrderByDescending(t => Math.Abs(t.Item4 - lowV))
-                .ThenBy(t => t.Item3)
-                .First();
-
-            primaryLongEdge = chosen.Item1;
-            keptVertex = chosen.Item2;
         }
 
         private static string SegmentObjectId(SketchSegment segment)
@@ -5314,12 +5366,14 @@ namespace ADDIN.Commands.AutoFrameJoint
             return result;
         }
 
-        private static void CreateFullyConstrainedLayerSketch(
+        private static string CreateFullyConstrainedLayerSketch(
             ISldWorks app, ModelDoc2 assembly, OwnedPartMutation mut, LayerStrip strip, LayerSliceSpec sl,
-            Vertex nativeRefVertex, Face2 ctxFace, Edge ctxRefEdge, Vertex ctxRefVertex,
+            double vRefOnStrip, Face2 ctxFace, Edge ctxRefEdge,
+            List<ResolvedPeerEdgeLink> peerLinks, string linkStageTag,
             out int sketchFeatId, out int sketchStatus, out int relCount, out int refType,
-            out bool reverseCutDir)
+            out bool reverseCutDir, out bool linkedExternally, bool constructionOnly = false)
         {
+            linkedExternally = false;
             assembly.ClearSelection2(true);
             if (!((IEntity)ctxFace).Select4(false, null))
                 throw new InvalidOperationException("APPLY: không chọn được Face2 để mở Sketch");
@@ -5358,32 +5412,35 @@ namespace ADDIN.Commands.AutoFrameJoint
             double[] skNormalPart = LayerMath.Unit(LayerMath.Sub(TransformPoint(new[] { 0d, 0d, 1d }, skToPartMat), skOriginPart));
             reverseCutDir = AfjNativeCutCommit.ReverseForAlignment(LayerMath.Dot(skNormalPart, sl.CutDirectionNative));
 
-            // Transform the 4 polygon vertices P0(cap,v0), Q0(x0,v0), Q1(x1,v1), P1(cap,v1) into 2D Sketch space:
-            double[][] q = sl.PolygonNative.Select(pt => TransformPoint(pt, partToSkMat)).ToArray();
+            double x0 = sl.Intercept + sl.Slope * sl.LowV;
+            double x1 = sl.Intercept + sl.Slope * sl.HighV;
+            double normalOff = sl.UseInnerSkin ? strip.Thickness : 0.0;
+            // The closure stays on the scrap side of the moving seam. Its reach
+            // covers the measured end zone even when the seam moves inward.
+            double endReach = strip.High - strip.ProtectedAxialBound + strip.Thickness + strip.DefaultRadius;
+            double capX = Math.Max(sl.CapX, Math.Max(x0, x1) + endReach);
+            double[][] q = new[]
+            {
+                StripNativePoint(strip, capX, sl.LowV, normalOff), sl.PolygonNative[1],
+                sl.PolygonNative[2], StripNativePoint(strip, capX, sl.HighV, normalOff)
+            }.Select(pt => TransformPoint(pt, partToSkMat)).ToArray();
             if (q.Any(pt => Math.Abs(pt[2]) > 1e-6))
                 throw new InvalidOperationException("APPLY: biên dạng cắt không nằm trên mặt phẳng Face2");
-
-            // Reference Vertex in Part space (native Vertex from mut.Part, resolved before EditPart2):
-            double[] refVertPart = nativeRefVertex.GetPoint() as double[];
-            if (refVertPart == null || refVertPart.Length < 3)
-                throw new InvalidOperationException("APPLY: không đọc được tọa độ Vertex neo");
-            double[] refSk = TransformPoint(refVertPart, partToSkMat);
-            if (Math.Abs(refSk[2]) > 1e-6)
-                throw new InvalidOperationException("APPLY: Vertex neo không nằm trên mặt phẳng Sketch");
-
-            double[] refPartOnPlane = TransformPoint(new[] { refSk[0], refSk[1], 0.0 }, skToPartMat);
-            double vRefOnStrip = LayerMath.Dot(LayerMath.Sub(refPartOnPlane, strip.A), strip.U);
-            double xRefOnStrip = LayerMath.Dot(refPartOnPlane, strip.Axis);
 
             bool lowCollinearRef = Math.Abs(sl.LowV - vRefOnStrip) <= 2e-6;
             bool highCollinearRef = !lowCollinearRef && Math.Abs(sl.HighV - vRefOnStrip) <= 2e-6;
             bool needGV0 = !lowCollinearRef && !highCollinearRef;
             bool straightCut = Math.Abs((sl.Intercept + sl.Slope * sl.HighV) - (sl.Intercept + sl.Slope * sl.LowV)) <= 1e-7;
 
-            // Helper construction geometry points in Sketch space:
-            double normalOff = sl.UseInnerSkin ? strip.Thickness : 0.0;
-            double[] footV0Sk = TransformPoint(StripNativePoint(strip, xRefOnStrip, sl.LowV, normalOff), partToSkMat);
-            double[] capFootSk = TransformPoint(StripNativePoint(strip, sl.CapX, vRefOnStrip, normalOff), partToSkMat);
+            double[] seamMiddle = LayerMath.Mul(LayerMath.Add(q[1], q[2]), 0.5);
+            double[] capMiddle = LayerMath.Mul(LayerMath.Add(q[0], q[3]), 0.5);
+            // Seed off the seam midpoint so a later mating guide at that exact
+            // point does not merge with this construction line's endpoint.
+            double[] capSeedShift = LayerMath.Mul(LayerMath.Unit(LayerMath.Sub(capMiddle, seamMiddle)), 0.003);
+            double[] capGuideStart = LayerMath.Add(seamMiddle, capSeedShift);
+            double[] capGuideEnd = LayerMath.Add(capMiddle, capSeedShift);
+            double[] footOnRefEdgeSk = TransformPoint(StripNativePoint(strip, capX, vRefOnStrip, normalOff), partToSkMat);
+            footOnRefEdgeSk[2] = 0.0;
 
             SketchSegment l0, l1, l2, l3;
             SketchSegment gV0 = null, gCap = null;
@@ -5401,12 +5458,12 @@ namespace ADDIN.Commands.AutoFrameJoint
 
                 if (needGV0)
                 {
-                    gV0 = assembly.SketchManager.CreateLine(refSk[0], refSk[1], 0, footV0Sk[0], footV0Sk[1], 0);
+                    gV0 = assembly.SketchManager.CreateLine(footOnRefEdgeSk[0], footOnRefEdgeSk[1], 0, q[0][0], q[0][1], 0);
                     if (gV0 == null) throw new InvalidOperationException("APPLY: không tạo được đường gióng ngang G_v0");
                     gV0.ConstructionGeometry = true;
                 }
 
-                gCap = assembly.SketchManager.CreateLine(refSk[0], refSk[1], 0, capFootSk[0], capFootSk[1], 0);
+                gCap = assembly.SketchManager.CreateLine(capGuideStart[0], capGuideStart[1], 0, capGuideEnd[0], capGuideEnd[1], 0);
                 if (gCap == null) throw new InvalidOperationException("APPLY: không tạo được đường gióng dọc G_cap");
                 gCap.ConstructionGeometry = true;
             }
@@ -5422,7 +5479,8 @@ namespace ADDIN.Commands.AutoFrameJoint
             var re = ReacquireSegmentsById(sketch, new[] { l0, l1, l2, l3, gV0, gCap });
             l0 = re[0]; l1 = re[1]; l2 = re[2]; l3 = re[3]; gV0 = re[4]; gCap = re[5];
             Trace.WriteLine("[AFJ-LAYER-SKETCH] CONTEXT_HANDLES_REACQUIRED feature_id=" + sketchFeatId +
-                " lowRef=" + lowCollinearRef + " highRef=" + highCollinearRef + " gV0=" + needGV0 + " straight=" + straightCut);
+                " anchor=SEAM_MIDPOINT lowRef=" + lowCollinearRef + " highRef=" + highCollinearRef +
+                " gV0=" + needGV0 + " straight=" + straightCut);
 
             // 1. Close the 4-line loop P0-Q0-Q1-P1:
             var loop = new[] { l0, l1, l2, l3 };
@@ -5434,70 +5492,106 @@ namespace ADDIN.Commands.AutoFrameJoint
                     AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, endI, startNext);
             }
 
-            // 2. Anchor G_cap start ONCE on the untouched kept-end Vertex (gV0 start may be merged with it).
-            AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, SegStart(gCap), ctxRefVertex);
-            if (needGV0 && app.IsSame(SegStart(gV0), SegStart(gCap)) != (int)swObjectEquality.swObjectSame)
-                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, SegStart(gV0), SegStart(gCap));
-
-            double[] midCapWorld = TransformPoint(TransformPoint(LayerMath.Mul(LayerMath.Add(refSk, capFootSk), 0.5), skToPartMat), partToWorldMat);
+            double[] gCapDirSk = LayerMath.Unit(LayerMath.Sub(capMiddle, seamMiddle));
+            double[] capTextSk = LayerMath.Add(
+                LayerMath.Mul(LayerMath.Add(seamMiddle, capMiddle), 0.5),
+                new[] { -gCapDirSk[1] * 0.004, gCapDirSk[0] * 0.004, 0.0 });
+            double[] midCapWorld = TransformPoint(TransformPoint(capTextSk, skToPartMat), partToWorldMat);
             double[] midL0World = TransformPoint(TransformPoint(LayerMath.Mul(LayerMath.Add(q[0], q[1]), 0.5), skToPartMat), partToWorldMat);
             double[] midL2World = TransformPoint(TransformPoint(LayerMath.Mul(LayerMath.Add(q[2], q[3]), 0.5), skToPartMat), partToWorldMat);
             double[] midL3World = TransformPoint(TransformPoint(LayerMath.Mul(LayerMath.Add(q[3], q[0]), 0.5), skToPartMat), partToWorldMat);
-            double x0 = sl.Intercept + sl.Slope * sl.LowV;
-            double x1 = sl.Intercept + sl.Slope * sl.HighV;
             double width = sl.HighV - sl.LowV;
 
+            // 2A. Anchor transverse strip boundaries (l0, l2) strictly to immutable SMBaseFlange longitudinal edge ctxRefEdge:
             if (lowCollinearRef)
             {
-                // Low longitudinal L0 lies on the reference edge line: P0 = end of G_cap.
-                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PARALLEL, l0, ctxRefEdge);
-                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PARALLEL, gCap, l0);
-                if (app.IsSame(SegEnd(gCap), SegStart(l0)) != (int)swObjectEquality.swObjectSame)
-                    AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, SegEnd(gCap), SegStart(l0));
-                AddSegmentLengthDimension(assembly, gCap, midCapWorld, Math.Abs(sl.CapX - xRefOnStrip));
+                if (IsRelationAllowed(sketch, (int)swConstraintType_e.swConstraintType_COLINEAR, l0, ctxRefEdge))
+                {
+                    AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COLINEAR, l0, ctxRefEdge);
+                }
+                else
+                {
+                    AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PARALLEL, l0, ctxRefEdge);
+                    AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, SegStart(l0), ctxRefEdge);
+                }
                 AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PERPENDICULAR, l3, l0);
-                AddSegmentLengthDimension(assembly, l3, midL3World, width);
                 AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PARALLEL, l2, l0);
+                AddSegmentLengthDimension(assembly, l3, midL3World, width);
             }
             else if (highCollinearRef)
             {
-                // High longitudinal L2 lies on the reference edge line: P1 = end of G_cap.
-                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PARALLEL, l2, ctxRefEdge);
-                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PARALLEL, gCap, l2);
-                if (app.IsSame(SegEnd(gCap), SegStart(l3)) != (int)swObjectEquality.swObjectSame)
-                    AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, SegEnd(gCap), SegStart(l3));
-                AddSegmentLengthDimension(assembly, gCap, midCapWorld, Math.Abs(sl.CapX - xRefOnStrip));
+                if (IsRelationAllowed(sketch, (int)swConstraintType_e.swConstraintType_COLINEAR, l2, ctxRefEdge))
+                {
+                    AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COLINEAR, l2, ctxRefEdge);
+                }
+                else
+                {
+                    AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PARALLEL, l2, ctxRefEdge);
+                    AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, SegStart(l3), ctxRefEdge);
+                }
                 AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PERPENDICULAR, l3, l2);
-                AddSegmentLengthDimension(assembly, l3, midL3World, width);
                 AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PARALLEL, l0, l2);
+                AddSegmentLengthDimension(assembly, l3, midL3World, width);
             }
             else
             {
-                // L0 parallel to reference edge at perpendicular offset |v0 - vRef| (via G_v0).
+                // L0 parallel to immutable ctxRefEdge at perpendicular offset |LowV - vRef| via G_v0 anchored at P0:
                 AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PARALLEL, l0, ctxRefEdge);
+                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, SegStart(gV0), ctxRefEdge);
+                if (app.IsSame(SegEnd(gV0), SegStart(l0)) != (int)swObjectEquality.swObjectSame)
+                    AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, SegEnd(gV0), SegStart(l0));
                 AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PERPENDICULAR, gV0, l0);
-                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, SegEnd(gV0), l0);
-                double[] midGV0World = TransformPoint(TransformPoint(LayerMath.Mul(LayerMath.Add(refSk, footV0Sk), 0.5), skToPartMat), partToWorldMat);
-                AddSegmentLengthDimension(assembly, gV0, midGV0World, Math.Abs(sl.LowV - vRefOnStrip));
-                // Axial cap station via G_cap (parallel to L0) ending on the cap line L3.
-                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PARALLEL, gCap, l0);
-                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, SegEnd(gCap), l3);
-                AddSegmentLengthDimension(assembly, gCap, midCapWorld, Math.Abs(sl.CapX - xRefOnStrip));
+                double[] gV0DirSk = LayerMath.Unit(LayerMath.Sub(new[] { q[0][0], q[0][1], 0.0 }, footOnRefEdgeSk));
+                double[] gv0TextSk = LayerMath.Add(
+                    LayerMath.Mul(LayerMath.Add(footOnRefEdgeSk, new[] { q[0][0], q[0][1], 0.0 }), 0.5),
+                    new[] { -gV0DirSk[1] * 0.004, gV0DirSk[0] * 0.004, 0.0 });
+                double[] midGV0World = TransformPoint(TransformPoint(gv0TextSk, skToPartMat), partToWorldMat);
+                AddAlignedSegmentLengthDimension(assembly, gV0, midGV0World, Math.Abs(sl.LowV - vRefOnStrip));
                 AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PERPENDICULAR, l3, l0);
                 AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PARALLEL, l2, l0);
                 AddSegmentLengthDimension(assembly, l3, midL3World, width);
             }
 
-            // 3. Remaining 2 axial DOFs (x0 and x1):
-            if (straightCut)
+            // 3. Remaining 2 axial DOFs (x0 and x1 of cut seam l1):
+            //    - Stage 1 (Master): links to Slave's immutable SMBaseFlange longitudinal edges (or own-part sibling edge).
+            //    - Stage 2 (Slave): links strictly one-way (->) to Master's committed live solid edges.
+            //    - Fallback: own-part fixed dims only if no candidate link is accepted by SolidWorks.
+            if (peerLinks != null)
             {
-                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PERPENDICULAR, l1, l0);
-                AddSegmentLengthDimension(assembly, l0, midL0World, Math.Abs(sl.CapX - x0));
+                foreach (var link in peerLinks)
+                {
+                    if (TryConstrainCutSeamToPeerEdge(
+                        app, assembly, sketch, sketchFeatId, strip, sl,
+                        l0, l1, l2, q, partToSkMat, skToPartMat, partToWorldMat, link, linkStageTag))
+                    {
+                        linkedExternally = true;
+                        break;
+                    }
+                }
+            }
+
+            if (linkedExternally)
+            {
+                // The closure follows the same-end seam, including two-point miters.
+                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_ATMIDDLE, SegStart(gCap), l1);
+                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PARALLEL, gCap, l0);
+                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, SegEnd(gCap), l3);
+                AddAlignedSegmentLengthDimension(assembly, gCap, midCapWorld, capX - 0.5 * (x0 + x1));
             }
             else
             {
-                AddSegmentLengthDimension(assembly, l0, midL0World, Math.Abs(sl.CapX - x0));
-                AddSegmentLengthDimension(assembly, l2, midL2World, Math.Abs(sl.CapX - x1));
+                Need(!constructionOnly && (peerLinks == null || peerLinks.All(link => link.SharedMiterLine == null)),
+                    "APPLY: không tạo được ràng buộc với đường giao chung cho " + sl.EvidenceId);
+                Trace.WriteLine("[AFJ-LAYER-LINK] FALLBACK_LOCAL_DIM slice=" + sl.EvidenceId);
+                var guideEnd = SegEnd(gCap);
+                Need(guideEnd.SetCoords(capMiddle[0], capMiddle[1], 0.0), "APPLY: không thể đặt cạnh đóng biên dạng cắt");
+                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_FIXED, gCap);
+                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, guideEnd, l3);
+                AddSegmentLengthDimension(assembly, l0, midL0World, Math.Abs(capX - x0));
+                if (straightCut)
+                    AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PERPENDICULAR, l1, l0);
+                else
+                    AddSegmentLengthDimension(assembly, l2, midL2World, Math.Abs(capX - x1));
             }
 
             // Verify exact vertex coordinates did not drift and Sketch is 100% FullyConstrained (status == 3)!
@@ -5509,6 +5603,13 @@ namespace ADDIN.Commands.AutoFrameJoint
                     throw new InvalidOperationException("APPLY: ràng buộc hình học làm dịch chuyển đỉnh Sketch thứ " + i);
             }
 
+            string seamId = null;
+            if (constructionOnly)
+            {
+                foreach (var segment in loop)
+                    segment.ConstructionGeometry = true;
+                seamId = SegmentObjectId(l1);
+            }
             sketchStatus = sketch.GetConstrainedStatus();
             int dangling = sketch.RelationManager.GetRelationsCount((int)swSketchRelationFilterType_e.swDangling);
             int overDef = sketch.RelationManager.GetRelationsCount((int)swSketchRelationFilterType_e.swOverDefining);
@@ -5525,6 +5626,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                     "APPLY: Sketch chưa Fully Constrained (status=" + sketchStatus +
                     ", dangling=" + dangling + ", overdefining=" + overDef + ")");
             }
+            return seamId;
         }
 
         private static SketchPoint SegStart(SketchSegment seg)

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Globalization;
+using System.Linq;
 using System.Windows.Forms;
 using ADDIN.UI;
 
@@ -72,7 +73,7 @@ namespace ADDIN.Commands
             Refresh();
         }
 
-        public void SetResult(CheckStudInterference.Result result, Action<CheckStudInterference.Issue> locateIssue)
+        public void SetResult(CheckStudInterference.Result result, Action<CheckStudInterference.Issue> locateIssue, string sketchNotice)
         {
             locate = locateIssue;
             var checkedItems = new List<string>();
@@ -85,6 +86,9 @@ namespace ADDIN.Commands
             var notices = new List<string>();
             if (result.Issues.Exists(issue => issue.OutsideSlotMm.HasValue)) notices.Add("Lệch bố trí theo Sketch M5x15 STUD.");
             if (result.LayoutPointsUnverified > 0) notices.Add(result.LayoutPointsUnverified + " điểm Sketch chưa ghép được hàng rãnh.");
+            int unpaired = result.Issues.Count(issue => !issue.OutsideSlotMm.HasValue && issue.SlotCenter == null);
+            if (unpaired > 0) notices.Add(unpaired + " NG chưa ghép rãnh.");
+            if (!string.IsNullOrEmpty(sketchNotice)) notices.Add(sketchNotice);
             if (result.Incomplete > 0) notices.Add("Có " + result.Incomplete + " mục chưa kiểm tra được.");
             if (notices.Count == 0 && checkedItems.Count > 0 && result.Issues.Count == 0) notices.Add("Không phát hiện NG ở các vị trí đã kiểm tra.");
             SetNotice(string.Join(" ", notices));
@@ -93,13 +97,18 @@ namespace ADDIN.Commands
                 string value = issue.OutsideSlotMm.HasValue
                     ? issue.OutsideSlotMm.Value.ToString("0.###", CultureInfo.CurrentCulture) + " mm"
                     : issue.VolumeMm3.ToString("0.######", CultureInfo.CurrentCulture) + " mm³";
-                string target = issue.OutsideSlotMm.HasValue ? LayoutTargetLabel(issue.Target) : issue.Target;
+                bool notPaired = !issue.OutsideSlotMm.HasValue && issue.SlotCenter == null;
+                string target = (notPaired ? "Chưa ghép · " : "") + LayoutTargetLabel(issue.Target);
                 int index = grid.Rows.Add(issue.Source, target, value);
                 var row = grid.Rows[index];
                 row.Tag = issue;
                 if (issue.OutsideSlotMm.HasValue)
                     foreach (DataGridViewCell cell in row.Cells)
                         cell.ToolTipText = issue.Detail + Environment.NewLine + "Vượt biên lắp rãnh " + value;
+                else
+                    foreach (DataGridViewCell cell in row.Cells)
+                        cell.ToolTipText = issue.Source + " → " + issue.Target + Environment.NewLine + "Va chạm " + value +
+                            (notPaired ? Environment.NewLine + "Chưa ghép được rãnh tương ứng." : "");
             }
             grid.ClearSelection();
             grid.Visible = result.Issues.Count > 0;

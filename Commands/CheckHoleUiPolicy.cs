@@ -51,13 +51,14 @@ namespace ADDIN.Commands
             if (report == null) return null;
             MissingHoleSnapshot intent = report.MissingIntent;
             return new CheckHoleUiCounts(report.StackCount - report.NgStacks, report.NgStacks,
-                report.PatternNg, intent?.Confirmed ?? report.MissingHoles, intent?.Review ?? 0,
+                report.PatternNg, intent?.Confirmed ?? report.MissingHoles, report.ReviewCount,
                 intent?.Unverified ?? 0, intent?.OneSided ?? 0,
                 report.PartRelations?.IsPartial == true || (intent?.NotEnumerated ?? 0) > 0);
         }
 
         public static CheckHoleUiVerdict Verdict(CheckHoleReportRow row)
         {
+            if (row.ReviewSlotPair) return CheckHoleUiVerdict.Review;
             switch (row.MissingIntent?.Verdict)
             {
                 case MissingHoleVerdict.MISSING_HOLE_NG: return CheckHoleUiVerdict.Ng;
