@@ -20,16 +20,28 @@ namespace ADDIN.Commands.Kadai
         internal static Dictionary<string, List<KadaiJointCut>> Build(
             KadaiPlan plan, IList<KadaiProfile3D> profiles, double seamMm, double depthClearanceMm)
         {
-            if (!Finite(seamMm) || seamMm <= 0 || !Finite(depthClearanceMm) || depthClearanceMm <= 0)
+            if (plan.Settings.Braces == null && (!Finite(seamMm) || seamMm <= 0 || !Finite(depthClearanceMm) || depthClearanceMm <= 0))
                 throw new ArgumentException("Cao độ ghép tính từ đáy và độ hở theo chiều cao phải lớn hơn 0.");
             var ribs = plan.LongRibs.Concat(plan.CrossRibs).ToDictionary(rib => rib.Id);
             var byId = profiles.ToDictionary(profile => profile.RibId);
             if (byId.Count != ribs.Count || ribs.Keys.Any(id => !byId.ContainsKey(id)))
                 throw new InvalidOperationException("Bộ contour thiếu hoặc thừa thanh.");
 
+            if (plan.Settings.Braces != null)
+            {
+                CheckBraceClearance(profiles);
+                return profiles.ToDictionary(p => p.RibId, p => new List<KadaiJointCut>());
+            }
             double seam = seamMm * .001;
             double clearance = depthClearanceMm * .001;
-            var specifications = plan.CandidateSlots.Where(slot => !plan.Settings.PanelRibDirection.HasValue ||
+            bool guided = plan.Settings.GuideStations != null;
+            if (guided)
+            {
+                var slots = GuideSlots(plan, byId);
+                plan.CandidateSlots.Clear();
+                plan.CandidateSlots.AddRange(slots);
+            }
+            var specifications = plan.CandidateSlots.Where(slot => guided || !plan.Settings.PanelRibDirection.HasValue ||
                 HasCrossing(byId[slot.OwnerRibId], byId[slot.CrossingRibId])).ToLookup(slot => slot.OwnerRibId);
             var result = new Dictionary<string, List<KadaiJointCut>>();
             foreach (var profile in profiles)
@@ -48,9 +60,14 @@ namespace ADDIN.Commands.Kadai
                 int u = h == 0 ? 1 : 0, v = h == 2 ? 1 : 2;
                 int across = isLong ? u : v;
                 double station = ((isLong ? settings.OriginUmm : settings.OriginVmm) + rib.CoordinateMm) * .001;
-                if (!IsUnit(profile.AlongDirection, isLong ? v : u) || !IsUnit(profile.HeightDirection, h, settings.HeightSign)
-                    || !IsUnit(profile.ExtrusionDirection, across)
-                    || profile.PointsWorldMeters.Any(p => Math.Abs(p[across] - station) > GeometryTolerance))
+                bool onPlane = rib.Guide == null
+                    ? IsUnit(profile.AlongDirection, isLong ? v : u) && IsUnit(profile.ExtrusionDirection, across) &&
+                        profile.PointsWorldMeters.All(p => Math.Abs(p[across] - station) <= GeometryTolerance)
+                    : profile.FollowsGuide && Math.Abs(Dot(profile.AlongDirection, rib.Guide.Along)) > 1 - 1e-9 &&
+                        Dot(profile.ExtrusionDirection, rib.Guide.Normal) > 1 - 1e-9 &&
+                        profile.PointsWorldMeters.All(p => Math.Abs(Dot(p, rib.Guide.Normal) -
+                            Dot(rib.Guide.Point, rib.Guide.Normal)) <= GeometryTolerance);
+                if (!IsUnit(profile.HeightDirection, h, settings.HeightSign) || !onPlane)
                     throw new InvalidOperationException(rib.Id + ": contour lệch mặt phẳng định vị thanh.");
                 int contourCount = points.Length - 2;
                 double end = points[contourCount - 1][0];
@@ -77,7 +94,7 @@ namespace ADDIN.Commands.Kadai
                     if (mate.Direction == profile.Direction || !Finite(slot.WidthMm) || !Finite(slot.CenterAlongRibMm)
                         || slot.WidthMm * .001 <= mate.ThicknessMeters + GeometryTolerance)
                         throw new InvalidOperationException(slot.Id + ": rãnh cần độ hở dương với thanh đối ứng.");
-                    double center = alongDatum + slot.CenterAlongRibMm * .001 - origin;
+                    double center = slot.LocalCenterMeters ?? (alongDatum + slot.CenterAlongRibMm * .001 - origin);
                     double halfWidth = slot.WidthMm * .0005;
                     double left = center - halfWidth, right = center + halfWidth;
                     if (left - previousRight < minWeb || end - right < minWeb)
@@ -100,8 +117,9 @@ namespace ADDIN.Commands.Kadai
                     {
                         var footDirection = Point3.Read(mate.AlongDirection).Cross(Point3.Read(mate.HeightDirection));
                         double sign = footDirection.Dot(Point3.Read(profile.AlongDirection)) * (mate.ReverseFoot ? -1 : 1);
-                        if (sign > 0) cut.FootReliefRight = right + mate.FootWidth;
-                        else cut.FootReliefLeft = left - mate.FootWidth;
+                        double relief = mate.FootWidth / Math.Abs(sign);
+                        if (sign > 0) cut.FootReliefRight = right + relief;
+                        else cut.FootReliefLeft = left - relief;
                         if (cut.FootReliefLeft - previousRight < minWeb || end - cut.FootReliefRight < minWeb)
                             throw new InvalidOperationException("Cánh L tại " + slot.Id + " sát đầu hoặc rãnh kế bên. Giảm rộng cánh hoặc đổi khoảng chừa.");
                         cut.FootReliefHeight = mate.ThicknessMeters + .0001;
@@ -116,6 +134,65 @@ namespace ADDIN.Commands.Kadai
                 result.Add(rib.Id, cuts);
             }
             return result;
+        }
+
+        // Test finite rectangles on the base. Intersections of infinite centerlines
+        // outside either sheet are not joints, including the near-parallel case.
+        private static bool Separated(KadaiProfile3D a, KadaiProfile3D b, double[] axis)
+        {
+            double a0 = Dot(a.PointsWorldMeters.Last(), axis);
+            double a1 = Dot(a.PointsWorldMeters[a.PointsWorldMeters.Count - 2], axis);
+            double b0 = Dot(b.PointsWorldMeters.Last(), axis);
+            double b1 = Dot(b.PointsWorldMeters[b.PointsWorldMeters.Count - 2], axis);
+            double pad = (a.ThicknessMeters * Math.Abs(Dot(a.ExtrusionDirection, axis)) +
+                b.ThicknessMeters * Math.Abs(Dot(b.ExtrusionDirection, axis))) / 2;
+            return Math.Max(a0, a1) + pad <= Math.Min(b0, b1) + GeometryTolerance ||
+                Math.Max(b0, b1) + pad <= Math.Min(a0, a1) + GeometryTolerance;
+        }
+
+        internal static void CheckBraceClearance(IList<KadaiProfile3D> profiles)
+        {
+            for (int i = 0; i < profiles.Count; i++)
+            for (int j = 0; j < i; j++)
+            {
+                var a = profiles[i]; var b = profiles[j];
+                if (!Separated(a,b,a.AlongDirection) && !Separated(a,b,a.ExtrusionDirection) &&
+                    !Separated(a,b,b.AlongDirection) && !Separated(a,b,b.ExtrusionDirection))
+                    throw new InvalidOperationException(a.RibId + " cấn " + b.RibId +
+                        ". Giảm chiều dài gân hoặc tăng pitch.");
+            }
+        }
+
+        private static List<KadaiSlotPlan> GuideSlots(KadaiPlan plan, Dictionary<string, KadaiProfile3D> profiles)
+        {
+            var slots = new List<KadaiSlotPlan>();
+            var settings = plan.Settings;
+            foreach (var l in plan.LongRibs)
+            foreach (var c in plan.CrossRibs)
+            {
+                var a = profiles[l.Id];
+                var b = profiles[c.Id];
+                if (Separated(a,b,a.AlongDirection) || Separated(a,b,a.ExtrusionDirection) ||
+                    Separated(a,b,b.AlongDirection) || Separated(a,b,b.ExtrusionDirection)) continue;
+                double cosine = Math.Abs(Dot(a.AlongDirection, b.AlongDirection));
+                string id = l.Id + "_" + c.Id;
+                KadaiSlotPlan Make(KadaiProfile3D owner, KadaiProfile3D mate, double extra, string prefix)
+                {
+                    var n = mate.ExtrusionDirection;
+                    double divisor = Dot(owner.AlongDirection, n);
+                    if (Math.Abs(divisor) < 1e-8)
+                        throw new InvalidOperationException(id + ": hai tấm song song chồng lên nhau. Đổi khoảng chừa hoặc hướng tấm.");
+                    double center = (Dot(mate.PointsWorldMeters.Last(), n) - Dot(owner.PointsWorldMeters.Last(), n)) / divisor;
+                    // Union over both faces of the owner for one normal-through cut.
+                    double width = (mate.ThicknessMeters + owner.ThicknessMeters * cosine) / Math.Abs(divisor);
+                    return new KadaiSlotPlan { Id = prefix + id, OwnerRibId = owner.RibId, CrossingRibId = mate.RibId,
+                        CenterAlongRibMm = center * 1000, LocalCenterMeters = center, WidthMm = width * 1000 + extra,
+                        MatingThicknessMm = mate.ThicknessMeters * 1000, TotalClearanceMm = extra };
+                }
+                slots.Add(Make(a, b, settings.LongSlotExtraMm, "LONG_"));
+                slots.Add(Make(b, a, settings.CrossSlotExtraMm, "CROSS_"));
+            }
+            return slots;
         }
 
         private static bool HasCrossing(KadaiProfile3D a, KadaiProfile3D b)
@@ -231,9 +308,9 @@ namespace ADDIN.Commands.Kadai
                 var notched = new KadaiProfile3D { RibId = blank.RibId, Direction = blank.Direction,
                     Closed = true, ThicknessMeters = blank.ThicknessMeters, AlongDirection = blank.AlongDirection,
                     HeightDirection = blank.HeightDirection, ExtrusionDirection = blank.ExtrusionDirection,
-                    HasPanelContact = blank.HasPanelContact, ValidationMessage = blank.ValidationMessage,
+                    HasPanelContact = blank.HasPanelContact, FollowsGuide = blank.FollowsGuide, ValidationMessage = blank.ValidationMessage,
                     FootWidth = blank.FootWidth, ReverseFoot = blank.ReverseFoot, PanelVNotches = blank.PanelVNotches };
-                if (plan.Settings.OrientationHole != null)
+                if (plan.Settings.OrientationHole != null && (plan.Settings.Braces == null || blank.Direction == plan.Settings.PanelRibDirection))
                 {
                     blank.OrientationHole = PlaceOrientationHole(plan.Settings.OrientationHole, blank, perimeter,
                         points[contourCount][0]);

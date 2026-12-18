@@ -203,15 +203,7 @@ namespace ADDIN.UI
         }
         internal static VCutPropertySetupCommand.BendRow CloneRow(VCutPropertySetupCommand.BendRow row)
         {
-            return new VCutPropertySetupCommand.BendRow {
-                Feature = row.Feature, FeatureType = row.FeatureType, BendAngleDeg = row.BendAngleDeg,
-                FeatureId = row.FeatureId, FeatureName = row.FeatureName,
-                Material = row.Material, ModelThicknessMm = row.ModelThicknessMm,
-                BendRadiusMm = row.BendRadiusMm, Table = row.Table, TableSource = row.TableSource,
-                TableRevision = row.TableRevision,
-                TableThicknessMm = row.TableThicknessMm, TableValueMm = row.TableValueMm,
-                TableError = row.TableError, WrongBendTable = row.WrongBendTable, IsGrooveTable = row.IsGrooveTable,
-                ValueMm = row.ValueMm, OriginalKind = row.OriginalKind, Kind = row.Kind, MinimumContext = row.MinimumContext, PersistentId = row.PersistentId, DraftConflict = row.DraftConflict };
+            return VCutPropertySetupCommand.SnapshotRow(row);
         }
     }
 

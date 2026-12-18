@@ -62,6 +62,7 @@ namespace ADDIN.Commands.AutoFrameJoint
             internal double[] E0World;
             internal double[] E1World;
             internal double Length;
+            internal double BendReach;
         }
 
         internal sealed class PeerLinkPlan
@@ -77,6 +78,9 @@ namespace ADDIN.Commands.AutoFrameJoint
             internal double LongitudinalGap;
             internal double EdgeLength;
             internal double[] PierceWorld;
+            internal double OffsetAtQ0;
+            internal double OffsetAtQ1;
+            internal bool HasMiterEdgeOffset => OffsetAtQ0 > 0 || OffsetAtQ1 > 0;
         }
 
         internal static class OneWayLinkMath
@@ -481,6 +485,21 @@ namespace ADDIN.Commands.AutoFrameJoint
                     double alignNeg = BisectorAlignment(uW, dENeg, dBis);
                     if (Math.Max(alignPos, alignNeg) > 0.99995)
                     {
+                        var bendAnchor = FindProjectedBendEdge(slaveBaseEdges, single.Item1,
+                            anchorAtQ0 ? q1World : q0World, nSk);
+                        if (bendAnchor != null)
+                        {
+                            return new PeerLinkPlan
+                            {
+                                Kind = PeerLinkKind.MiterTwoPoint,
+                                CandidateIndex = anchorAtQ0 ? single.Item1.Index : bendAnchor.Item1.Index,
+                                SecondaryCandidateIndex = anchorAtQ0 ? bendAnchor.Item1.Index : single.Item1.Index,
+                                BisectorAnchorAtQ0 = anchorAtQ0,
+                                OffsetAtQ0 = anchorAtQ0 ? 0 : bendAnchor.Item2,
+                                OffsetAtQ1 = anchorAtQ0 ? bendAnchor.Item2 : 0,
+                                Distance = bendAnchor.Item2
+                            };
+                        }
                         return new PeerLinkPlan
                         {
                             Kind = PeerLinkKind.MiterOnePointBisector,
@@ -496,12 +515,38 @@ namespace ADDIN.Commands.AutoFrameJoint
                 return null;
             }
 
-            private static double BisectorAlignment(double[] uW, double[] uL, double[] dBis)
+            private static Tuple<PeerEdgeCandidate, double> FindProjectedBendEdge(
+                IList<PeerEdgeCandidate> candidates, PeerEdgeCandidate exact, double[] endpoint, double[] normal)
+            {
+                double[] referenceDirection = LayerMath.Unit(LayerMath.Sub(exact.E1World, exact.E0World));
+                Tuple<PeerEdgeCandidate, double> best = null;
+                foreach (var candidate in candidates)
+                {
+                    if (candidate == null || candidate.Index == exact.Index || candidate.BendReach <= Eps) continue;
+                    double[] span = LayerMath.Sub(candidate.E1World, candidate.E0World);
+                    double extent = LayerMath.Norm(span);
+                    if (extent < MinEdgeLength) continue;
+                    double[] along = LayerMath.Mul(span, 1.0 / extent);
+                    if (Math.Abs(LayerMath.Dot(along, normal)) > 1e-4 ||
+                        Math.Abs(LayerMath.Dot(along, referenceDirection)) < 0.99999) continue;
+                    double[] delta = LayerMath.Sub(endpoint, candidate.E0World);
+                    double station = LayerMath.Dot(delta, along);
+                    double offset = Math.Abs(LayerMath.Dot(delta, LayerMath.Unit(LayerMath.Cross(normal, along))));
+                    if (station < -Eps || station > extent + Eps || offset <= Eps ||
+                        offset > candidate.BendReach || Math.Abs(LayerMath.Dot(delta, normal)) > candidate.BendReach ||
+                        (best != null && offset >= best.Item2)) continue;
+                    best = Tuple.Create(candidate, offset);
+                }
+                return best;
+            }
+
+            internal static double BisectorAlignment(double[] uW, double[] uL, double[] dBis)
             {
                 double[] sum = LayerMath.Add(uW, uL);
                 double norm = LayerMath.Norm(sum);
-                if (norm <= 1e-6) return -1.0;
-                return LayerMath.Dot(LayerMath.Mul(sum, 1.0 / norm), dBis);
+                if (norm <= 1e-6) return 0.0;
+                // Reversing a sketch segment does not change the bisector line.
+                return Math.Abs(LayerMath.Dot(LayerMath.Mul(sum, 1.0 / norm), dBis));
             }
         }
 
@@ -509,74 +554,269 @@ namespace ADDIN.Commands.AutoFrameJoint
 
         #region Own-Part Longitudinal Datum
 
-        /// <summary>
-        /// Finds an immutable longitudinal straight <c>SMBaseFlange</c> (non-<c>AFJ_*</c>) <see cref="Edge"/>
-        /// on <paramref name="supportFace"/> parallel to <c>strip.Axis</c>. Because it never touches any
-        /// opposite-end vertex or any <c>AFJ_*</c> cut edge, cutting both ends of a beam is 100% decoupled.
-        /// </summary>
-        private static void FindImmutableLongitudinalEdgeOnFace(
-            Face2 supportFace, LayerStrip strip, LayerSliceSpec sl,
-            out Edge primaryLongEdge, out double vRefOnStrip)
+        private const double WidthDatumTolerance = 5e-7;
+
+        private sealed class StockWidthEdge
         {
-            primaryLongEdge = null;
-            vRefOnStrip = 0.0;
-            double lowV = sl.LowV;
-            double highV = sl.HighV;
+            internal Edge Edge;
+            internal double V, SkinDistance, Length;
+        }
 
-            var immutableEdges = new List<Tuple<Edge, double, double>>(); // Edge, vCoord, length
-            var fallbackEdges = new List<Tuple<Edge, double, double>>();
+        private sealed class WidthBoundary
+        {
+            internal StockWidthEdge Near, MidpointOther;
+            internal double Coordinate => MidpointOther == null ? Near.V : (Near.V + MidpointOther.V) / 2.0;
+        }
 
-            foreach (Edge e in ArrayOf(supportFace.GetEdges()).OfType<Edge>())
+        private sealed class SliceWidthReferences
+        {
+            internal WidthBoundary Low, High;
+            internal StockEndReference End;
+        }
+
+        private sealed class StockEndReference
+        {
+            internal object Entity;
+            internal double[] NativePoint;
+            internal double Station;
+        }
+
+        private sealed class StockEndGuide
+        {
+            internal int SketchId;
+            internal string SegmentId;
+        }
+
+        private static SliceWidthReferences ResolveSliceWidthReferences(ISldWorks app, OwnedPartMutation mut,
+            LayerStrip strip, LayerSliceSpec slice)
+        {
+            // At a bend the silhouette edge can be on the adjacent skin, outside the selected Face2.
+            double outerRadius = Math.Max(strip.DefaultRadius + strip.Thickness,
+                Math.Max(strip.BendToPrevious?.OuterRadius ?? 0, strip.BendToNext?.OuterRadius ?? 0));
+            double normalOff = slice.UseInnerSkin ? strip.Thickness : 0;
+            var edges = new List<StockWidthEdge>();
+            StockEndReference end = null;
+            double bestEndDistance = double.PositiveInfinity;
+            double sliceCenter = 0.5 * (slice.LowV + slice.HighV);
+            foreach (Edge edge in ArrayOf(AfjNativeCutCommit.CurrentBody(mut.Part).GetEdges()).OfType<Edge>())
             {
-                Curve c = e.GetCurve() as Curve;
-                if (c == null || !c.IsLine()) continue;
-                Vertex v1 = e.GetStartVertex() as Vertex, v2 = e.GetEndVertex() as Vertex;
-                if (v1 == null || v2 == null) continue;
-                double[] p1 = v1.GetPoint() as double[], p2 = v2.GetPoint() as double[];
-                if (p1 == null || p2 == null || p1.Length < 3 || p2.Length < 3) continue;
-                double[] d = LayerMath.Sub(p2, p1);
-                double len = LayerMath.Norm(d);
-                if (len < 1e-4) continue;
-                if (Math.Abs(LayerMath.Dot(LayerMath.Mul(d, 1.0 / len), strip.Axis)) < 0.99999) continue;
+                var curve = edge.GetCurve() as Curve;
+                if (curve == null || !curve.IsLine()) continue;
+                var v0 = edge.GetStartVertex() as Vertex;
+                var v1 = edge.GetEndVertex() as Vertex;
+                var p0 = v0?.GetPoint() as double[];
+                var p1 = v1?.GetPoint() as double[];
+                if (p0 == null || p1 == null || p0.Length < 3 || p1.Length < 3) continue;
+                var delta = LayerMath.Sub(p1, p0);
+                double length = LayerMath.Norm(delta);
+                if (length < 1e-4) continue;
 
-                double vCoord = LayerMath.Dot(LayerMath.Sub(p1, strip.A), strip.U);
-                bool hasAfjOwner = false;
-                object[] adjFaces = e.GetTwoAdjacentFaces2() as object[];
-                if (adjFaces != null)
+                var local = LayerMath.Sub(p0, strip.A);
+                double v = LayerMath.Dot(local, strip.U);
+                double distance = Math.Abs(LayerMath.Dot(local, strip.Normal) - normalOff);
+                bool widthEdge = LayerMath.Norm(LayerMath.Cross(delta, strip.Axis)) <= WidthDatumTolerance &&
+                    distance <= strip.Thickness + outerRadius + WidthDatumTolerance &&
+                    v >= strip.PhysicalMinV - outerRadius && v <= strip.PhysicalMaxV + outerRadius;
+                double station = LayerMath.Dot(p0, strip.Axis);
+                double alongV = LayerMath.Dot(delta, strip.U);
+                bool endEdge = Math.Abs(station - strip.High) <= WidthDatumTolerance &&
+                    Math.Abs(LayerMath.Dot(p1, strip.Axis) - strip.High) <= WidthDatumTolerance && Math.Abs(alongV) >= 1e-4;
+                if (!widthEdge && !endEdge) continue;
+
+                var owners = ArrayOf(edge.GetTwoAdjacentFaces2()).OfType<Face2>().Select(f => f.GetFeature() as Feature).ToArray();
+                if (owners.Length != 2 || owners.Any(owner => owner == null || !mut.OriginalFeatureIds.Contains(owner.GetID()) ||
+                    (owner.Name ?? "").StartsWith("AFJ_", StringComparison.OrdinalIgnoreCase)))
+                    continue;
+                if (widthEdge)
+                    edges.Add(new StockWidthEdge { Edge = edge, V = v, SkinDistance = distance, Length = length });
+                if (endEdge)
                 {
-                    foreach (Face2 f in adjFaces.OfType<Face2>())
+                    double fraction = LayerMath.Clamp((sliceCenter - v) / alongV, 0, 1);
+                    var nearest = LayerMath.Add(p0, LayerMath.Mul(delta, fraction));
+                    var centerAtEnd = StripNativePoint(strip, strip.High, sliceCenter, normalOff);
+                    double endDistance = LayerMath.Norm(LayerMath.Sub(nearest, centerAtEnd));
+                    if (endDistance < bestEndDistance)
                     {
-                        Feature owner = f.GetFeature() as Feature;
-                        if (owner != null && (owner.Name ?? "").StartsWith("AFJ_", StringComparison.OrdinalIgnoreCase))
-                        {
-                            hasAfjOwner = true;
-                            break;
-                        }
+                        end = new StockEndReference { Entity = edge, NativePoint = centerAtEnd, Station = strip.High };
+                        bestEndDistance = endDistance;
                     }
                 }
-
-                var entry = Tuple.Create(e, vCoord, len);
-                if (!hasAfjOwner) immutableEdges.Add(entry);
-                else fallbackEdges.Add(entry);
             }
 
-            var pool = immutableEdges.Count > 0 ? immutableEdges : fallbackEdges;
-            if (pool.Count == 0)
-                throw new InvalidOperationException("APPLY: Face2 không có cạnh dọc gốc Base-Flange để neo Sketch");
+            Need(edges.Count > 0, "APPLY: không tìm được cạnh dọc 3D của biên dạng để ràng buộc bề rộng " + slice.EvidenceId);
+            if (end != null)
+            {
+                var edge = (mut.Component.GetCorrespondingEntity(end.Entity) ?? mut.Component.GetCorresponding(end.Entity)) as Edge;
+                if (edge != null && app.IsSame(((IEntity)edge).GetComponent(), mut.Component) == (int)swObjectEquality.swObjectSame)
+                    end.Entity = edge;
+                else
+                    end = null;
+            }
+            return new SliceWidthReferences
+            {
+                Low = ResolveWidthBoundary(app, mut, edges, strip, slice.LowV, slice.LowAtFlatMidpoint),
+                High = ResolveWidthBoundary(app, mut, edges, strip, slice.HighV, slice.HighAtFlatMidpoint),
+                End = end
+            };
+        }
 
-            var collinear = pool
-                .Where(t => Math.Abs(t.Item2 - lowV) <= 2e-6 || Math.Abs(t.Item2 - highV) <= 2e-6)
-                .OrderBy(t => Math.Abs(t.Item2 - lowV) <= 2e-6 ? 0 : 1)
-                .ThenByDescending(t => t.Item3)
-                .FirstOrDefault();
+        private static WidthBoundary ResolveWidthBoundary(ISldWorks app, OwnedPartMutation mut, List<StockWidthEdge> edges,
+            LayerStrip strip, double target, bool useMidpoint)
+        {
+            StockWidthEdge near = NearestWidthEdge(edges, useMidpoint ? strip.FlatMinV : target);
+            if (useMidpoint)
+            {
+                var far = NearestWidthEdge(edges, strip.FlatMaxV);
+                if (far.V - near.V > 2 * WidthDatumTolerance)
+                    return new WidthBoundary { Near = ContextWidthEdge(app, mut, near), MidpointOther = ContextWidthEdge(app, mut, far) };
+                near = NearestWidthEdge(edges, target);
+            }
+            return new WidthBoundary { Near = ContextWidthEdge(app, mut, near) };
+        }
 
-            var chosen = collinear ?? pool
-                .OrderByDescending(t => Math.Abs(t.Item2 - lowV))
-                .ThenByDescending(t => t.Item3)
-                .First();
+        private static StockWidthEdge NearestWidthEdge(IEnumerable<StockWidthEdge> edges, double target)
+        {
+            return edges.OrderBy(edge => Math.Round(Math.Abs(edge.V - target) / WidthDatumTolerance))
+                .ThenBy(edge => edge.SkinDistance).ThenByDescending(edge => edge.Length).First();
+        }
 
-            primaryLongEdge = chosen.Item1;
-            vRefOnStrip = chosen.Item2;
+        private static StockWidthEdge ContextWidthEdge(ISldWorks app, OwnedPartMutation mut, StockWidthEdge source)
+        {
+            var edge = (mut.Component.GetCorrespondingEntity(source.Edge) ?? mut.Component.GetCorresponding(source.Edge)) as Edge;
+            Need(edge != null && app.IsSame(((IEntity)edge).GetComponent(), mut.Component) == (int)swObjectEquality.swObjectSame,
+                "APPLY: không ánh xạ được cạnh 3D dùng ràng buộc bề rộng của Frame");
+            return new StockWidthEdge { Edge = edge, V = source.V };
+        }
+
+        private static void BindWidthBoundary(ISldWorks app, ModelDoc2 assembly, Sketch sketch, WidthBoundary reference,
+            double target, SketchSegment boundary, SketchPoint capPoint, SketchSegment cap,
+            Func<double, double[]> atCap, Func<double[], double[]> toWorld, string evidence)
+        {
+            int collinear = (int)swConstraintType_e.swConstraintType_COLINEAR;
+            int coincident = (int)swConstraintType_e.swConstraintType_COINCIDENT;
+            int parallel = (int)swConstraintType_e.swConstraintType_PARALLEL;
+            int midpoint = (int)swConstraintType_e.swConstraintType_ATMIDDLE;
+            int perpendicular = (int)swConstraintType_e.swConstraintType_PERPENDICULAR;
+            var stock = reference.Near.Edge;
+            double offset = target - reference.Coordinate;
+            bool atReference = Math.Abs(offset) <= WidthDatumTolerance;
+            if (reference.MidpointOther == null && atReference)
+            {
+                if (IsRelationAllowed(sketch, collinear, boundary, stock))
+                    AddSketchRelation(sketch, collinear, boundary, stock);
+                else
+                {
+                    AddSketchRelation(sketch, parallel, boundary, stock);
+                    AddSketchRelation(sketch, coincident, capPoint, stock);
+                }
+                Trace.WriteLine("[AFJ-WIDTH] EDGE " + evidence);
+                return;
+            }
+
+            AddSketchRelation(sketch, parallel, boundary, stock);
+            SketchSegment span = null;
+            if (reference.MidpointOther != null)
+            {
+                span = CreateConstructionGuide(assembly, sketch, atCap(reference.Near.V), atCap(reference.MidpointOther.V));
+                AddSketchRelation(sketch, collinear, span, cap);
+                AddSketchRelation(sketch, coincident, SegStart(span), stock);
+                AddSketchRelation(sketch, coincident, SegEnd(span), reference.MidpointOther.Edge);
+                if (atReference)
+                {
+                    AddSketchRelation(sketch, midpoint, capPoint, span);
+                    Trace.WriteLine("[AFJ-WIDTH] MIDPOINT " + evidence);
+                    return;
+                }
+            }
+
+            // A split overlap or an overrun beyond a bend can be offset from the live geometric datum.
+            // Dimension only that offset. Each side still follows its own physical width reference.
+            var from = atCap(reference.Coordinate);
+            var to = atCap(target);
+            var guide = CreateConstructionGuide(assembly, sketch, from, to);
+            if (span == null)
+            {
+                AddSketchRelation(sketch, coincident, SegStart(guide), stock);
+                AddSketchRelation(sketch, perpendicular, guide, stock);
+            }
+            else
+            {
+                AddSketchRelation(sketch, midpoint, SegStart(guide), span);
+            }
+            if (app.IsSame(SegEnd(guide), capPoint) != (int)swObjectEquality.swObjectSame)
+                AddSketchRelation(sketch, coincident, SegEnd(guide), capPoint);
+            var direction = LayerMath.Unit(LayerMath.Sub(to, from));
+            var label = LayerMath.Add(LayerMath.Mul(LayerMath.Add(from, to), 0.5),
+                new[] { -0.004 * direction[1], 0.004 * direction[0], 0.0 });
+            AddAlignedSegmentLengthDimension(assembly, guide, toWorld(label), Math.Abs(offset));
+            Trace.WriteLine("[AFJ-WIDTH] " + (span == null ? "EDGE_OFFSET " : "MIDPOINT_OVERLAP ") + evidence +
+                " offset_mm=" + (offset * 1000).ToString("F4", CultureInfo.InvariantCulture));
+        }
+
+        private static SketchSegment CreateConstructionGuide(ModelDoc2 assembly, Sketch sketch, double[] start, double[] end)
+        {
+            var manager = assembly.SketchManager;
+            bool oldAddToDb = manager.AddToDB;
+            SketchSegment guide;
+            try
+            {
+                manager.AddToDB = true;
+                guide = manager.CreateLine(start[0], start[1], 0, end[0], end[1], 0);
+                Need(guide != null, "APPLY: không tạo được đường gióng trong Sketch cắt");
+                guide.ConstructionGeometry = true;
+            }
+            finally
+            {
+                manager.AddToDB = oldAddToDb;
+            }
+            return ReacquireSegmentsById(sketch, new[] { guide })[0];
+        }
+
+        private static SketchSegment TryAnchorClosureToStockEnd(ModelDoc2 assembly, Sketch sketch,
+            LayerStrip strip, LayerSliceSpec slice, StockEndReference end, double[] partToSketch,
+            out double[] start, out double[] finish)
+        {
+            start = finish = null;
+            if (end == null) return null;
+            double allowance = slice.CapX - end.Station;
+            start = TransformPoint(end.NativePoint, partToSketch);
+            finish = TransformPoint(LayerMath.Add(end.NativePoint, LayerMath.Mul(strip.Axis, allowance)), partToSketch);
+            // Keep the guide endpoint distinct from a subsequently created contour corner.
+            var transverse = LayerMath.Unit(LayerMath.Sub(finish, start));
+            var seededFinish = LayerMath.Add(finish, new[] { -transverse[1] * 0.0001, transverse[0] * 0.0001, 0.0 });
+            var guide = CreateConstructionGuide(assembly, sketch, start, seededFinish);
+            int coincident = (int)swConstraintType_e.swConstraintType_COINCIDENT;
+            if (IsRelationAllowed(sketch, coincident, SegStart(guide), end.Entity))
+            {
+                AddSketchRelation(sketch, coincident, SegStart(guide), end.Entity);
+                return guide;
+            }
+
+            assembly.ClearSelection2(true);
+            Need(guide.Select4(false, null), "APPLY: không chọn lại được đường gióng đầu phôi thử nghiệm");
+            assembly.EditDelete();
+            Need(!ArrayOf(sketch.GetSketchSegments()).OfType<SketchSegment>().Any(),
+                "APPLY: chưa dọn được đường gióng đầu phôi thử nghiệm");
+            return null;
+        }
+
+        private static StockEndReference ResolveStockEndFromGuide(OwnedPartMutation mut, LayerStrip strip, StockEndGuide guide)
+        {
+            if (guide == null) return null;
+            var feature = FindFeatureById(mut.Part, guide.SketchId);
+            var sketch = feature?.GetSpecificFeature2() as Sketch;
+            if (sketch == null || !IsHealthySharedMiterSketch(feature)) return null;
+            var segment = ArrayOf(sketch.GetSketchSegments()).OfType<SketchSegment>().SingleOrDefault(s =>
+                s is SketchLine && s.ConstructionGeometry && SegmentObjectId(s) == guide.SegmentId);
+            if (segment == null) return null;
+            var point = SegStart(segment);
+            var inverse = sketch.ModelToSketchTransform?.Inverse() as MathTransform;
+            if (point == null || !(inverse?.ArrayData is double[] matrix)) return null;
+            var native = TransformPoint(new[] { point.X, point.Y, point.Z }, matrix);
+            double station = LayerMath.Dot(native, strip.Axis);
+            if (Math.Abs(station - strip.High) > 2 * WidthDatumTolerance) return null;
+            var context = (mut.Component.GetCorrespondingEntity(point) ?? mut.Component.GetCorresponding(point)) as SketchPoint;
+            return context == null ? null : new StockEndReference { Entity = context, NativePoint = native, Station = station };
         }
 
         #endregion
@@ -630,6 +870,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                 full.EvidenceId = mut.FrameLabel + ":SHARED_MITER:" + group.Key.ToString(CultureInfo.InvariantCulture);
                 full.LowV = pair[0].LowV;
                 full.HighV = pair[1].HighV;
+                full.LowAtFlatMidpoint = full.HighAtFlatMidpoint = false;
                 double x0 = full.Intercept + full.Slope * full.LowV;
                 double x1 = full.Intercept + full.Slope * full.HighV;
                 full.CapX = ComputeSafeCapX(strip, x0, x1);
@@ -645,16 +886,15 @@ namespace ADDIN.Commands.AutoFrameJoint
 
                 EnsureAssemblyRestored(app, assembly, asm);
                 var face = ReacquireLiveSupportFace(mut.Part, strip, false, mut.OriginalFeatureIds);
-                FindImmutableLongitudinalEdgeOnFace(face, strip, full, out Edge edge, out double v);
+                var width = ResolveSliceWidthReferences(app, mut, strip, full);
                 var contextFace = (mut.Component.GetCorrespondingEntity(face) ?? mut.Component.GetCorresponding(face)) as Face2;
-                var contextEdge = (mut.Component.GetCorrespondingEntity(edge) ?? mut.Component.GetCorresponding(edge)) as Edge;
-                Need(contextFace != null && contextEdge != null &&
+                Need(contextFace != null &&
                     app.IsSame(((IEntity)contextFace).GetComponent(), mut.Component) == (int)swObjectEquality.swObjectSame,
                     "APPLY: không ánh xạ được mặt và cạnh gốc cho đường giao chung");
                 EnterLayerPartEdit(app, assembly, asm, mut);
-                string segmentId = CreateFullyConstrainedLayerSketch(app, assembly, mut, strip, full, v,
-                    contextFace, contextEdge, new List<ResolvedPeerEdgeLink> { link }, "SHARED_MITER_ANCHOR",
-                    out int sketchId, out _, out _, out _, out _, out _, constructionOnly: true);
+                string segmentId = CreateFullyConstrainedLayerSketch(app, assembly, mut, strip, full,
+                    contextFace, width, new List<ResolvedPeerEdgeLink> { link }, "SHARED_MITER_ANCHOR",
+                    out int sketchId, out _, out _, out _, out _, out _, out _, constructionOnly: true);
                 asm.EditAssembly();
                 RecordAnyNewPartFeatures(mut);
                 var feature = FindFeatureById(mut.Part, sketchId);
@@ -700,15 +940,22 @@ namespace ADDIN.Commands.AutoFrameJoint
             // the joint rotates. Piercing an original edge on that face
             // keeps the anchor on its physical plane.
             double gap = AfjManufacturingConventions.AssemblyFitGap;
-            if (slice.IsMiter || Math.Abs(slice.Slope) > Eps || slice.HighV - slice.LowV < 3 * strip.Thickness ||
-                edgeLink == null || edgeLink.Plan.Kind != PeerLinkKind.ParallelOffset || edgeLink.Plan.Distance < 2 * gap)
+            bool stepWall = slice.FollowsStepBlockingFace;
+            if (slice.IsMiter || Math.Abs(slice.Slope) > Eps || slice.HighV - slice.LowV < 3 * strip.Thickness)
+                return null;
+            if (!stepWall && (edgeLink == null || edgeLink.Plan.Kind != PeerLinkKind.ParallelOffset || edgeLink.Plan.Distance < 2 * gap))
                 return null;
 
+            // A wall beside the step can sit back by the local bend envelope. The exact
+            // station comes from the checked Cut Plan and the finite face below.
+            double maxNormalGap = stepWall ? strip.Thickness + strip.DefaultRadius + gap : 3 * gap;
+            double minApproach = stepWall ? Eps : 0.8;
             var q0 = TransformPoint(slice.PolygonNative[1], strip.WorldMatrix);
             var q1 = TransformPoint(slice.PolygonNative[2], strip.WorldMatrix);
             var along = LayerMath.Unit(LayerMath.Sub(q1, q0));
             var mid = LayerMath.Mul(LayerMath.Add(q0, q1), 0.5);
             var inward = TransformVector(slice.CutDirectionNative, strip.WorldMatrix);
+            double otherSkinOffset = slice.UseInnerSkin ? -strip.Thickness : strip.Thickness;
             var worldToMaster = ((MathTransform)master.Component.GetTotalTransform(false).Inverse()).ArrayData as double[];
             if (worldToMaster == null) return null;
 
@@ -729,20 +976,26 @@ namespace ADDIN.Commands.AutoFrameJoint
                     face.FaceInSurfaceSense());
                 var normal = TransformVector(localNormal, masterToWorld);
                 double approach = -LayerMath.Dot(normal, strip.WorldAxis);
-                if (approach < 0.8 || Math.Abs(LayerMath.Dot(normal, along)) > Eps ||
+                if (approach < minApproach || Math.Abs(LayerMath.Dot(normal, along)) > Eps ||
                     LayerMath.Dot(normal, inward) < -Eps)
                     continue;
 
                 var origin = TransformPoint(plane.Skip(3).Take(3).ToArray(), masterToWorld);
                 double normalGap = LayerMath.Dot(LayerMath.Sub(mid, origin), normal);
-                if (normalGap < gap - Eps || normalGap > 3 * gap || normalGap > bestNormalGap + Eps)
+                if (normalGap < gap - Eps || normalGap > maxNormalGap || normalGap > bestNormalGap + Eps)
                     continue;
 
-                var foot = TransformPoint(LayerMath.Sub(mid, LayerMath.Mul(normal, normalGap)), worldToMaster);
-                var nearest = face.GetClosestPointOn(foot[0], foot[1], foot[2]) as double[];
-                if (nearest == null || nearest.Length < 3 ||
-                    LayerMath.Norm(LayerMath.Sub(nearest.Take(3).ToArray(), foot)) > Eps)
-                    continue;
+                var foot = LayerMath.Sub(mid, LayerMath.Mul(normal, normalGap));
+                bool reachesFaceOnSketchSkin = IsOnTrimmedFace(face, TransformPoint(foot, worldToMaster));
+                if (!reachesFaceOnSketchSkin)
+                {
+                    // The finite contact can end between the two skins of an oblique sheet.
+                    // Confirm it on the opposite skin before using the same line's extension.
+                    if (!stepWall) continue;
+                    var otherFoot = LayerMath.Add(foot, LayerMath.Mul(strip.WorldNormal, otherSkinOffset));
+                    otherFoot = LayerMath.Sub(otherFoot, LayerMath.Mul(normal, LayerMath.Dot(LayerMath.Sub(otherFoot, origin), normal)));
+                    if (!IsOnTrimmedFace(face, TransformPoint(otherFoot, worldToMaster))) continue;
+                }
 
                 double expectedOffset = normalGap / approach;
                 foreach (Edge nativeEdge in ArrayOf(face.GetEdges()).OfType<Edge>())
@@ -766,7 +1019,12 @@ namespace ADDIN.Commands.AutoFrameJoint
                         continue;
 
                     double t = LayerMath.Dot(LayerMath.Sub(q0, w0), strip.WorldNormal) / outOfPlane;
-                    if (t <= 0 || t >= 1) continue;
+                    if (t <= 0 || t >= 1)
+                    {
+                        double toEdge = (LayerMath.Clamp(t, 0.0, 1.0) - t) * outOfPlane;
+                        if (!stepWall || reachesFaceOnSketchSkin || toEdge * otherSkinOffset < 0 ||
+                            Math.Abs(toEdge) > strip.Thickness + Eps) continue;
+                    }
                     var intersection = LayerMath.Add(w0, LayerMath.Mul(delta, t));
                     var fromSeam = LayerMath.Sub(intersection, mid);
                     double reach = Math.Abs(LayerMath.Dot(fromSeam, along));
@@ -795,6 +1053,13 @@ namespace ADDIN.Commands.AutoFrameJoint
                     " normal_mm=" + (normalGap * 1000).ToString("F6", CultureInfo.InvariantCulture) + " pierce=" + (best != null));
             }
             return best;
+        }
+
+        private static bool IsOnTrimmedFace(Face2 face, double[] point)
+        {
+            var nearest = face.GetClosestPointOn(point[0], point[1], point[2]) as double[];
+            return nearest != null && nearest.Length >= 3 &&
+                LayerMath.Norm(LayerMath.Sub(nearest.Take(3).ToArray(), point)) <= Eps;
         }
 
         private sealed class OwnSeamSketchPointRecord
@@ -848,6 +1113,7 @@ namespace ADDIN.Commands.AutoFrameJoint
 
             var nativeEdges = new List<Edge>();
             var candidates = new List<PeerEdgeCandidate>();
+            double thickness = slaveStrips.Max(strip => strip.Thickness);
 
             foreach (Edge e in ArrayOf(slaveLive.GetEdges()).OfType<Edge>())
             {
@@ -870,6 +1136,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                 if (adjFaces == null || adjFaces.Length == 0) continue;
                 bool touchesAfj = false;
                 bool hasBaseOwner = false;
+                double bendRadius = 0;
                 foreach (Face2 f in adjFaces.OfType<Face2>())
                 {
                     Feature owner = f.GetFeature() as Feature;
@@ -882,6 +1149,9 @@ namespace ADDIN.Commands.AutoFrameJoint
                     }
                     if (baseIds.Count == 0 || baseIds.Contains(owner.GetID()))
                         hasBaseOwner = true;
+                    var surface = f.GetSurface() as Surface;
+                    if (surface != null && surface.IsCylinder() && surface.CylinderParams is double[] cylinder && cylinder.Length >= 7)
+                        bendRadius = Math.Max(bendRadius, cylinder[6]);
                 }
                 if (touchesAfj || !hasBaseOwner) continue;
 
@@ -897,7 +1167,8 @@ namespace ADDIN.Commands.AutoFrameJoint
                     Index = idx,
                     E0World = w0,
                     E1World = w1,
-                    Length = lenWorld
+                    Length = lenWorld,
+                    BendReach = bendRadius > Eps ? bendRadius + thickness : 0
                 });
             }
 
@@ -965,7 +1236,7 @@ namespace ADDIN.Commands.AutoFrameJoint
             if (records == null || strip == null || sl == null || sl.PolygonNative == null || sl.PolygonNative.Length < 4)
                 return;
             bool isStraight = Math.Abs((sl.Intercept + sl.Slope * sl.HighV) - (sl.Intercept + sl.Slope * sl.LowV)) <= 1e-7;
-            if (isStraight) return;
+            if (isStraight && !sl.SharesStepStation) return;
 
             for (int k = 1; k <= 2; k++)
             {
@@ -1004,7 +1275,7 @@ namespace ADDIN.Commands.AutoFrameJoint
             double[] l1MidNative = LayerMath.Mul(LayerMath.Add(sl.PolygonNative[1], sl.PolygonNative[2]), 0.5);
             var match = ownSeamPoints
                 .Where(r => Math.Abs(r.AxialStation - sl.Intercept) <= OneWayLinkMath.MaxLinkDistance)
-                .OrderBy(r => Math.Abs(r.AxialStation - sl.Intercept) <= 2e-5 ? 0 : 1)
+                .OrderBy(r => Math.Abs(r.AxialStation - sl.Intercept) <= OneWayLinkMath.CollinearTolerance ? 0 : 1)
                 .ThenBy(r => Math.Round(Math.Abs(r.AxialStation - sl.Intercept), 6))
                 .ThenBy(r => LayerMath.Norm(LayerMath.Sub(r.PointNative, l1MidNative)))
                 .FirstOrDefault();
@@ -1031,17 +1302,24 @@ namespace ADDIN.Commands.AutoFrameJoint
                 ?? ownMut.Component.GetCorresponding(nativePt)) as SketchPoint;
             if (ctxPt == null) return null;
 
-            double dist = Math.Abs(match.AxialStation - sl.Intercept);
+            // A nearby point can identify a sibling sketch without lying on the
+            // planned seam. Resolve its actual position after the preceding cuts.
+            var toPart = m2s.Inverse() as MathTransform;
+            var skToPart = toPart == null ? null : toPart.ArrayData as double[];
+            if (skToPart == null || skToPart.Length < 16) return null;
+            double[] livePoint = TransformPoint(new[] { nativePt.X, nativePt.Y, 0.0 }, skToPart);
+            double dist = Math.Abs(LayerMath.Dot(LayerMath.Sub(livePoint, l1MidNative), strip.Axis));
+            if (!LayerMath.Finite(dist) || dist > OneWayLinkMath.MaxLinkDistance) return null;
             return new ResolvedPeerEdgeLink
             {
                 Plan = new PeerLinkPlan
                 {
-                    Kind = dist <= 2e-5 ? PeerLinkKind.OwnSketchPointCoincident : PeerLinkKind.OwnSketchPointOffset,
+                    Kind = dist <= OneWayLinkMath.CollinearTolerance ? PeerLinkKind.OwnSketchPointCoincident : PeerLinkKind.OwnSketchPointOffset,
                     IsOwnPartEdge = true,
                     Distance = dist
                 },
                 CtxOwnSketchPoint = ctxPt,
-                OwnPointNative = match.PointNative
+                OwnPointNative = livePoint
             };
         }
 
@@ -1242,7 +1520,10 @@ namespace ADDIN.Commands.AutoFrameJoint
                 };
                 if (basePlan.Kind == PeerLinkKind.MiterOnePointBisector)
                     TryAttachAuxSetbackEdgeForBisectorWeb(app, masterStrip, sl, allMasterSlices, slaveBaseCache, resolved);
-                results.Add(resolved);
+                if (baseIsExact && results.Count > 0 && results[0].Plan.Kind == PeerLinkKind.OwnSketchPointOffset)
+                    results.Insert(0, resolved);
+                else
+                    results.Add(resolved);
                 return results;
             }
             catch (Exception ex)
@@ -1332,20 +1613,21 @@ namespace ADDIN.Commands.AutoFrameJoint
         /// Stage 2 (Slave only): resolves a strict one-way Assembly-context linear <see cref="Edge"/>
         /// on the ALREADY-COMMITTED Master solid (<paramref name="masterMut"/>) BEFORE entering <c>EditPart2</c>.
         /// </summary>
-        private static ResolvedPeerEdgeLink TryResolveOneWayPeerLinkForLoserSlice(
+        private static List<ResolvedPeerEdgeLink> ResolveOneWayPeerLinksForLoserSlice(
             ISldWorks app, OwnedPartMutation masterMut, double[] masterWorldMat,
             LayerStrip loserStrip, LayerSliceSpec sl, double fitGap)
         {
+            var links = new List<ResolvedPeerEdgeLink>();
             if (masterMut == null || masterWorldMat == null || loserStrip == null || sl == null ||
                 sl.PolygonNative == null || sl.PolygonNative.Length < 4)
             {
-                return null;
+                return links;
             }
 
             try
             {
                 Body2 masterLive = AfjNativeCutCommit.CurrentBody(masterMut.Part);
-                if (masterLive == null) return null;
+                if (masterLive == null) return links;
 
                 double normalOff = sl.UseInnerSkin ? loserStrip.Thickness : 0.0;
                 double[] skOriginNative = StripNativePoint(loserStrip, sl.CapX, sl.LowV, normalOff);
@@ -1384,36 +1666,43 @@ namespace ADDIN.Commands.AutoFrameJoint
                     });
                 }
 
-                PeerLinkPlan plan = OneWayLinkMath.SelectBestPeerEdgeLink(
-                    candidates, skOriginWorld, skNormalWorld, q0World, q1World,
-                    loserStrip.WorldAxis, straightCut, fitGap);
-                if (plan == null)
-                    return null;
-
-                Edge nativeChosen = nativeEdges[plan.CandidateIndex];
-                Edge ctxPeerEdge = (masterMut.Component.GetCorrespondingEntity(nativeChosen)
-                    ?? masterMut.Component.GetCorresponding(nativeChosen)) as Edge;
-                if (ctxPeerEdge == null ||
-                    app.IsSame(((IEntity)ctxPeerEdge).GetComponent(), masterMut.Component) != (int)swObjectEquality.swObjectSame)
+                // A Pierce relation can be accepted by SOLIDWORKS while leaving its guide free
+                // to slide. Resolve a small set of measured alternatives before entering EditPart.
+                const int maxLinkAttempts = 4;
+                for (int attempt = 0; attempt < maxLinkAttempts && candidates.Count > 0; attempt++)
                 {
-                    Trace.WriteLine("[AFJ-LAYER-LINK] CTX_MAP_FAILED slice=" + sl.EvidenceId + " kind=" + plan.Kind);
-                    return null;
+                    PeerLinkPlan plan = OneWayLinkMath.SelectBestPeerEdgeLink(
+                        candidates, skOriginWorld, skNormalWorld, q0World, q1World,
+                        loserStrip.WorldAxis, straightCut, fitGap);
+                    if (plan == null) break;
+
+                    var cand = candidates.Single(candidate => candidate.Index == plan.CandidateIndex);
+                    candidates.Remove(cand);
+                    Edge nativeChosen = nativeEdges[plan.CandidateIndex];
+                    Edge ctxPeerEdge = (masterMut.Component.GetCorrespondingEntity(nativeChosen)
+                        ?? masterMut.Component.GetCorresponding(nativeChosen)) as Edge;
+                    if (ctxPeerEdge == null ||
+                        app.IsSame(((IEntity)ctxPeerEdge).GetComponent(), masterMut.Component) != (int)swObjectEquality.swObjectSame)
+                    {
+                        Trace.WriteLine("[AFJ-LAYER-LINK] CTX_MAP_FAILED slice=" + sl.EvidenceId + " kind=" + plan.Kind);
+                        continue;
+                    }
+
+                    links.Add(new ResolvedPeerEdgeLink
+                    {
+                        Plan = plan,
+                        CtxPeerEdge = ctxPeerEdge,
+                        E0World = cand.E0World,
+                        E1World = cand.E1World
+                    });
+                    if (plan.Kind != PeerLinkKind.PierceOffset) break;
                 }
-
-                var cand = candidates[plan.CandidateIndex];
-                return new ResolvedPeerEdgeLink
-                {
-                    Plan = plan,
-                    CtxPeerEdge = ctxPeerEdge,
-                    E0World = cand.E0World,
-                    E1World = cand.E1World
-                };
             }
             catch (Exception ex)
             {
                 Trace.WriteLine("[AFJ-LAYER-LINK] RESOLVE_ERROR slice=" + sl.EvidenceId + " ex=" + ex.Message);
-                return null;
             }
+            return links;
         }
 
         private static bool IsRelationAllowed(Sketch sketch, int relationType, params object[] entities)
@@ -1519,7 +1808,7 @@ namespace ADDIN.Commands.AutoFrameJoint
         private static bool TryConstrainCutSeamToPeerEdge(
             ISldWorks app, ModelDoc2 assembly, Sketch sketch, int sketchFeatId,
             LayerStrip strip, LayerSliceSpec sl,
-            SketchSegment l0, SketchSegment l1, SketchSegment l2, double[][] q,
+            SketchSegment l0, SketchSegment l1, SketchSegment l2, Edge longitudinalEdge, double[][] q,
             double[] partToSkMat, double[] skToPartMat, double[] partToWorldMat,
             ResolvedPeerEdgeLink peerLink, string stageTag)
         {
@@ -1557,7 +1846,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                 SketchPoint ctxOwnPt = peerLink.CtxOwnSketchPoint;
                 if (IsRelationAllowed(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, l1, ctxOwnPt))
                 {
-                    AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PERPENDICULAR, l1, l0);
+                    AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PERPENDICULAR, l1, longitudinalEdge);
                     AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, l1, ctxOwnPt);
                     Trace.WriteLine(String.Format(
                         CultureInfo.InvariantCulture,
@@ -1605,7 +1894,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                     return false;
                 }
 
-                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PERPENDICULAR, l1, l0);
+                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PERPENDICULAR, l1, longitudinalEdge);
                 AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, livePt, ctxOwnPt);
                 AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, livePt, l1);
                 Trace.WriteLine(String.Format(
@@ -1671,9 +1960,9 @@ namespace ADDIN.Commands.AutoFrameJoint
                     return false;
                 }
 
-                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PERPENDICULAR, l1, l0);
+                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PERPENDICULAR, l1, longitudinalEdge);
                 AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, SegStart(gOwn), l1);
-                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PERPENDICULAR, gOwn, l1);
+                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PARALLEL, gOwn, longitudinalEdge);
                 AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, SegEnd(gOwn), ctxOwnPt);
 
                 double[] midSk = LayerMath.Mul(LayerMath.Add(startSk, endSk), 0.5);
@@ -1726,6 +2015,17 @@ namespace ADDIN.Commands.AutoFrameJoint
             if (plan.Kind == PeerLinkKind.MiterTwoPoint && peerLink.CtxSecondaryPeerEdge != null)
             {
                 Edge ctxEdge2 = peerLink.CtxSecondaryPeerEdge;
+                if (plan.HasMiterEdgeOffset)
+                {
+                    BindMiterEndpointToEdge(assembly, sketch, SegStart(l1), ctxEdge, q0, e0Sk, e1Sk,
+                        skToPartMat, partToWorldMat, plan.OffsetAtQ0);
+                    var secondStart = TransformPoint(TransformPoint(peerLink.E0SecondaryWorld, strip.InverseMatrix), partToSkMat);
+                    var secondEnd = TransformPoint(TransformPoint(peerLink.E1SecondaryWorld, strip.InverseMatrix), partToSkMat);
+                    BindMiterEndpointToEdge(assembly, sketch, SegEnd(l1), ctxEdge2, q1, secondStart, secondEnd,
+                        skToPartMat, partToWorldMat, plan.OffsetAtQ1);
+                    Trace.WriteLine(FormattableString.Invariant($"[AFJ-LAYER-LINK] {tag} slice={sl.EvidenceId} kind=MITER_DIRECT_EDGES offsets_mm={plan.OffsetAtQ0 * 1000:F6},{plan.OffsetAtQ1 * 1000:F6}"));
+                    return true;
+                }
                 if (!IsRelationAllowed(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, SegStart(l1), ctxEdge) ||
                     !IsRelationAllowed(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, SegEnd(l1), ctxEdge2))
                 {
@@ -1765,10 +2065,8 @@ namespace ADDIN.Commands.AutoFrameJoint
                 // Pick Slave edge direction in Sketch space whose bisector with uWSk aligns with qFar -> qNear:
                 double[] eDirPos = LayerMath.Unit(LayerMath.Sub(e1Sk, e0Sk));
                 double[] eDirNeg = LayerMath.Mul(eDirPos, -1.0);
-                double[] sumPos = LayerMath.Add(uWSk, eDirPos);
-                double[] sumNeg = LayerMath.Add(uWSk, eDirNeg);
-                double dotPos = LayerMath.Norm(sumPos) > 1e-6 ? LayerMath.Dot(LayerMath.Unit(sumPos), dBisSk) : -1.0;
-                double dotNeg = LayerMath.Norm(sumNeg) > 1e-6 ? LayerMath.Dot(LayerMath.Unit(sumNeg), dBisSk) : -1.0;
+                double dotPos = OneWayLinkMath.BisectorAlignment(uWSk, eDirPos, dBisSk);
+                double dotNeg = OneWayLinkMath.BisectorAlignment(uWSk, eDirNeg, dBisSk);
                 double[] uLSk = dotPos >= dotNeg ? eDirPos : eDirNeg;
                 if (Math.Max(dotPos, dotNeg) < 0.9999)
                 {
@@ -1930,7 +2228,7 @@ namespace ADDIN.Commands.AutoFrameJoint
 
                 AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PARALLEL, l1, ctxEdge);
                 AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_ATMIDDLE, SegStart(gPeer), l1);
-                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PERPENDICULAR, gPeer, l1);
+                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PERPENDICULAR, gPeer, ctxEdge);
                 AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, SegEnd(gPeer), ctxEdge);
 
                 double[] midSk = LayerMath.Mul(LayerMath.Add(startSk, endSk), 0.5);
@@ -1983,15 +2281,30 @@ namespace ADDIN.Commands.AutoFrameJoint
                     return false;
                 }
 
-                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PERPENDICULAR, l1, l0);
+                var seamDirection = AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PERPENDICULAR, l1, longitudinalEdge);
                 AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, SegStart(gPeer), l1);
-                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PERPENDICULAR, gPeer, l1);
+                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PARALLEL, gPeer, longitudinalEdge);
                 AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_ATPIERCE, SegEnd(gPeer), ctxEdge);
 
                 double[] midSk = LayerMath.Mul(LayerMath.Add(startSk, endSk), 0.5);
                 double[] textSk = LayerMath.Add(midSk, LayerMath.Mul(l1DirSk, 0.004));
                 double[] textWorld = TransformPoint(TransformPoint(textSk, skToPartMat), partToWorldMat);
                 AddAlignedSegmentLengthDimension(assembly, gPeer, textWorld, actualDist);
+
+                if (gPeer.Status != (int)swConstrainedStatus_e.swFullyConstrained)
+                {
+                    string id = SegmentObjectId(gPeer);
+                    assembly.ClearSelection2(true);
+                    Need(gPeer.Select4(false, null), "APPLY: không chọn lại được đường gióng Pierce bị trượt");
+                    assembly.EditDelete();
+                    Need(!ArrayOf(sketch.GetSketchSegments()).OfType<SketchSegment>()
+                        .Any(segment => SegmentObjectId(segment) == id) &&
+                        sketch.RelationManager.DeleteRelation(seamDirection),
+                        "APPLY: chưa dọn được liên kết Pierce không ổn định");
+                    assembly.ClearSelection2(true);
+                    Trace.WriteLine("[AFJ-LAYER-LINK] SKIP_PIERCE_UNDER_DEFINED slice=" + sl.EvidenceId);
+                    return false;
+                }
 
                 Trace.WriteLine(String.Format(
                     CultureInfo.InvariantCulture,
@@ -2034,7 +2347,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                     return false;
                 }
 
-                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PERPENDICULAR, l1, l0);
+                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PERPENDICULAR, l1, longitudinalEdge);
                 AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, livePt, l1);
                 AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_ATPIERCE, livePt, ctxEdge);
 
@@ -2043,6 +2356,34 @@ namespace ADDIN.Commands.AutoFrameJoint
             }
 
             return false;
+        }
+
+        private static void BindMiterEndpointToEdge(ModelDoc2 assembly, Sketch sketch, SketchPoint point, Edge edge,
+            double[] endpointSk, double[] edgeStartSk, double[] edgeEndSk, double[] skToPartMat, double[] partToWorldMat,
+            double offset)
+        {
+            if (offset <= Eps)
+            {
+                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, point, edge);
+                return;
+            }
+
+            edgeStartSk[2] = edgeEndSk[2] = 0;
+            var along = LayerMath.Unit(LayerMath.Sub(edgeEndSk, edgeStartSk));
+            var projection = LayerMath.Add(edgeStartSk, LayerMath.Mul(along,
+                LayerMath.Dot(LayerMath.Sub(endpointSk, edgeStartSk), along)));
+            var labelSk = LayerMath.Add(LayerMath.Mul(LayerMath.Add(endpointSk, projection), 0.5),
+                LayerMath.Mul(along, 0.004));
+            var label = TransformPoint(TransformPoint(labelSk, skToPartMat), partToWorldMat);
+            assembly.ClearSelection2(true);
+            Need(point.Select4(false, null) && ((IEntity)edge).Select4(true, null),
+                "APPLY: không chọn được đầu đường cắt và cạnh 3D để ghi độ lệch Bend");
+            var display = assembly.AddDimension2(label[0], label[1], label[2]) as DisplayDimension;
+            var dimension = display?.GetDimension2(0) as Dimension;
+            assembly.ClearSelection2(true);
+            Need(dimension != null && dimension.DrivenState == (int)swDimensionDrivenState_e.swDimensionDriving &&
+                Math.Abs(Math.Abs(dimension.SystemValue) - offset) <= Eps,
+                "APPLY: SOLIDWORKS không tạo được độ lệch đúng giữa đầu đường cắt và cạnh 3D");
         }
 
         #endregion

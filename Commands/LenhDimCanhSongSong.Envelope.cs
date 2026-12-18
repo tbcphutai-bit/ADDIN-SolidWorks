@@ -45,7 +45,7 @@ namespace ADDIN.Commands
 
         public void Run()
         {
-            const string build = "20260922-single-main-arc-restore-v18.6";
+            const string build = "20261217-single-arc-recovery";
             Debug.WriteLine("[DIM MAT CAT] build=" + build);
             ModelDoc2 model = swApp == null ? null : swApp.ActiveDoc as ModelDoc2;
             if (model == null || model.GetType() != (int)swDocumentTypes_e.swDocDRAWING)
@@ -165,6 +165,7 @@ namespace ADDIN.Commands
                     + ", t=" + (plan.Thickness * 1000 / viewScale).ToString("0.###")
                     + ", spans=" + plan.Lengths.Count + ", separateR=" + plan.DimensionArcs.Count);
 
+                bool singleArc = plan.Curved == null && plan.DimensionArcs.Count == 1;
                 if (plan.Curved != null)
                     CreateCurvedSectionDimensions(model, view, data, plan, created, errors, cx, cy, newConstruction,
                         brokenState != null && brokenState.WasBroken);
@@ -231,6 +232,9 @@ namespace ADDIN.Commands
                             {
                                 double x, y;
                                 GetArcDimensionPosition(arc, cx, cy, 12, out x, out y);
+                                // Only the last operation in a single-arc plan may rebuild and reacquire its edge.
+                                if (singleArc)
+                                    return CreateSingleSectionArcLength(model, view, math, curve, arcLength, x, y, brokenViewWasSuspended);
                                 DisplayDimension result = TryAddArcLengthByReferences(model, data, arc, x, y, true)
                                     ?? TryAddArcLengthByReferences(model, data, arc, x, y, false);
                                 if (result == null)
@@ -244,8 +248,11 @@ namespace ADDIN.Commands
                             });
                     }
                 }
-                model.ClearSelection2(true);
-                model.EditRebuild3();
+                if (!singleArc || !created.Any(d => d.Type == (int)swDimensionType_e.swArcLengthDimension))
+                {
+                    model.ClearSelection2(true);
+                    model.EditRebuild3();
+                }
                 foreach (PlannedDisplay item in created.ToArray())
                     if (!SectionDimensionMatches(item.Display, item.Expected, item.Type))
                     {
@@ -1369,6 +1376,131 @@ namespace ADDIN.Commands
             Debug.WriteLine("[DIM MAT CAT CONVERT] fallback: preserve converted anchor; extend an auxiliary co-radial arc");
             return converted;
         }
+        private static string EnsureSectionConstructionLayer(ModelDoc2 model, SolidWorks.Interop.sldworks.View view)
+        {
+            LayerMgr layers = model.GetLayerManager() as LayerMgr;
+            if (layers == null) throw new InvalidOperationException("Khong doc duoc layer manager de danh dau sketch DIM.");
+            string layerName = CurvedSketchName(view);
+            if (layers.GetLayer(layerName) == null)
+                layers.AddLayer(layerName, "TAI generated curved section construction; do not use for manual geometry", 8421504, 0, 0);
+            if (layers.GetLayer(layerName) == null) throw new InvalidOperationException("Khong tao duoc layer sketch DIM.");
+            return layerName;
+        }
+
+        private enum ArcLengthSource { Edge, View, Convert }
+
+        private DisplayDimension CreateSingleSectionArcLength(ModelDoc2 model, SolidWorks.Interop.sldworks.View view,
+            MathUtility math, Profile.Curve curve, double expected, double x, double y, bool broken)
+        {
+            const int arcType = (int)swDimensionType_e.swArcLengthDimension;
+            ArcInfo saved = (ArcInfo)curve.Source;
+            var failures = new List<string>();
+            foreach (var method in new[] { ArcLengthSource.Edge, ArcLengthSource.View, ArcLengthSource.Convert })
+            {
+                // A converted sketch does not follow the remap when Break View is restored.
+                if (broken && method == ArcLengthSource.Convert) break;
+                var owned = new List<SketchSegment>();
+                var before = SnapshotSectionDimensions(view);
+                if (before.Any(d => d.GetType() == arcType))
+                    throw new InvalidOperationException("View da co DIM chieu dai cung, dung de tranh tao trung.");
+                string reason = null;
+                try
+                {
+                    DisplayDimension result;
+                    ArcInfo arc = saved;
+                    if (method != ArcLengthSource.Edge)
+                    {
+                        var transform = view.ModelToViewTransform as MathTransform;
+                        arc = FindMatchingArcGeometry(CollectVisibleArcEdges(view, math, transform), saved);
+                        if (arc == null) throw new InvalidOperationException("Khong tim lai duoc cung da chon sau rebuild.");
+                    }
+                    var data = ((SelectionMgr)model.SelectionManager).CreateSelectData() as SelectData;
+                    data.View = view;
+                    model.ClearSelection2(true);
+                    if (method == ArcLengthSource.Edge)
+                    {
+                        result = TryAddArcLengthByReferences(model, data, arc, x, y, true)
+                            ?? TryAddArcLengthByReferences(model, data, arc, x, y, false);
+                    }
+                    else if (method == ArcLengthSource.View)
+                    {
+                        // Select through the drawing view instead of reusing the old Entity.Select4 references.
+                        var a = arc.Edge.GetStartVertex() as Vertex;
+                        var b = arc.Edge.GetEndVertex() as Vertex;
+                        if (a == null || b == null || !view.SelectEntity(arc.Edge, false)
+                            || !view.SelectEntity(a, true) || !view.SelectEntity(b, true))
+                            throw new InvalidOperationException("Khong chon duoc cung va hai dinh trong view.");
+                        result = model.AddDimension2(x, y, 0) as DisplayDimension;
+                    }
+                    else
+                    {
+                        SelectConvertedSectionArc(model, view, data, arc, owned);
+                        result = model.AddDimension2(x, y, 0) as DisplayDimension;
+                        if (result != null && result.GetType() == arcType) CurvedDriven(result);
+                    }
+                    if (result != null && result.GetType() == arcType) ApplyRadialArcLengthLeader(model, result);
+                }
+                catch (Exception ex) { reason = ex.Message; }
+
+                bool accepted = false;
+                try
+                {
+                    model.ClearSelection2(true);
+                    model.EditRebuild3();
+                    // The API can return null even when it inserted a DIM. Check the drawing
+                    // itself before retrying and never remove an earlier radius/linear DIM.
+                    var current = SnapshotSectionDimensions(view);
+                    if (before.Any(old => !current.Any(d => SameSketchObject(old, d))))
+                        throw new InvalidOperationException("Khong xac nhan duoc DIM truoc khi thu; dung de tranh xoa nham.");
+                    var added = current.Where(d => !before.Any(old => SameSketchObject(old, d))).ToList();
+                    if (owned.Count > 0 && reason == null)
+                    {
+                        try
+                        {
+                            CheckCurvedSketchStatus(view.GetSketch() as Sketch, "single arc after rebuild");
+                            if (owned[0].GetRelationsCount() == 0) reason = "Cung convert mat lien ket sau rebuild.";
+                        }
+                        catch (Exception ex) { reason = ex.Message; }
+                    }
+                    if (reason == null && added.Count == 1 && SectionDimensionMatches(added[0], expected, arcType))
+                    {
+                        accepted = true;
+                        Debug.WriteLine("[DIM MAT CAT ARC] " + method + " verified after rebuild");
+                        return added[0];
+                    }
+                    foreach (DisplayDimension d in added) DeleteDisplayDimension(model, d);
+                    if (SnapshotSectionDimensions(view).Any(d => !before.Any(old => SameSketchObject(old, d))))
+                        throw new InvalidOperationException("Khong don duoc DIM thu, dung de tranh tao trung.");
+                    failures.Add(method + ": " + (reason ?? (added.Count == 0 ? "khong tao duoc DIM" : "sai loai/gia tri hoac mat lien ket")));
+                    Debug.WriteLine("[DIM MAT CAT ARC] " + failures.Last());
+                }
+                finally
+                {
+                    if (!accepted && owned.Count != 0) DeleteOwnedSectionSegments(model, owned);
+                }
+            }
+            throw new InvalidOperationException(string.Join(" | ", failures));
+        }
+
+        private void SelectConvertedSectionArc(ModelDoc2 model, SolidWorks.Interop.sldworks.View view,
+            SelectData data, ArcInfo arc, List<SketchSegment> owned)
+        {
+            Sketch sketch = ActivateSectionViewSketch(model, (DrawingDoc)model, view);
+            CheckCurvedSketchStatus(sketch, "before single arc conversion");
+            var source = new Profile.Curve
+            {
+                Source = arc, IsArc = true, Center = new Profile.Point(arc.CenterX, arc.CenterY),
+                A = new Profile.Point(arc.StartX, arc.StartY), B = new Profile.Point(arc.EndX, arc.EndY)
+            };
+            SketchSegment segment = ConvertSectionArc(model, view, data, source, sketch, owned,
+                EnsureSectionConstructionLayer(model, view));
+            var a = ((SketchArc)segment).GetStartPoint2() as SketchPoint;
+            var b = ((SketchArc)segment).GetEndPoint2() as SketchPoint;
+            model.ClearSelection2(true);
+            if (a == null || b == null || !segment.Select4(false, null) || !a.Select4(true, null) || !b.Select4(true, null))
+                throw new InvalidOperationException("Khong chon duoc hai dau cung convert.");
+        }
+
         private DisplayDimension CurvedDriven(DisplayDimension display)
         {
             if (display != null && !protectedSectionDimensions.Any(d => SameSketchObject(d, display)))
@@ -1390,14 +1522,7 @@ namespace ADDIN.Commands
             {
                 Sketch sketch = ActivateSectionViewSketch(model, (DrawingDoc)model, view);
                 CheckCurvedSketchStatus(sketch, "baseline before creating anything");
-                LayerMgr layers = model.GetLayerManager() as LayerMgr;
-                if (layers == null)
-                    throw new InvalidOperationException("Khong doc duoc layer manager de danh dau sketch DIM.");
-                string layerName = CurvedSketchName(view);
-                if (layers.GetLayer(layerName) == null)
-                    layers.AddLayer(layerName, "TAI generated curved section construction; do not use for manual geometry", 8421504, 0, 0);
-                if (layers.GetLayer(layerName) == null)
-                    throw new InvalidOperationException("Khong tao duoc layer sketch DIM.");
+                string layerName = EnsureSectionConstructionLayer(model, view);
 
                 int arcCount = c.Supports.Count(s => s.IsArc);
                 Debug.WriteLine("[DIM MAT CAT CURVED CHAIN] create supports=" + c.Supports.Count

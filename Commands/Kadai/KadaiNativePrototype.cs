@@ -97,7 +97,11 @@ namespace ADDIN.Commands.Kadai
             Require(flange != null, "Native Sheet Metal Base Flange failed.");
             flange.Name = "Kadai_BaseFlange_" + profile.RibId;
             if (panelSurfaces?.Length > 0)
-                WithDrivingDimensions(doc, () => panelEnds = CutPanelSection(doc, plane, profile, panelSurfaces, width, stockHeight));
+            {
+                var rear = surfaces.Where(pair => pair.Key.StartsWith(RearSurfacePrefix, StringComparison.Ordinal))
+                    .Select(pair => pair.Value).ToArray();
+                WithDrivingDimensions(doc, () => panelEnds = CutPanelSection(doc, plane, profile, panelSurfaces, rear, width, stockHeight));
+            }
             if (profile.PanelVNotches.Length > 0)
                 WithDrivingDimensions(doc, () => CutPanelVNotches(doc, plane, profile, panelEnds, local[local.Length - 2][0]));
             var tubeCuts = surfaces == null ? new List<Feature>() : CutTubeSeats(doc, plane, surfaces);
@@ -558,14 +562,14 @@ namespace ADDIN.Commands.Kadai
                 else
                 {
                     var ribs = added.Skip(tubeComponents.Count).ToList();
-                    VerifyInsertedRibs(assemblyDoc, ribs, profiles, markStep);
+                    VerifyInsertedRibs(assemblyDoc, ribs, profiles, markStep, plan.Settings.GuideStations == null ? null : panel, plan.Settings.Braces != null);
                     if (tubes != null)
                     {
                         markStep("Kiểm tra giao thể tích sau cắt giữa ống, gân và panel");
                         VerifyInsertedTubes(assemblyDoc, panel, tubes, tubeComponents, ribs);
                     }
                     File.WriteAllLines(Path.Combine(directory, "BOM.csv"), bom);
-                    markStep("Tạo mate theo đế và chuỗi pitch");
+                    markStep(plan.Settings.GuideStations != null ? "Tạo mate theo đế và hướng từng tấm" : "Tạo mate theo đế và chuỗi pitch");
                     progress?.Invoke(step);
                     CreatePackageMates(assemblyDoc, plan, panel, datum, componentsById, tubeComponents, mateChanges);
                     markStep("Cập nhật sketch vị trí tấm trên mặt đế");
@@ -753,7 +757,7 @@ namespace ADDIN.Commands.Kadai
         }
 
         private void VerifyInsertedRibs(ModelDoc2 doc, List<Component2> added, List<KadaiProfile3D> profiles,
-            Action<string> markStep)
+            Action<string> markStep, KadaiPanelSource guidePanel, bool independent)
         {
             ActivateAssembly(doc);
             doc.EditRebuild3();
@@ -766,8 +770,29 @@ namespace ADDIN.Commands.Kadai
             markStep("Kiểm tra giao thể tích các thanh dọc và ngang");
             var longitudinal = new List<Body2>();
             var transverse = new List<Body2>();
+            var panels = new List<Body2>();
             try
             {
+                var modeler = (Modeler)app.GetModeler();
+                if (guidePanel != null)
+                {
+                    foreach (var source in guidePanel.Faces.GroupBy(s => s.PanelComponent.Name2).Select(g => g.First()))
+                    {
+                        // Imported panels can also contain a hidden, unfolded manufacturing body.
+                        // Always include selected solids, even when their bodies are hidden.
+                        var bodies = Items(((PartDoc)source.PanelPart).GetBodies2((int)swBodyType_e.swSolidBody, false)).OfType<Body2>();
+                        if (independent)
+                        {
+                            var picked = guidePanel.Faces.Where(f => f.PanelComponent.Name2 == source.PanelComponent.Name2)
+                                .Select(f => f.PanelPart.Extension.GetObjectByPersistReference3(
+                                    Convert.FromBase64String(f.PersistentReferenceEncoded), out _) as Face2)
+                                .Select(f => f?.GetBody()).Where(b => b != null).ToArray();
+                            Require(picked.Length > 0, "Mất tham chiếu panel khi kiểm tra gân.");
+                            bodies = bodies.Where(b => b.Visible || picked.Any(s => app.IsSame(b, s) == 1));
+                        }
+                        foreach (var body in bodies) panels.Add(CopyPlacedBody(body, source.PanelComponent));
+                    }
+                }
                 for (int i = 0; i < added.Count; i++)
                 {
                     var component = added[i];
@@ -779,10 +804,19 @@ namespace ADDIN.Commands.Kadai
                     var group = profiles[i].Direction == KadaiRibDirection.Longitudinal ? longitudinal : transverse;
                     group.Add(copy);
                     Require(copy.ApplyTransform(component.Transform2), "Không đưa được body vào hệ tọa độ Assembly.");
+                    if (guidePanel != null)
+                    {
+                        object a = null, b = null, overlap = null;
+                        if (panels.Count > 0)
+                            Require(!modeler.CheckInterference3(new[] { copy }, panels.ToArray(), 0, ref a, ref b, ref overlap),
+                                profiles[i].RibId + " còn cấn panel qua bề dày. Kiểm tra mặt tỳ hoặc đổi vị trí chia trên đường dẫn.");
+                        if (group.Count > 1)
+                            Require(!modeler.CheckInterference3(new[] { copy }, group.Take(group.Count-1).ToArray(), 0, ref a, ref b, ref overlap),
+                                profiles[i].RibId + " cấn tấm cùng dãy. Kiểm tra hướng tấm và khoảng chừa.");
+                    }
                 }
                 if (longitudinal.Count > 0 && transverse.Count > 0)
                 {
-                    var modeler = (Modeler)app.GetModeler();
                     object facesA = null, facesB = null, common = null;
                     Require(!modeler.CheckInterference3(longitudinal.ToArray(), transverse.ToArray(), 0, ref facesA, ref facesB, ref common),
                         "Các thanh Kadai vừa chèn bị giao thể tích.");
@@ -790,7 +824,7 @@ namespace ADDIN.Commands.Kadai
             }
             finally
             {
-                foreach (var copy in longitudinal.Concat(transverse)) Marshal.ReleaseComObject(copy);
+                foreach (var copy in longitudinal.Concat(transverse).Concat(panels)) Marshal.ReleaseComObject(copy);
             }
             doc.GraphicsRedraw2();
         }

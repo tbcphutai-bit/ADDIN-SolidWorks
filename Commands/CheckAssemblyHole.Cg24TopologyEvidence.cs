@@ -16,7 +16,6 @@ namespace ADDIN.Commands
         // Windows and budgets are diagnostics, NOT production tolerances.
         private const double Cg24RadialWindowM = 0.015; // 15 mm around tested axis
         private const double Cg24AxialWindowM = 0.005; // 5 mm beyond slab faces
-        private const int Cg24MaxSolidCandidates = 60;
         private const int Cg24MaxFacesPerCandidate = 500;
         private const int Cg24MaxEdgeSamplesPerCandidate = 1800;
         private const int Cg24TotalTimeBudgetMs = 12000;
@@ -78,7 +77,11 @@ namespace ADDIN.Commands
             }
             var contexts = sharedContexts ?? new Dictionary<string, Cg2TargetBodyContext>(StringComparer.OrdinalIgnoreCase);
             int reviewed = 0;
-            foreach (CheckHoleCg2ExpectedHoleRow row in report.ExpectedHoleCandidates)
+            // Spend the boundary scan budget on locations where the shaft and all four
+            // surrounding probes already hit the same adjacent layer.
+            foreach (var row in report.ExpectedHoleCandidates.OrderByDescending(candidate => candidate != null
+                && candidate.IntentUniqueAdjacentSlab && candidate.IntentSameSlabProbes == 4
+                && candidate.Cg23State == "SOLID_NO_DETECTED_LOCAL_TARGET_AXIS"))
             {
                 ThrowIfCanceled();
                 if (row == null) continue;
@@ -93,12 +96,23 @@ namespace ADDIN.Commands
                 row.Cg24NearestBoundaryAxialGapMm = -1;
                 row.Cg24FacesVisited = 0;
                 row.Cg24EdgeSamples = 0;
+                if (row.MaterialEvidence == "BREP_LOCAL_CORE_AT_OUTER_EDGE")
+                {
+                    row.Cg24State = "LOCAL_SECTION_OUTER_EDGE";
+                    row.Cg24Reason = "Confirmed material at core. Outer edge within projected bore.";
+                    continue;
+                }
                 if (row.MaterialEvidence != "BREP_SOLID_ON_AXIS") continue;
 
-                if (reviewed >= Cg24MaxSolidCandidates ||
-                    timer.ElapsedMilliseconds >= Cg24TotalTimeBudgetMs)
+                if (!PossibleProductionRow(row, holes))
+                {
+                    row.Cg24State = "REJECTED_BY_MATERIAL_GATE";
+                    continue;
+                }
+                if (timer.ElapsedMilliseconds >= Cg24TotalTimeBudgetMs)
                 {
                     row.Cg24State = "UNVERIFIED_SCAN_BUDGET";
+                    report.IsPartial = true;
                     row.Cg24Reason = "CG2.4 overall diagnostic budget reached.";
                     continue;
                 }
@@ -142,8 +156,9 @@ namespace ADDIN.Commands
                         row.Cg24Reason = "Invalid/degenerate part-local slab.";
                         continue;
                     }
-                    Cg24ScanResult result = Cg24ScanBodyLoops(context.Bodies, entry, exit, timer);
+                    Cg24ScanResult result = Cg24ScanBodyLoops(context.Bodies, entry, exit, timer, row);
                     row.Cg24State = result.State;
+                    if (result.State.StartsWith("UNVERIFIED_", StringComparison.Ordinal)) report.IsPartial = true;
                     row.Cg24Reason = result.Reason;
                     row.Cg24NearbyCircularInnerLoops = result.InnerCircle;
                     row.Cg24NearbyComplexInnerLoops = result.InnerComplex;
@@ -158,14 +173,16 @@ namespace ADDIN.Commands
                 {
                     // This is diagnostic only; errors must not modify production verdicts.
                     row.Cg24State = "UNVERIFIED_TOPOLOGY_API_ERROR";
+                    report.IsPartial = true;
                     row.Cg24Reason = ex.GetType().Name + ": " + ex.Message;
                 }
             }
+            boundaryTrace = "boundaries=" + reviewed + " elapsedMs=" + timer.ElapsedMilliseconds;
             Cg24WriteDebug(report, reviewed, timer.ElapsedMilliseconds);
         }
 
         private Cg24ScanResult Cg24ScanBodyLoops(
-            Body2[] bodies, double[] entry, double[] exit, Stopwatch runTimer)
+            Body2[] bodies, double[] entry, double[] exit, Stopwatch runTimer, CheckHoleCg2ExpectedHoleRow row = null)
         {
             var result = new Cg24ScanResult();
             double[] mid = Cg23Scale(Cg23Add(entry, exit), 0.5);
@@ -249,6 +266,8 @@ namespace ADDIN.Commands
                         }
                         if (anyEdgeNear)
                         {
+                            if (!isOuter && onlyCircle && row != null)
+                                InspectCircularRim(row, (Edge)edges[0], body, mid, axis);
                             if (isOuter) ++result.Outer;
                             else if (onlyCircle) ++result.InnerCircle;
                             else ++result.InnerComplex;
@@ -285,7 +304,7 @@ namespace ADDIN.Commands
                 Debug.WriteLine("[CG24][STATE] " + group.Key + "=" + group.Count());
             foreach (var row in report.ExpectedHoleCandidates.Where(r =>
                 r.MaterialEvidence == "BREP_SOLID_ON_AXIS").OrderBy(r => r.Id))
-                Debug.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                WriteDetail(string.Format(CultureInfo.InvariantCulture,
                     "[CG24][ROW] ID={0} Hole={1} Source={2} Target={3} State={4} " +
                     "TotalTargetAxes={5} CG23LocalAxes={6} InnerCircle={7} InnerComplex={8} " +
                     "Outer={9} NearestRadialMm={10:F3} AxialGapMm={11:F3} " +

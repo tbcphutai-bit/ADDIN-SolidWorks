@@ -116,10 +116,34 @@ namespace ADDIN.Commands
         private const double PivotDetMin = 1e-2;
         private const double CirclePairMinSpacingMeters = 1e-4; // 0.1 mm
 
+        private enum ConstraintSourceKind
+        {
+            Tier1Line,
+            Tier1Circle,
+            Tier2Aux,
+            PropTrans,
+            PropAxial
+        }
+
         private sealed class LinearConstraint2D
         {
             public double U1, U2, Rhs;
             public string Label;
+            public ConstraintSourceKind Kind;
+            public int SourceBendRow = -1;
+        }
+
+        private sealed class AxisChannel
+        {
+            public double U1, U2;
+            public double[] Dir3D;
+            public bool HasValue;
+            public double Rhs;
+            public bool Conflicted;
+            public string ConflictReason;
+            public int SampleCount;
+            public bool HasTrustedPropTrans;
+            public readonly HashSet<int> SourceBendRows = new HashSet<int>();
         }
 
         private sealed class FaceRegistration
@@ -130,6 +154,8 @@ namespace ADDIN.Commands
             public readonly HashSet<int> ConflictedBendRows = new HashSet<int>();
 
             public bool HasRotation;
+            public bool HasDirectRotation;
+            public readonly HashSet<int> RotationConfirmedByBends = new HashSet<int>();
             public double[] Rotation;
             public double[] FlatNormal;
             public double[] BasisE1, BasisE2;
@@ -140,7 +166,9 @@ namespace ADDIN.Commands
             public double Rank1U1, Rank1U2, Rank1Rhs;
             public bool CircleConstraintsApplied;
             public bool UsedSecondaryAnchors;
-            public bool OrthogonalAxisIsolated;
+            public bool AxisDecoupled;
+            public AxisChannel AxisA;
+            public AxisChannel AxisB;
         }
 
         public static void Solve(List<RigidBendInput> bends, List<RigidFaceInput> faces,
@@ -168,7 +196,7 @@ namespace ADDIN.Commands
                 RegisterTier1Face(reg, hasInPlaceConfigDiffModifier);
 
             // Phase 2: Fixpoint loop — measure bends, propagate rigid frames across solved bends,
-            // and apply Tier-2 auxiliary anchors only for faces still needed by unsolved bends.
+            // apply Tier-2 auxiliary anchors, and (if needed) propagate corroborated axial constraints.
             var measuredSamples = new HashSet<string>();
             var propagatedLinks = new HashSet<string>();
             var propagationTargetsByBend = new Dictionary<int, HashSet<string>>();
@@ -183,6 +211,7 @@ namespace ADDIN.Commands
                     if (reg.Inconsistent || !reg.HasRotation || reg.Rank == 0) continue;
                     foreach (RigidBendTangent tan in reg.Input.Tangents)
                     {
+                        if (reg.ConflictedBendRows.Contains(tan.BendRow)) continue;
                         RigidBendInput bend;
                         FlatBendMeasurement measurement;
                         if (!bendByRow.TryGetValue(tan.BendRow, out bend)
@@ -219,6 +248,8 @@ namespace ADDIN.Commands
                 }
 
                 // Step 2B: Propagate rigid frames across cleanly solved bends.
+                // When an in-place config-diff modifier (such as MoveFace) is present, propagate
+                // rotation + clean transverse prop-trans first, deferring prop-axial to Step 2D.
                 if (cylinderLinks != null)
                 {
                     foreach (RigidCylinderLink link in cylinderLinks)
@@ -234,10 +265,12 @@ namespace ADDIN.Commands
                             || !regByKey.TryGetValue(link.FaceKeyB, out regB)) continue;
 
                         if (PropagateAcrossBend(regA, link.TangentA, regB, link.TangentB, bend, measurement.AllowanceMm.Value,
-                            link.CylinderKey + "|A->B", propagatedLinks, propagationTargetsByBend))
+                            link.CylinderKey + "|A->B", propagatedLinks, propagationTargetsByBend,
+                            hasInPlaceConfigDiffModifier, !hasInPlaceConfigDiffModifier, false))
                             changed = true;
                         if (PropagateAcrossBend(regB, link.TangentB, regA, link.TangentA, bend, measurement.AllowanceMm.Value,
-                            link.CylinderKey + "|B->A", propagatedLinks, propagationTargetsByBend))
+                            link.CylinderKey + "|B->A", propagatedLinks, propagationTargetsByBend,
+                            hasInPlaceConfigDiffModifier, !hasInPlaceConfigDiffModifier, false))
                             changed = true;
                     }
                 }
@@ -246,24 +279,53 @@ namespace ADDIN.Commands
                 // (merged collinear straight edges or intact rigid non-bend edges) only for unsolved bends.
                 if (!changed)
                 {
-                    var unsolvedBends = new HashSet<int>();
-                    foreach (RigidBendInput b in bends)
-                    {
-                        FlatBendMeasurement m;
-                        if (result.TryGetValue(b.Row, out m) && !m.AllowanceMm.HasValue && string.IsNullOrWhiteSpace(m.Error))
-                            unsolvedBends.Add(b.Row);
-                    }
+                    HashSet<int> unsolvedBends = CollectUnsolvedBends(bends, result);
                     if (unsolvedBends.Count > 0)
                     {
                         foreach (FaceRegistration reg in registrations)
                         {
-                            if (reg.Inconsistent || reg.Rank >= 2 || reg.UsedSecondaryAnchors) continue;
+                            if (reg.Inconsistent || reg.UsedSecondaryAnchors) continue;
+                            if (!reg.AxisDecoupled && reg.Rank >= 2) continue;
+                            if (reg.AxisDecoupled && !HasOpenDecoupledChannelForUnsolved(reg, unsolvedBends)) continue;
                             bool touchesUnsolved = false;
                             foreach (RigidBendTangent t in reg.Input.Tangents)
                                 if (unsolvedBends.Contains(t.BendRow)) { touchesUnsolved = true; break; }
                             if (!touchesUnsolved) continue;
                             reg.UsedSecondaryAnchors = true;
-                            if (TryApplySecondaryAnchors(reg)) changed = true;
+                            if (TryApplySecondaryAnchors(reg, hasInPlaceConfigDiffModifier, unsolvedBends)) changed = true;
+                        }
+                    }
+                }
+
+                // Step 2D: Fallback corroborated prop-axial propagation only when in-place modifiers
+                // are active and bends remain unsolved without direct/transverse registration.
+                if (!changed && hasInPlaceConfigDiffModifier && cylinderLinks != null)
+                {
+                    HashSet<int> unsolvedBends = CollectUnsolvedBends(bends, result);
+                    if (unsolvedBends.Count > 0)
+                    {
+                        foreach (RigidCylinderLink link in cylinderLinks)
+                        {
+                            RigidBendInput bend;
+                            FlatBendMeasurement measurement;
+                            if (!bendByRow.TryGetValue(link.BendRow, out bend)
+                                || !result.TryGetValue(link.BendRow, out measurement)) continue;
+                            if (!measurement.AllowanceMm.HasValue || !string.IsNullOrWhiteSpace(measurement.Error)) continue;
+
+                            FaceRegistration regA, regB;
+                            if (!regByKey.TryGetValue(link.FaceKeyA, out regA)
+                                || !regByKey.TryGetValue(link.FaceKeyB, out regB)) continue;
+
+                            if (TouchesAnyBend(regB, unsolvedBends)
+                                && PropagateAcrossBend(regA, link.TangentA, regB, link.TangentB, bend, measurement.AllowanceMm.Value,
+                                    link.CylinderKey + "|A->B", propagatedLinks, propagationTargetsByBend,
+                                    true, true, true))
+                                changed = true;
+                            if (TouchesAnyBend(regA, unsolvedBends)
+                                && PropagateAcrossBend(regB, link.TangentB, regA, link.TangentA, bend, measurement.AllowanceMm.Value,
+                                    link.CylinderKey + "|B->A", propagatedLinks, propagationTargetsByBend,
+                                    true, true, true))
+                                changed = true;
                         }
                     }
                 }
@@ -317,11 +379,21 @@ namespace ADDIN.Commands
                     foreach (string dstKey in propEntry.Value)
                     {
                         FaceRegistration dstReg;
-                        if (regByKey.TryGetValue(dstKey, out dstReg) && !dstReg.Inconsistent)
+                        if (!regByKey.TryGetValue(dstKey, out dstReg) || dstReg.Inconsistent) continue;
+                        if (!hasInPlaceConfigDiffModifier)
                         {
                             MarkInconsistent(dstReg, "Lan truyen tu bend co sai lech/khong dong nhat row=" + propEntry.Key);
                             taintChanged = true;
+                            continue;
                         }
+                        if (!HasIndependentRotationConfirmation(dstReg, propEntry.Key, result))
+                        {
+                            MarkInconsistent(dstReg, "Lan truyen goc xoay tu bend co sai lech/khong dong nhat row=" + propEntry.Key);
+                            taintChanged = true;
+                            continue;
+                        }
+                        if (TaintAxisFromBadBend(dstReg, propEntry.Key))
+                            taintChanged = true;
                     }
                 }
             }
@@ -364,7 +436,7 @@ namespace ADDIN.Commands
                 double[] qN;
                 double[] candidate = RotationFromLineAnchor(fN, line, out qN);
                 if (candidate == null) continue;
-                TryApplyRotation(reg, candidate, qN, "line:" + line.EdgeKey);
+                TryApplyRotation(reg, candidate, qN, "line:" + line.EdgeKey, true);
                 if (reg.Inconsistent) return;
             }
 
@@ -407,7 +479,7 @@ namespace ADDIN.Commands
                         double[] qW = FlatGeometry.Normalize(FlatGeometry.Cross(qN1, qT));
                         if (fW == null || qW == null) continue;
                         double[] candidate = FlatGeometry.RotationFromBases(fT, fW, fN, qT, qW, qN1);
-                        TryApplyRotation(reg, candidate, qN1, "circles:" + c1.EdgeKey + "+" + c2.EdgeKey);
+                        TryApplyRotation(reg, candidate, qN1, "circles:" + c1.EdgeKey + "+" + c2.EdgeKey, true);
                     }
                 }
             }
@@ -418,7 +490,7 @@ namespace ADDIN.Commands
             foreach (RigidLineAnchor line in reg.Input.LineAnchors)
             {
                 if (!line.IsOneToOne) continue;
-                AddLineTranslationConstraint(reg, line, true);
+                AddLineTranslationConstraint(reg, line, true, ConstraintSourceKind.Tier1Line);
                 if (reg.Inconsistent) return;
             }
 
@@ -429,13 +501,51 @@ namespace ADDIN.Commands
             ResolveTranslation(reg, hasInPlaceConfigDiffModifier);
         }
 
-        private static bool TryApplySecondaryAnchors(FaceRegistration reg)
+        private static HashSet<int> CollectUnsolvedBends(List<RigidBendInput> bends, Dictionary<int, FlatBendMeasurement> result)
+        {
+            var unsolved = new HashSet<int>();
+            foreach (RigidBendInput b in bends)
+            {
+                FlatBendMeasurement m;
+                if (result.TryGetValue(b.Row, out m) && !m.AllowanceMm.HasValue && string.IsNullOrWhiteSpace(m.Error))
+                    unsolved.Add(b.Row);
+            }
+            return unsolved;
+        }
+
+        private static bool TouchesAnyBend(FaceRegistration reg, HashSet<int> bendRows)
+        {
+            if (reg == null || bendRows == null || bendRows.Count == 0) return false;
+            foreach (RigidBendTangent t in reg.Input.Tangents)
+                if (bendRows.Contains(t.BendRow)) return true;
+            return false;
+        }
+
+        private static bool HasOpenDecoupledChannelForUnsolved(FaceRegistration reg, HashSet<int> unsolvedBends)
+        {
+            if (reg == null || !reg.AxisDecoupled || !reg.HasRotation || reg.AxisA == null || reg.AxisB == null) return false;
+            foreach (RigidBendTangent t in reg.Input.Tangents)
+            {
+                if (!unsolvedBends.Contains(t.BendRow)) continue;
+                double[] dFlat = FlatGeometry.Normalize(FlatGeometry.MulMat3(reg.Rotation, t.BendDirection));
+                if (dFlat == null) continue;
+                if (Math.Abs(FlatGeometry.Dot(dFlat, reg.AxisA.Dir3D)) >= ParallelDotMin
+                    && !reg.AxisA.HasValue && !reg.AxisA.Conflicted) return true;
+                if (Math.Abs(FlatGeometry.Dot(dFlat, reg.AxisB.Dir3D)) >= ParallelDotMin
+                    && !reg.AxisB.HasValue && !reg.AxisB.Conflicted) return true;
+            }
+            return false;
+        }
+
+        private static bool TryApplySecondaryAnchors(FaceRegistration reg, bool hasInPlaceConfigDiffModifier,
+            HashSet<int> unsolvedBends)
         {
             double[] fN = FlatGeometry.Normalize(reg.Input.FoldedNormal);
             if (fN == null) return false;
 
             bool hadRotation = reg.HasRotation;
             int prevRank = reg.Rank;
+            bool gainedDecoupledValue = false;
 
             // Case A: Face has no rotation yet, has >= 1 Tier-1 circle, and has Tier-2 merged straight edges.
             if (!reg.HasRotation && reg.Input.CircleAnchors.Count > 0)
@@ -466,11 +576,11 @@ namespace ADDIN.Commands
                     }
                     if (circlesAgree)
                     {
-                        TryApplyRotation(reg, mergedRot, mergedNormal, "tier2-merged");
+                        TryApplyRotation(reg, mergedRot, mergedNormal, "tier2-merged", true);
                         if (!reg.Inconsistent)
                         {
                             ApplyTier1CircleConstraints(reg);
-                            if (!reg.Inconsistent) ResolveTranslation(reg);
+                            if (!reg.Inconsistent) ResolveTranslation(reg, hasInPlaceConfigDiffModifier);
                         }
                     }
                 }
@@ -478,9 +588,9 @@ namespace ADDIN.Commands
 
             if (!reg.HasRotation || reg.Inconsistent) return false;
 
-            // Case B: Face has rotation and Rank < 2 — try Tier-2 merged straight edges that match R_F
-            // and are consistent with existing constraints.
-            if (reg.Rank < 2)
+            // Case B: Face has rotation and needs additional translation constraints — try Tier-2 merged
+            // straight edges or intact rigid 1-to-1 straight edges that match R_F.
+            if (!reg.AxisDecoupled && reg.Rank < 2 || (reg.AxisDecoupled && HasOpenDecoupledChannelForUnsolved(reg, unsolvedBends)))
             {
                 var candidateConstraints = new List<LinearConstraint2D>();
                 foreach (RigidLineAnchor line in reg.Input.LineAnchors)
@@ -491,7 +601,7 @@ namespace ADDIN.Commands
                     if (candidate == null) continue;
                     if (FlatGeometry.Dot(reg.FlatNormal, qN) < ParallelDotMin
                         || MaxMatrixDiff(reg.Rotation, candidate) > RotationTolerance) continue;
-                    LinearConstraint2D c = BuildLineConstraint(reg, line);
+                    LinearConstraint2D c = BuildLineConstraint(reg, line, ConstraintSourceKind.Tier2Aux);
                     if (c != null) candidateConstraints.Add(c);
                 }
 
@@ -505,50 +615,100 @@ namespace ADDIN.Commands
                     double[] fMid = FlatGeometry.Scale(FlatGeometry.Add(line.FoldedA, line.FoldedB), 0.5);
                     double[] qMid = FlatGeometry.Scale(FlatGeometry.Add(line.FlatA, line.FlatB), 0.5);
                     double[] delta = FlatGeometry.Subtract(qMid, FlatGeometry.MulMat3(reg.Rotation, fMid));
-                    LinearConstraint2D c = BuildDirectionalConstraint(reg, qT, FlatGeometry.Dot(qT, delta), "intact:" + line.EdgeKey);
+                    LinearConstraint2D c = BuildDirectionalConstraint(reg, qT, FlatGeometry.Dot(qT, delta),
+                        "intact:" + line.EdgeKey, ConstraintSourceKind.Tier2Aux);
                     if (c != null) candidateConstraints.Add(c);
                 }
 
                 if (candidateConstraints.Count > 0)
                 {
-                    // Validate ALL secondary constraints together with existing constraints before committing;
-                    // if any secondary constraint contradicts, do not commit (fail-closed without corrupting Tier-1).
-                    var trial = new List<LinearConstraint2D>(reg.Constraints.Count + candidateConstraints.Count);
-                    trial.AddRange(reg.Constraints);
-                    trial.AddRange(candidateConstraints);
-                    int trialRank;
-                    double t1, t2, r1u1, r1u2, r1rhs;
-                    string err;
-                    if (TrySolveConstraints(trial, out trialRank, out t1, out t2, out r1u1, out r1u2, out r1rhs, out err)
-                        && trialRank > reg.Rank)
+                    if (reg.AxisDecoupled)
                     {
-                        reg.Constraints.AddRange(candidateConstraints);
-                        reg.Rank = trialRank;
-                        reg.T1 = t1; reg.T2 = t2;
-                        reg.Rank1U1 = r1u1; reg.Rank1U2 = r1u2; reg.Rank1Rhs = r1rhs;
+                        var candsA = new List<LinearConstraint2D>();
+                        var candsB = new List<LinearConstraint2D>();
+                        foreach (LinearConstraint2D c in candidateConstraints)
+                        {
+                            double dotA = c.U1 * reg.AxisA.U1 + c.U2 * reg.AxisA.U2;
+                            double dotB = c.U1 * reg.AxisB.U1 + c.U2 * reg.AxisB.U2;
+                            if (Math.Abs(dotA) >= ParallelDotMin && Math.Abs(dotB) <= PerpendicularDotMax)
+                            {
+                                if (!reg.AxisA.HasValue && !reg.AxisA.Conflicted) candsA.Add(c);
+                            }
+                            else if (Math.Abs(dotB) >= ParallelDotMin && Math.Abs(dotA) <= PerpendicularDotMax)
+                            {
+                                if (!reg.AxisB.HasValue && !reg.AxisB.Conflicted) candsB.Add(c);
+                            }
+                        }
+                        if (TryApplyConsistentSecondaryBucket(reg, reg.AxisA, candsA)) gainedDecoupledValue = true;
+                        if (TryApplyConsistentSecondaryBucket(reg, reg.AxisB, candsB)) gainedDecoupledValue = true;
                     }
-                    else if (err != null)
+                    else
                     {
-                        Debug.WriteLine("[CHECK KEGAKI RIGID] Rejected secondary anchors on face " + reg.Input.FaceKey + ": " + err);
+                        // Validate ALL secondary constraints together with existing constraints before committing;
+                        // if any secondary constraint contradicts, do not commit (fail-closed without corrupting Tier-1).
+                        var trial = new List<LinearConstraint2D>(reg.Constraints.Count + candidateConstraints.Count);
+                        trial.AddRange(reg.Constraints);
+                        trial.AddRange(candidateConstraints);
+                        int trialRank;
+                        double t1, t2, r1u1, r1u2, r1rhs;
+                        string err;
+                        if (TrySolveConstraints(trial, out trialRank, out t1, out t2, out r1u1, out r1u2, out r1rhs, out err)
+                            && trialRank > reg.Rank)
+                        {
+                            reg.Constraints.AddRange(candidateConstraints);
+                            reg.Rank = trialRank;
+                            reg.T1 = t1; reg.T2 = t2;
+                            reg.Rank1U1 = r1u1; reg.Rank1U2 = r1u2; reg.Rank1Rhs = r1rhs;
+                        }
+                        else if (err != null)
+                        {
+                            Debug.WriteLine("[CHECK KEGAKI RIGID] Rejected secondary anchors on face " + reg.Input.FaceKey + ": " + err);
+                        }
                     }
                 }
             }
 
-            return (!hadRotation && reg.HasRotation) || reg.Rank > prevRank;
+            return (!hadRotation && reg.HasRotation) || gainedDecoupledValue || (!reg.AxisDecoupled && reg.Rank > prevRank);
+        }
+
+        private static bool TryApplyConsistentSecondaryBucket(FaceRegistration reg, AxisChannel channel,
+            List<LinearConstraint2D> cands)
+        {
+            if (channel == null || channel.HasValue || channel.Conflicted || cands == null || cands.Count == 0)
+                return false;
+            double? refVal = null;
+            foreach (LinearConstraint2D c in cands)
+            {
+                double dot = c.U1 * channel.U1 + c.U2 * channel.U2;
+                double val = (dot >= 0 ? 1.0 : -1.0) * c.Rhs;
+                if (!refVal.HasValue) refVal = val;
+                else if (Math.Abs(refVal.Value - val) > TranslationToleranceMeters)
+                {
+                    Debug.WriteLine("[CHECK KEGAKI RIGID] Rejected conflicting secondary anchors on decoupled face " + reg.Input.FaceKey);
+                    return false;
+                }
+            }
+            bool gained = false;
+            foreach (LinearConstraint2D c in cands)
+                if (TryAddConstraintToDecoupledFace(reg, c)) gained = true;
+            return gained;
         }
 
         private static bool PropagateAcrossBend(FaceRegistration src, RigidBendTangent tanSrc,
             FaceRegistration dst, RigidBendTangent tanDst, RigidBendInput bend, double baMm,
-            string linkKey, HashSet<string> propagatedLinks, Dictionary<int, HashSet<string>> propagationTargetsByBend)
+            string linkKey, HashSet<string> propagatedLinks, Dictionary<int, HashSet<string>> propagationTargetsByBend,
+            bool hasInPlaceConfigDiffModifier, bool allowAxial, bool requireCorroboratedAxial)
         {
             if (src.Inconsistent || !src.HasRotation || dst.Inconsistent) return false;
+            if (src.ConflictedBendRows.Contains(bend.Row)) return false;
 
             double[] dSrcFlat = FlatGeometry.Normalize(FlatGeometry.MulMat3(src.Rotation, tanSrc.BendDirection));
             double[] aSrcFlat = FlatGeometry.Normalize(FlatGeometry.MulMat3(src.Rotation, tanSrc.FoldedAxis));
             if (dSrcFlat == null || aSrcFlat == null) return false;
 
-            double srcAxialT;
-            bool hasAxial = TryProjectTranslation(src, aSrcFlat, out srcAxialT);
+            double srcAxialT = 0;
+            bool hasAxial = allowAxial && TryProjectTranslation(src, aSrcFlat, out srcAxialT)
+                && (!requireCorroboratedAxial || HasCorroboratedTranslationAlong(src, aSrcFlat, srcAxialT));
             string stepKey = linkKey + (hasAxial ? "|AX" : "|TR");
             if (propagatedLinks.Contains(stepKey)) return false;
 
@@ -566,8 +726,9 @@ namespace ADDIN.Commands
 
             bool hadRotation = dst.HasRotation;
             int prevRank = dst.Rank;
+            bool wasDecoupled = dst.AxisDecoupled;
 
-            TryApplyRotation(dst, candidateRot, qN, "prop:" + bend.Row);
+            TryApplyRotation(dst, candidateRot, qN, "prop:" + bend.Row, false, bend.Row);
             if (dst.Inconsistent) return false;
 
             HashSet<string> propTargets;
@@ -575,16 +736,12 @@ namespace ADDIN.Commands
                 propagationTargetsByBend.Add(bend.Row, propTargets = new HashSet<string>());
             propTargets.Add(dst.Input.FaceKey);
 
-            // If dst had an orthogonal MoveFace conflict isolated to Rank-1, never propagate
-            // constraints back into it that could corrupt its orthogonal axis; still allow
-            // cross-checking along its clean bend axis when aligned.
-            if (dst.OrthogonalAxisIsolated) return false;
-
             // If dst just acquired rotation and has Tier-1 circles (e.g. a flange with 1 circular hole), apply them now.
             ApplyTier1CircleConstraints(dst);
             if (dst.Inconsistent) return false;
 
             propagatedLinks.Add(stepKey);
+            bool gainedDecoupledValue = false;
 
             // Transverse translation constraint along dDstFlat across the solved bend.
             string transKey = linkKey + "|TR";
@@ -594,8 +751,17 @@ namespace ADDIN.Commands
                 double[] foldedTanInFlat = FlatGeometry.MulMat3(dst.Rotation, tanDst.TangentPoint);
                 double rhsTrans = FlatGeometry.Dot(FlatGeometry.Subtract(bend.FlatCenterPoint, foldedTanInFlat), dDstFlat)
                     - 0.5 * (baMm / 1000.0);
-                LinearConstraint2D cTrans = BuildDirectionalConstraint(dst, dDstFlat, rhsTrans, "prop-trans:" + bend.Row);
-                if (cTrans != null) dst.Constraints.Add(cTrans);
+                LinearConstraint2D cTrans = BuildDirectionalConstraint(dst, dDstFlat, rhsTrans,
+                    "prop-trans:" + bend.Row, ConstraintSourceKind.PropTrans, bend.Row);
+                if (cTrans != null)
+                {
+                    if (dst.AxisDecoupled)
+                    {
+                        if (TryAddConstraintToDecoupledFace(dst, cTrans)) gainedDecoupledValue = true;
+                    }
+                    else
+                        dst.Constraints.Add(cTrans);
+                }
             }
 
             // Axial translation constraint along aSrcFlat (no shear along bend axis).
@@ -611,13 +777,184 @@ namespace ADDIN.Commands
                     double rhsAxial = FlatGeometry.Dot(
                         FlatGeometry.Subtract(FlatGeometry.MulMat3(src.Rotation, pSrc), FlatGeometry.MulMat3(dst.Rotation, pDst)),
                         aSrcFlat) + srcAxialT;
-                    LinearConstraint2D cAxial = BuildDirectionalConstraint(dst, aSrcFlat, rhsAxial, "prop-axial:" + bend.Row);
-                    if (cAxial != null) dst.Constraints.Add(cAxial);
+                    LinearConstraint2D cAxial = BuildDirectionalConstraint(dst, aSrcFlat, rhsAxial,
+                        "prop-axial:" + bend.Row, ConstraintSourceKind.PropAxial, bend.Row);
+                    if (cAxial != null)
+                    {
+                        if (dst.AxisDecoupled)
+                        {
+                            if (TryAddConstraintToDecoupledFace(dst, cAxial)) gainedDecoupledValue = true;
+                        }
+                        else
+                            dst.Constraints.Add(cAxial);
+                    }
                 }
             }
 
-            ResolveTranslation(dst);
-            return !dst.Inconsistent && ((!hadRotation && dst.HasRotation) || dst.Rank > prevRank);
+            if (!dst.AxisDecoupled)
+                ResolveTranslation(dst, hasInPlaceConfigDiffModifier);
+            return !dst.Inconsistent
+                && ((!hadRotation && dst.HasRotation)
+                    || gainedDecoupledValue
+                    || (!wasDecoupled && !dst.AxisDecoupled && dst.Rank > prevRank));
+        }
+
+        private static bool HasCorroboratedTranslationAlong(FaceRegistration src, double[] unitDir3D, double projectedValue)
+        {
+            if (src == null || src.Inconsistent || !src.HasRotation || unitDir3D == null) return false;
+            double[] fN = FlatGeometry.Normalize(src.Input.FoldedNormal);
+            if (fN == null) return false;
+
+            // Reject if any rotation-compatible Tier-2 straight edge contradicts projectedValue along unitDir3D.
+            int agreeingTier2Edges = 0;
+            var distinctFlatPositions = new List<double>();
+            foreach (RigidLineAnchor line in src.Input.LineAnchors)
+            {
+                double[] qT = FlatGeometry.Normalize(FlatGeometry.Subtract(line.FlatB, line.FlatA));
+                double[] qW = qT == null ? null : FlatGeometry.Normalize(FlatGeometry.Cross(src.FlatNormal, qT));
+                if (qW == null) continue;
+                double align = FlatGeometry.Dot(qW, unitDir3D);
+                if (Math.Abs(align) < ParallelDotMin) continue;
+
+                if (!line.IsOneToOne)
+                {
+                    double[] qN;
+                    double[] candidate = RotationFromLineAnchor(fN, line, out qN);
+                    if (candidate == null || FlatGeometry.Dot(src.FlatNormal, qN) < ParallelDotMin
+                        || MaxMatrixDiff(src.Rotation, candidate) > RotationTolerance) continue;
+                }
+
+                double sign = align >= 0 ? 1.0 : -1.0;
+                double[] delta = FlatGeometry.Subtract(line.FlatA, FlatGeometry.MulMat3(src.Rotation, line.FoldedA));
+                double val = sign * FlatGeometry.Dot(qW, delta);
+                if (!BendValueMath.IsFinite(val)) continue;
+                if (Math.Abs(val - projectedValue) > TranslationToleranceMeters)
+                    return false;
+
+                if (!line.IsOneToOne) agreeingTier2Edges++;
+
+                double flatPos = FlatGeometry.Dot(unitDir3D, line.FlatA);
+                bool seenPos = false;
+                for (int i = 0; i < distinctFlatPositions.Count; i++)
+                {
+                    if (Math.Abs(distinctFlatPositions[i] - flatPos) <= CirclePairMinSpacingMeters)
+                    { seenPos = true; break; }
+                }
+                if (!seenPos) distinctFlatPositions.Add(flatPos);
+            }
+
+            if (src.AxisDecoupled)
+            {
+                AxisChannel ch = null;
+                if (src.AxisA != null && Math.Abs(FlatGeometry.Dot(src.AxisA.Dir3D, unitDir3D)) >= ParallelDotMin)
+                    ch = src.AxisA;
+                else if (src.AxisB != null && Math.Abs(FlatGeometry.Dot(src.AxisB.Dir3D, unitDir3D)) >= ParallelDotMin)
+                    ch = src.AxisB;
+                if (ch == null || ch.Conflicted || !ch.HasValue) return false;
+                if (ch.HasTrustedPropTrans) return true;
+            }
+
+            foreach (RigidCircleAnchor c in src.Input.CircleAnchors)
+                if (c.IsOneToOne) return true;
+
+            int propTransCount = 0;
+            foreach (LinearConstraint2D c in src.Constraints)
+            {
+                if (c.Kind == ConstraintSourceKind.Tier1Circle) continue;
+                double[] u3D = FlatGeometry.Add(FlatGeometry.Scale(src.BasisE1, c.U1), FlatGeometry.Scale(src.BasisE2, c.U2));
+                double dot = FlatGeometry.Dot(u3D, unitDir3D);
+                if (Math.Abs(dot) < ParallelDotMin) continue;
+                double val = (dot >= 0 ? 1.0 : -1.0) * c.Rhs;
+                if (Math.Abs(val - projectedValue) > TranslationToleranceMeters) return false;
+                if (c.Kind == ConstraintSourceKind.PropTrans) propTransCount++;
+            }
+
+            return propTransCount >= 1 || distinctFlatPositions.Count >= 2 || agreeingTier2Edges >= 2;
+        }
+
+        private static bool HasIndependentRotationConfirmation(FaceRegistration reg, int badBendRow,
+            Dictionary<int, FlatBendMeasurement> result)
+        {
+            if (reg.HasDirectRotation) return true;
+            foreach (int rotRow in reg.RotationConfirmedByBends)
+            {
+                if (rotRow == badBendRow) continue;
+                FlatBendMeasurement m;
+                if (result.TryGetValue(rotRow, out m) && m.AllowanceMm.HasValue && string.IsNullOrWhiteSpace(m.Error))
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool TaintAxisFromBadBend(FaceRegistration dstReg, int badBendRow)
+        {
+            if (dstReg.AxisDecoupled)
+            {
+                bool channelTainted = false;
+                foreach (AxisChannel ch in new[] { dstReg.AxisA, dstReg.AxisB })
+                {
+                    if (ch != null && !ch.Conflicted && ch.SourceBendRows.Contains(badBendRow))
+                    {
+                        ch.Conflicted = true;
+                        ch.HasValue = false;
+                        ch.ConflictReason = "Lan truyen tu bend khong dong nhat row=" + badBendRow;
+                        channelTainted = true;
+                    }
+                }
+                if (!channelTainted) return false;
+                int beforeCount = dstReg.ConflictedBendRows.Count;
+                SyncConflictedBendRowsFromAxes(dstReg);
+                dstReg.Rank = (dstReg.AxisA.HasValue ? 1 : 0) + (dstReg.AxisB.HasValue ? 1 : 0);
+                if (dstReg.AxisA.Conflicted && dstReg.AxisB.Conflicted)
+                {
+                    MarkInconsistent(dstReg, "Ca hai truc truc giao tren mat deu bi lan truyen loi (row=" + badBendRow + ").");
+                    return true;
+                }
+                return dstReg.ConflictedBendRows.Count > beforeCount;
+            }
+
+            var taintedDirs = new List<LinearConstraint2D>();
+            foreach (LinearConstraint2D c in dstReg.Constraints)
+                if (c.SourceBendRow == badBendRow) taintedDirs.Add(c);
+            if (taintedDirs.Count == 0) return false;
+
+            foreach (LinearConstraint2D tc in taintedDirs)
+            {
+                foreach (LinearConstraint2D other in dstReg.Constraints)
+                {
+                    if (other.Kind == ConstraintSourceKind.Tier1Circle) continue;
+                    double dot = Math.Abs(tc.U1 * other.U1 + tc.U2 * other.U2);
+                    if (dot > PerpendicularDotMax && dot < ParallelDotMin)
+                    {
+                        MarkInconsistent(dstReg, "Lan truyen tu bend khong dong nhat row=" + badBendRow + " tren mat co rang buoc xien.");
+                        return true;
+                    }
+                }
+            }
+
+            bool addedNew = false;
+            foreach (RigidBendTangent tan in dstReg.Input.Tangents)
+            {
+                double[] dFlat = FlatGeometry.Normalize(FlatGeometry.MulMat3(dstReg.Rotation, tan.BendDirection));
+                if (dFlat == null) continue;
+                double d1 = FlatGeometry.Dot(dFlat, dstReg.BasisE1);
+                double d2 = FlatGeometry.Dot(dFlat, dstReg.BasisE2);
+                double dLen = Math.Sqrt(d1 * d1 + d2 * d2);
+                if (dLen < 1e-6) continue;
+                d1 /= dLen; d2 /= dLen;
+                foreach (LinearConstraint2D tc in taintedDirs)
+                {
+                    double dot = Math.Abs(tc.U1 * d1 + tc.U2 * d2);
+                    if (dot > PerpendicularDotMax && dot < ParallelDotMin)
+                    {
+                        MarkInconsistent(dstReg, "Lan truyen tu bend khong dong nhat row=" + badBendRow + " lech truc bend.");
+                        return true;
+                    }
+                    if (dot >= ParallelDotMin && dstReg.ConflictedBendRows.Add(tan.BendRow))
+                        addedNew = true;
+                }
+            }
+            return addedNew;
         }
 
         private static double[] RotationFromLineAnchor(double[] fN, RigidLineAnchor line, out double[] qN)
@@ -633,7 +970,8 @@ namespace ADDIN.Commands
             return FlatGeometry.RotationFromBases(fT, fW, fN, qT, qW, qN);
         }
 
-        private static void TryApplyRotation(FaceRegistration reg, double[] candidate, double[] qN, string label)
+        private static void TryApplyRotation(FaceRegistration reg, double[] candidate, double[] qN, string label,
+            bool isDirectAnchor = false, int sourceBendRow = -1)
         {
             if (reg.Inconsistent || candidate == null || qN == null) return;
             if (!reg.HasRotation)
@@ -642,6 +980,8 @@ namespace ADDIN.Commands
                 reg.Rotation = candidate;
                 reg.FlatNormal = qN;
                 BuildPlaneBasis(qN, out reg.BasisE1, out reg.BasisE2);
+                if (isDirectAnchor) reg.HasDirectRotation = true;
+                if (sourceBendRow >= 0) reg.RotationConfirmedByBends.Add(sourceBendRow);
                 return;
             }
             if (FlatGeometry.Dot(reg.FlatNormal, qN) < ParallelDotMin)
@@ -653,7 +993,10 @@ namespace ADDIN.Commands
             if (diff > RotationTolerance)
             {
                 MarkInconsistent(reg, "Goc xoay 3D cua mat phang khong dong nhat (" + label + ", dR=" + diff.ToString("0.######") + ").");
+                return;
             }
+            if (isDirectAnchor) reg.HasDirectRotation = true;
+            if (sourceBendRow >= 0) reg.RotationConfirmedByBends.Add(sourceBendRow);
         }
 
         private static void ApplyTier1CircleConstraints(FaceRegistration reg)
@@ -675,21 +1018,24 @@ namespace ADDIN.Commands
                     U1 = 1.0,
                     U2 = 0.0,
                     Rhs = FlatGeometry.Dot(reg.BasisE1, delta),
-                    Label = "circle-e1:" + c.EdgeKey
+                    Label = "circle-e1:" + c.EdgeKey,
+                    Kind = ConstraintSourceKind.Tier1Circle
                 });
                 reg.Constraints.Add(new LinearConstraint2D
                 {
                     U1 = 0.0,
                     U2 = 1.0,
                     Rhs = FlatGeometry.Dot(reg.BasisE2, delta),
-                    Label = "circle-e2:" + c.EdgeKey
+                    Label = "circle-e2:" + c.EdgeKey,
+                    Kind = ConstraintSourceKind.Tier1Circle
                 });
             }
         }
 
-        private static void AddLineTranslationConstraint(FaceRegistration reg, RigidLineAnchor line, bool strictEndpointCheck)
+        private static void AddLineTranslationConstraint(FaceRegistration reg, RigidLineAnchor line, bool strictEndpointCheck,
+            ConstraintSourceKind kind)
         {
-            LinearConstraint2D c = BuildLineConstraint(reg, line);
+            LinearConstraint2D c = BuildLineConstraint(reg, line, kind);
             if (c == null) return;
             if (strictEndpointCheck)
             {
@@ -708,35 +1054,44 @@ namespace ADDIN.Commands
             reg.Constraints.Add(c);
         }
 
-        private static LinearConstraint2D BuildLineConstraint(FaceRegistration reg, RigidLineAnchor line)
+        private static LinearConstraint2D BuildLineConstraint(FaceRegistration reg, RigidLineAnchor line, ConstraintSourceKind kind)
         {
             double[] qT = FlatGeometry.Normalize(FlatGeometry.Subtract(line.FlatB, line.FlatA));
             if (qT == null) return null;
             double[] qW = FlatGeometry.Normalize(FlatGeometry.Cross(reg.FlatNormal, qT));
             if (qW == null) return null;
             double[] delta = FlatGeometry.Subtract(line.FlatA, FlatGeometry.MulMat3(reg.Rotation, line.FoldedA));
-            return BuildDirectionalConstraint(reg, qW, FlatGeometry.Dot(qW, delta), "line:" + line.EdgeKey);
+            return BuildDirectionalConstraint(reg, qW, FlatGeometry.Dot(qW, delta), "line:" + line.EdgeKey, kind);
         }
 
-        private static LinearConstraint2D BuildDirectionalConstraint(FaceRegistration reg, double[] unitDir3D, double rhs, string label)
+        private static LinearConstraint2D BuildDirectionalConstraint(FaceRegistration reg, double[] unitDir3D, double rhs,
+            string label, ConstraintSourceKind kind, int sourceBendRow = -1)
         {
             if (unitDir3D == null || !BendValueMath.IsFinite(rhs)) return null;
             double u1 = FlatGeometry.Dot(unitDir3D, reg.BasisE1);
             double u2 = FlatGeometry.Dot(unitDir3D, reg.BasisE2);
             double len = Math.Sqrt(u1 * u1 + u2 * u2);
             if (len < 1e-6) return null;
-            return new LinearConstraint2D { U1 = u1 / len, U2 = u2 / len, Rhs = rhs / len, Label = label };
+            return new LinearConstraint2D
+            {
+                U1 = u1 / len,
+                U2 = u2 / len,
+                Rhs = rhs / len,
+                Label = label,
+                Kind = kind,
+                SourceBendRow = sourceBendRow
+            };
         }
 
         private static void ResolveTranslation(FaceRegistration reg, bool allowOrthogonalAxisFallback = false)
         {
-            if (reg.Inconsistent || !reg.HasRotation || reg.Constraints.Count == 0) return;
+            if (reg.Inconsistent || !reg.HasRotation || reg.Constraints.Count == 0 || reg.AxisDecoupled) return;
             int rank;
             double t1, t2, r1u1, r1u2, r1rhs;
             string err;
             if (!TrySolveConstraints(reg.Constraints, out rank, out t1, out t2, out r1u1, out r1u2, out r1rhs, out err))
             {
-                if (allowOrthogonalAxisFallback && TryIsolateCleanBendAxis(reg, err))
+                if (allowOrthogonalAxisFallback && TryDecoupleOrthogonalAxes(reg, err))
                     return;
                 MarkInconsistent(reg, err);
                 return;
@@ -748,113 +1103,210 @@ namespace ADDIN.Commands
 
         // When the model contains an active configuration-differential in-place modifier
         // (such as MoveFace / 面の移動 inside Flat-Pattern) whose GetFaces() is empty in SOLIDWORKS,
-        // a flange end face may be intentionally offset along the bend axis while the bend-measurement
-        // direction dFlat remains 100% rigid. Isolate dFlat ONLY when:
-        //  1. R_F is already 100% consistent across all anchors on this face.
-        //  2. No Tier-1 straight edge is oblique to dFlat (which would couple dFlat and axisFlat).
-        //  3. EVERY Tier-1 parallel straight edge AND EVERY Tier-1 circle projected onto dFlat
-        //     agrees within <= 0.001 mm (zero conflict along dFlat!).
-        private static bool TryIsolateCleanBendAxis(FaceRegistration reg, string full2DError)
+        // decouple translation into two canonical orthogonal channels aligned with the face's bend
+        // directions (AxisA, AxisB), keeping each channel independent and fail-closed.
+        private static bool TryDecoupleOrthogonalAxes(FaceRegistration reg, string full2DError)
         {
-            if (reg.Input.Tangents.Count == 0) return false;
+            if (reg.Input.Tangents.Count == 0 || !reg.HasRotation) return false;
 
-            double[] cleanAxis = null;
-            double cleanRhs = 0;
-            int cleanSampleCount = 0;
-            var checkedRows = new HashSet<int>();
-
+            double[] seedDir = null;
             foreach (RigidBendTangent tan in reg.Input.Tangents)
             {
-                if (!checkedRows.Add(tan.BendRow)) continue;
                 double[] dFlat = FlatGeometry.Normalize(FlatGeometry.MulMat3(reg.Rotation, tan.BendDirection));
-                if (dFlat == null) continue;
+                if (dFlat != null) { seedDir = dFlat; break; }
+            }
+            if (seedDir == null) return false;
 
-                // Reject if any Tier-1 straight edge is oblique to dFlat.
-                bool hasOblique = false;
-                var samples = new List<double>();
-                foreach (RigidLineAnchor line in reg.Input.LineAnchors)
-                {
-                    if (!line.IsOneToOne) continue;
-                    double[] qT = FlatGeometry.Normalize(FlatGeometry.Subtract(line.FlatB, line.FlatA));
-                    double[] qW = qT == null ? null : FlatGeometry.Normalize(FlatGeometry.Cross(reg.FlatNormal, qT));
-                    if (qW == null) continue;
-                    double align = FlatGeometry.Dot(qW, dFlat);
-                    double absAlign = Math.Abs(align);
-                    if (absAlign > PerpendicularDotMax && absAlign < ParallelDotMin)
-                    { hasOblique = true; break; }
-                    if (absAlign >= ParallelDotMin)
-                    {
-                        double s = align >= 0 ? 1.0 : -1.0;
-                        double val = s * FlatGeometry.Dot(qW, FlatGeometry.Subtract(line.FlatA, FlatGeometry.MulMat3(reg.Rotation, line.FoldedA)));
-                        if (BendValueMath.IsFinite(val)) samples.Add(val);
-                    }
-                }
-                if (hasOblique) { reg.ConflictedBendRows.Add(tan.BendRow); continue; }
+            double ua1 = FlatGeometry.Dot(seedDir, reg.BasisE1);
+            double ua2 = FlatGeometry.Dot(seedDir, reg.BasisE2);
+            double uaLen = Math.Sqrt(ua1 * ua1 + ua2 * ua2);
+            if (uaLen < 1.0 - 1e-4) return false;
+            ua1 /= uaLen; ua2 /= uaLen;
+            double ub1 = -ua2, ub2 = ua1;
 
-                foreach (RigidCircleAnchor c in reg.Input.CircleAnchors)
-                {
-                    if (!c.IsOneToOne) continue;
-                    double val = FlatGeometry.Dot(dFlat, FlatGeometry.Subtract(c.FlatCenter, FlatGeometry.MulMat3(reg.Rotation, c.FoldedCenter)));
-                    if (BendValueMath.IsFinite(val)) samples.Add(val);
-                }
+            double[] ua3D = FlatGeometry.Normalize(FlatGeometry.Add(FlatGeometry.Scale(reg.BasisE1, ua1), FlatGeometry.Scale(reg.BasisE2, ua2)));
+            double[] ub3D = FlatGeometry.Normalize(FlatGeometry.Add(FlatGeometry.Scale(reg.BasisE1, ub1), FlatGeometry.Scale(reg.BasisE2, ub2)));
+            if (ua3D == null || ub3D == null) return false;
 
-                if (samples.Count == 0) continue;
-                double minV = samples[0], maxV = samples[0];
-                for (int i = 1; i < samples.Count; i++)
-                {
-                    if (samples[i] < minV) minV = samples[i];
-                    if (samples[i] > maxV) maxV = samples[i];
-                }
-                double spread = maxV - minV;
-                if (spread > TranslationToleranceMeters)
-                {
-                    reg.ConflictedBendRows.Add(tan.BendRow);
-                    Debug.WriteLine("[CHECK KEGAKI RIGID] 1D bend-axis conflict on row=" + tan.BendRow
-                        + ": spread=" + (spread * 1000.0).ToString("0.####") + " mm across " + samples.Count + " anchors.");
-                    continue;
-                }
-
-                if (cleanAxis == null)
-                {
-                    cleanAxis = dFlat;
-                    cleanRhs = samples[0];
-                    cleanSampleCount = samples.Count;
-                }
-                else if (Math.Abs(FlatGeometry.Dot(cleanAxis, dFlat)) < ParallelDotMin)
-                {
-                    // Two perpendicular bend directions BOTH appeared clean — yet 2D failed,
-                    // which cannot happen for pure orthogonal-axis MoveFace; fail closed.
+            // Every bend tangent on this face must lie purely along AxisA or AxisB.
+            foreach (RigidBendTangent tan in reg.Input.Tangents)
+            {
+                double[] dFlat = FlatGeometry.Normalize(FlatGeometry.MulMat3(reg.Rotation, tan.BendDirection));
+                if (dFlat == null) return false;
+                double alignA = Math.Abs(FlatGeometry.Dot(dFlat, ua3D));
+                double alignB = Math.Abs(FlatGeometry.Dot(dFlat, ub3D));
+                if (!((alignA >= ParallelDotMin && alignB <= PerpendicularDotMax)
+                    || (alignB >= ParallelDotMin && alignA <= PerpendicularDotMax)))
                     return false;
+            }
+
+            var samplesA = new List<double>();
+            var samplesB = new List<double>();
+            var sourcesA = new HashSet<int>();
+            var sourcesB = new HashSet<int>();
+            bool propTransA = false, propTransB = false;
+
+            foreach (LinearConstraint2D c in reg.Constraints)
+            {
+                // Circles are stored along arbitrary (BasisE1, BasisE2); project CircleAnchors directly below.
+                if (c.Kind == ConstraintSourceKind.Tier1Circle) continue;
+                double dotA = c.U1 * ua1 + c.U2 * ua2;
+                double dotB = c.U1 * ub1 + c.U2 * ub2;
+                if (Math.Abs(dotA) >= ParallelDotMin && Math.Abs(dotB) <= PerpendicularDotMax)
+                {
+                    double val = (dotA >= 0 ? 1.0 : -1.0) * c.Rhs;
+                    if (!BendValueMath.IsFinite(val)) return false;
+                    samplesA.Add(val);
+                    if (c.SourceBendRow >= 0) sourcesA.Add(c.SourceBendRow);
+                    if (c.Kind == ConstraintSourceKind.PropTrans) propTransA = true;
+                }
+                else if (Math.Abs(dotB) >= ParallelDotMin && Math.Abs(dotA) <= PerpendicularDotMax)
+                {
+                    double val = (dotB >= 0 ? 1.0 : -1.0) * c.Rhs;
+                    if (!BendValueMath.IsFinite(val)) return false;
+                    samplesB.Add(val);
+                    if (c.SourceBendRow >= 0) sourcesB.Add(c.SourceBendRow);
+                    if (c.Kind == ConstraintSourceKind.PropTrans) propTransB = true;
                 }
                 else
                 {
-                    double s = FlatGeometry.Dot(cleanAxis, dFlat) >= 0 ? 1.0 : -1.0;
-                    if (Math.Abs(cleanRhs - s * samples[0]) > TranslationToleranceMeters)
-                    {
-                        reg.ConflictedBendRows.Add(tan.BendRow);
-                        return false;
-                    }
+                    // Oblique constraint couples the two axes; fail closed.
+                    return false;
                 }
             }
 
-            if (cleanAxis == null) return false;
+            foreach (RigidCircleAnchor c in reg.Input.CircleAnchors)
+            {
+                if (!c.IsOneToOne) continue;
+                double[] delta = FlatGeometry.Subtract(c.FlatCenter, FlatGeometry.MulMat3(reg.Rotation, c.FoldedCenter));
+                double valA = FlatGeometry.Dot(ua3D, delta);
+                double valB = FlatGeometry.Dot(ub3D, delta);
+                if (!BendValueMath.IsFinite(valA) || !BendValueMath.IsFinite(valB)) return false;
+                samplesA.Add(valA);
+                samplesB.Add(valB);
+            }
 
-            LinearConstraint2D cleanConstraint = BuildDirectionalConstraint(reg, cleanAxis, cleanRhs, "clean-1d-bend-axis");
-            if (cleanConstraint == null) return false;
+            AxisChannel chA = BuildAxisChannel(ua1, ua2, ua3D, samplesA, sourcesA, propTransA, "AxisA");
+            AxisChannel chB = BuildAxisChannel(ub1, ub2, ub3D, samplesB, sourcesB, propTransB, "AxisB");
 
-            // Replace face constraints with the verified 1D bend-axis constraint only;
-            // never propagate or trust the MoveFace-edited orthogonal axis.
-            reg.Constraints.Clear();
-            reg.Constraints.Add(cleanConstraint);
-            reg.Rank = 1;
-            reg.Rank1U1 = cleanConstraint.U1;
-            reg.Rank1U2 = cleanConstraint.U2;
-            reg.Rank1Rhs = cleanConstraint.Rhs;
-            reg.UsedSecondaryAnchors = true;
-            reg.OrthogonalAxisIsolated = true;
-            Debug.WriteLine("[CHECK KEGAKI RIGID] Isolated clean 1D bend axis (" + cleanSampleCount
-                + " consistent anchors <= 0.001 mm) despite orthogonal config-diff modifier: " + full2DError);
+            if (!chA.Conflicted && !chB.Conflicted) return false;
+            if (chA.Conflicted && chB.Conflicted) return false;
+
+            reg.AxisDecoupled = true;
+            reg.AxisA = chA;
+            reg.AxisB = chB;
+            reg.Rank = (chA.HasValue ? 1 : 0) + (chB.HasValue ? 1 : 0);
+            SyncConflictedBendRowsFromAxes(reg);
+
+            Debug.WriteLine("[CHECK KEGAKI RIGID] Decoupled orthogonal axes on face " + reg.Input.FaceKey
+                + " (A=" + DescribeChannel(chA) + ", B=" + DescribeChannel(chB) + ") despite config-diff modifier: " + full2DError);
             return true;
+        }
+
+        private static AxisChannel BuildAxisChannel(double u1, double u2, double[] dir3D,
+            List<double> samples, HashSet<int> sourceRows, bool hasPropTrans, string name)
+        {
+            var ch = new AxisChannel { U1 = u1, U2 = u2, Dir3D = dir3D };
+            if (sourceRows != null)
+                foreach (int r in sourceRows) ch.SourceBendRows.Add(r);
+            if (samples == null || samples.Count == 0)
+                return ch;
+
+            double minV = samples[0], maxV = samples[0];
+            for (int i = 1; i < samples.Count; i++)
+            {
+                if (samples[i] < minV) minV = samples[i];
+                if (samples[i] > maxV) maxV = samples[i];
+            }
+            double spread = maxV - minV;
+            ch.SampleCount = samples.Count;
+            if (spread > TranslationToleranceMeters)
+            {
+                ch.Conflicted = true;
+                ch.HasValue = false;
+                ch.ConflictReason = name + " spread=" + (spread * 1000.0).ToString("0.####") + " mm across " + samples.Count + " anchors.";
+                return ch;
+            }
+            ch.HasValue = true;
+            ch.Rhs = samples[0];
+            ch.HasTrustedPropTrans = hasPropTrans;
+            return ch;
+        }
+
+        private static string DescribeChannel(AxisChannel ch)
+        {
+            if (ch.Conflicted) return "Conflicted(" + ch.SampleCount + ")";
+            if (ch.HasValue) return "Clean(" + ch.SampleCount + ")";
+            return "Unresolved";
+        }
+
+        private static bool TryAddConstraintToDecoupledFace(FaceRegistration reg, LinearConstraint2D c)
+        {
+            if (reg == null || c == null || !reg.AxisDecoupled || reg.AxisA == null || reg.AxisB == null)
+                return false;
+            reg.Constraints.Add(c);
+            double dotA = c.U1 * reg.AxisA.U1 + c.U2 * reg.AxisA.U2;
+            double dotB = c.U1 * reg.AxisB.U1 + c.U2 * reg.AxisB.U2;
+            AxisChannel target = null;
+            double sign = 1.0;
+            if (Math.Abs(dotA) >= ParallelDotMin && Math.Abs(dotB) <= PerpendicularDotMax)
+            { target = reg.AxisA; sign = dotA >= 0 ? 1.0 : -1.0; }
+            else if (Math.Abs(dotB) >= ParallelDotMin && Math.Abs(dotA) <= PerpendicularDotMax)
+            { target = reg.AxisB; sign = dotB >= 0 ? 1.0 : -1.0; }
+            else
+            {
+                if (c.Kind == ConstraintSourceKind.PropTrans)
+                    MarkInconsistent(reg, "Rang buoc xien tren mat da tach truc (" + c.Label + ").");
+                return false;
+            }
+
+            double val = sign * c.Rhs;
+            if (!BendValueMath.IsFinite(val)) return false;
+            if (c.SourceBendRow >= 0) target.SourceBendRows.Add(c.SourceBendRow);
+            if (target.Conflicted) return false;
+
+            if (!target.HasValue)
+            {
+                target.HasValue = true;
+                target.Rhs = val;
+                target.SampleCount = 1;
+                if (c.Kind == ConstraintSourceKind.PropTrans) target.HasTrustedPropTrans = true;
+                reg.Rank = (reg.AxisA.HasValue ? 1 : 0) + (reg.AxisB.HasValue ? 1 : 0);
+                return true;
+            }
+
+            if (Math.Abs(target.Rhs - val) > TranslationToleranceMeters)
+            {
+                target.Conflicted = true;
+                target.HasValue = false;
+                target.ConflictReason = "Sai lech doc truc khi doi chieu (" + c.Label + ", lech="
+                    + (Math.Abs(target.Rhs - val) * 1000.0).ToString("0.####") + " mm).";
+                SyncConflictedBendRowsFromAxes(reg);
+                if (reg.AxisA.Conflicted && reg.AxisB.Conflicted)
+                    MarkInconsistent(reg, "Ca hai truc truc giao tren mat deu xung dot (" + c.Label + ").");
+                reg.Rank = (reg.AxisA.HasValue ? 1 : 0) + (reg.AxisB.HasValue ? 1 : 0);
+                return false;
+            }
+
+            target.SampleCount++;
+            if (c.Kind == ConstraintSourceKind.PropTrans) target.HasTrustedPropTrans = true;
+            return false;
+        }
+
+        private static void SyncConflictedBendRowsFromAxes(FaceRegistration reg)
+        {
+            if (reg == null || !reg.AxisDecoupled || !reg.HasRotation) return;
+            foreach (RigidBendTangent tan in reg.Input.Tangents)
+            {
+                double[] dFlat = FlatGeometry.Normalize(FlatGeometry.MulMat3(reg.Rotation, tan.BendDirection));
+                if (dFlat == null) continue;
+                if (reg.AxisA != null && reg.AxisA.Conflicted
+                    && Math.Abs(FlatGeometry.Dot(dFlat, reg.AxisA.Dir3D)) >= ParallelDotMin)
+                    reg.ConflictedBendRows.Add(tan.BendRow);
+                if (reg.AxisB != null && reg.AxisB.Conflicted
+                    && Math.Abs(FlatGeometry.Dot(dFlat, reg.AxisB.Dir3D)) >= ParallelDotMin)
+                    reg.ConflictedBendRows.Add(tan.BendRow);
+            }
         }
 
         private static bool TrySolveConstraints(List<LinearConstraint2D> constraints,
@@ -937,6 +1389,21 @@ namespace ADDIN.Commands
             double d2 = FlatGeometry.Dot(unitDir3D, reg.BasisE2);
             double dLen = Math.Sqrt(d1 * d1 + d2 * d2);
             if (dLen < 1.0 - 1e-4) return false;
+            if (reg.AxisDecoupled)
+            {
+                d1 /= dLen; d2 /= dLen;
+                foreach (AxisChannel ch in new[] { reg.AxisA, reg.AxisB })
+                {
+                    if (ch == null || ch.Conflicted || !ch.HasValue) continue;
+                    double alignCh = ch.U1 * d1 + ch.U2 * d2;
+                    if (Math.Abs(alignCh) >= ParallelDotMin)
+                    {
+                        tDotDir = (alignCh >= 0 ? 1.0 : -1.0) * ch.Rhs;
+                        return BendValueMath.IsFinite(tDotDir);
+                    }
+                }
+                return false;
+            }
             if (reg.Rank == 2)
             {
                 tDotDir = reg.T1 * d1 + reg.T2 * d2;
@@ -1297,7 +1764,7 @@ namespace ADDIN.Commands
                 if (IsExpectedFlatSystemFeature(type)) continue;
 
                 int added = AddFeatureFaceKeys(flat, f, flatModifiedFaceKeys);
-                if (added == 0 || string.Equals(type, "MoveFace", StringComparison.OrdinalIgnoreCase))
+                if (added == 0 || IsInPlaceModifierFeatureType(type))
                     hasInPlaceConfigDiffModifier = true;
                 Debug.WriteLine("[CHECK KEGAKI RIGID] Flat-only modifier feature: " + f.Name + " [" + type + "], faces=" + added);
             }
@@ -1310,10 +1777,17 @@ namespace ADDIN.Commands
                 if (IsExpectedFlatSystemFeature(type)) continue;
 
                 int added = AddFeatureFaceKeys(folded, f, foldedModifiedFaceKeys);
-                if (added == 0 || string.Equals(type, "MoveFace", StringComparison.OrdinalIgnoreCase))
+                if (added == 0 || IsInPlaceModifierFeatureType(type))
                     hasInPlaceConfigDiffModifier = true;
                 Debug.WriteLine("[CHECK KEGAKI RIGID] Folded-only modifier feature: " + f.Name + " [" + type + "], faces=" + added);
             }
+        }
+
+        private static bool IsInPlaceModifierFeatureType(string type)
+        {
+            return string.Equals(type, "MoveFace", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(type, "DeleteFace", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(type, "ReplaceFace", StringComparison.OrdinalIgnoreCase);
         }
 
         private static bool TryIsFeatureSuppressed(Feature f, out bool suppressed)

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -14,6 +15,10 @@ namespace ADDIN.UI
     {
         private readonly DrawingBatchCheckResult result;
         private readonly Action<DrawingCheckItemResult, DrawingBomFieldResult> navigate;
+        private readonly Func<IList<SharedUnitMergeRequest>, SharedUnitMergeExecutionSummary> mergeHandler;
+        private readonly Action<string, string> inspectHandler;
+        private readonly Func<string, DrawingAibanTableSnapshot> readAibanTableHandler;
+        private readonly Func<DirectAibanTableEditRequest, DirectAibanTableEditOutcome> directEditHandler;
         private readonly DataGridView drawingItems = Grid("drawingItems");
         private readonly DataGridView drawingFields = Grid("drawingFields");
         private readonly Label selectedDrawing = TextLabel("Chọn bản vẽ để xem kết quả.", true);
@@ -29,16 +34,21 @@ namespace ADDIN.UI
         private readonly Label status = TextLabel("", false);
         private readonly Panel calloutCard = new Panel();
         private readonly Panel detailBanner = new Panel();
-        private readonly ModernButton openDrawing = Button("Mở bản vẽ", true, 140);
-        private readonly ModernButton location = Button("Đến vị trí", false, 130);
+        private readonly ModernButton openDrawing = Button("Mở bản vẽ", true, 126);
+        private readonly ModernButton location = Button("Đến vị trí", false, 116);
+        private readonly ModernButton editAibanButton = Button("Sửa bảng 合番...", false, 150);
+        private readonly ModernButton mergeSharedButton = Button("Gom bản vẽ chung...", false, 182);
         private readonly ModernButton report = Button("Xuất Excel", false, 128);
         private readonly FilterPillButton pillAll;
         private readonly FilterPillButton pillOk;
         private readonly FilterPillButton pillNg;
         private readonly FilterPillButton pillWarning;
+        private readonly Dictionary<DrawingCheckItemResult, ItemDisplayMeta> itemMeta =
+            new Dictionary<DrawingCheckItemResult, ItemDisplayMeta>();
         private DrawingBomCheckStatus? activeFilter;
         private bool selecting;
         private bool exportingReport;
+        private bool autoMergePrompted;
         private DataGridView keyboardGrid;
         private CompletedCheckReviewForm.ReviewKeyboardHook keyboardHook;
 
@@ -58,9 +68,31 @@ namespace ADDIN.UI
 
         internal DrawingBomCheckReviewForm(DrawingBatchCheckResult completed,
             Action<DrawingCheckItemResult, DrawingBomFieldResult> openLocation)
+            : this(completed, openLocation, null, null, null, null)
+        {
+        }
+
+        internal DrawingBomCheckReviewForm(DrawingBatchCheckResult completed,
+            Action<DrawingCheckItemResult, DrawingBomFieldResult> openLocation,
+            Func<IList<SharedUnitMergeRequest>, SharedUnitMergeExecutionSummary> mergeSharedUnits,
+            Action<string, string> openForInspect = null)
+            : this(completed, openLocation, mergeSharedUnits, openForInspect, null, null)
+        {
+        }
+
+        internal DrawingBomCheckReviewForm(DrawingBatchCheckResult completed,
+            Action<DrawingCheckItemResult, DrawingBomFieldResult> openLocation,
+            Func<IList<SharedUnitMergeRequest>, SharedUnitMergeExecutionSummary> mergeSharedUnits,
+            Action<string, string> openForInspect,
+            Func<string, DrawingAibanTableSnapshot> readAibanTable,
+            Func<DirectAibanTableEditRequest, DirectAibanTableEditOutcome> applyDirectTableEdit)
         {
             result = completed ?? throw new ArgumentNullException(nameof(completed));
             navigate = openLocation;
+            mergeHandler = mergeSharedUnits;
+            inspectHandler = openForInspect;
+            readAibanTableHandler = readAibanTable;
+            directEditHandler = applyDirectTableEdit;
             Name = "DrawingBomCheckReviewForm";
             Text = "TAI TOOL — KẾT QUẢ CHECK DRAWING";
             Size = new Size(1300, 820);
@@ -182,13 +214,13 @@ namespace ADDIN.UI
             };
             itemHeader.Paint += PaintLeftHeader;
 
-            var itemTitle = TextLabel("BẢN VẼ ĐÃ KIỂM TRA", true);
+            var itemTitle = TextLabel("DANH SÁCH ĐÃ KIỂM TRA", true);
             itemTitle.Font = new Font("Segoe UI", 10F, FontStyle.Bold);
             itemTitle.ForeColor = Color.White;
 
             itemCountBadge.AutoSize = false;
             itemCountBadge.Dock = DockStyle.Right;
-            itemCountBadge.Width = 110;
+            itemCountBadge.Width = 190;
             itemCountBadge.TextAlign = ContentAlignment.MiddleRight;
             itemCountBadge.Font = new Font("Segoe UI", 9F, FontStyle.Bold);
             itemCountBadge.ForeColor = Color.FromArgb(203, 213, 225); // Slate-300
@@ -311,8 +343,18 @@ namespace ADDIN.UI
             };
             openDrawing.Name = "openDrawing";
             location.Name = "location";
+            editAibanButton.Name = "editAibanButton";
+            editAibanButton.NormalColor = TaiTheme.Surface;
+            editAibanButton.BorderColor = TaiTheme.AccentBorder;
+            editAibanButton.ForeColor = TaiTheme.Accent;
+            mergeSharedButton.Name = "mergeSharedButton";
+            mergeSharedButton.NormalColor = TaiTheme.AccentSoft;
+            mergeSharedButton.BorderColor = TaiTheme.AccentBorder;
+            mergeSharedButton.ForeColor = TaiTheme.Accent;
             actions.Controls.Add(openDrawing);
             actions.Controls.Add(location);
+            actions.Controls.Add(editAibanButton);
+            actions.Controls.Add(mergeSharedButton);
 
             var hintLabel = TextLabel("Nhấp đúp vào dòng để đến vị trí trên bản vẽ", false);
             hintLabel.Dock = DockStyle.Fill;
@@ -356,7 +398,7 @@ namespace ADDIN.UI
             drawingItems.CellToolTipTextNeeded += (sender, args) =>
             {
                 if (args.RowIndex >= 0 && drawingItems.Rows[args.RowIndex].Tag is DrawingCheckItemResult)
-                    args.ToolTipText = ((DrawingCheckItemResult)drawingItems.Rows[args.RowIndex].Tag).DrawingPath;
+                    args.ToolTipText = BuildItemTooltip((DrawingCheckItemResult)drawingItems.Rows[args.RowIndex].Tag);
             };
             drawingFields.CellToolTipTextNeeded += (sender, args) =>
             {
@@ -365,8 +407,12 @@ namespace ADDIN.UI
             };
             openDrawing.Click += (sender, args) => NavigateSelected(false);
             location.Click += (sender, args) => NavigateSelected(true);
+            editAibanButton.Click += (sender, args) => OpenDirectAibanTableEditor();
+            mergeSharedButton.Click += (sender, args) => OpenSharedMergeDialog();
             report.Click += (sender, args) => OpenReport();
             UpdateReportButtonState();
+            UpdateMergeButtonState();
+            UpdateEditAibanButtonState();
 
             UpdateFilterPills();
             DisplayResults();
@@ -377,6 +423,14 @@ namespace ADDIN.UI
                 {
                     drawingItems.Focus();
                 }
+                if (!autoMergePrompted &&
+                    mergeHandler != null &&
+                    result.SharedMergeGroups != null &&
+                    result.SharedMergeGroups.Count > 0)
+                {
+                    autoMergePrompted = true;
+                    BeginInvoke((Action)OpenSharedMergeDialog);
+                }
             };
         }
 
@@ -386,15 +440,15 @@ namespace ADDIN.UI
             drawingItems.Columns.Add("Status", "Kết quả");
             drawingItems.Columns.Add("Item", "BOM");
             drawingItems.Columns.Add("Part", "Số chi tiết");
-            drawingItems.Columns.Add("Drawing", "Bản vẽ");
+            drawingItems.Columns.Add("Drawing", "Assembly / Chi tiết");
             drawingItems.Columns[0].Width = 120;
-            drawingItems.Columns[1].Width = 62;
+            drawingItems.Columns[1].Width = 68;
             drawingItems.Columns[1].DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
             drawingItems.Columns[1].HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleCenter;
-            drawingItems.Columns[2].Width = 88;
+            drawingItems.Columns[2].Width = 84;
             drawingItems.Columns[2].DefaultCellStyle.Font = new Font("Segoe UI", 10F, FontStyle.Bold);
             drawingItems.Columns[3].AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
-            drawingItems.Columns[3].DefaultCellStyle.ForeColor = TaiTheme.TextMuted;
+            drawingItems.Columns[3].DefaultCellStyle.ForeColor = TaiTheme.Text;
 
             // Right Inspector Grid
             drawingFields.Columns.Add("Status", "Kết quả");
@@ -447,21 +501,48 @@ namespace ADDIN.UI
             {
                 drawingItems.Rows.Clear();
                 var allItems = result.Items.Where(item => item != null).ToList();
+                BuildItemDisplayMetadata(allItems);
+
+                bool hasAnyPartNumber = allItems.Any(it => !string.IsNullOrWhiteSpace(it.PartNumber));
+                drawingItems.Columns[2].Visible = hasAnyPartNumber;
+
                 var filtered = activeFilter == null
                     ? allItems
                     : allItems.Where(item => item.Status == activeFilter.Value).ToList();
 
                 foreach (DrawingCheckItemResult item in filtered)
                 {
+                    ItemDisplayMeta meta;
+                    if (!itemMeta.TryGetValue(item, out meta))
+                        meta = new ItemDisplayMeta { PrimaryName = GetItemPrimaryName(item), DrawingFileName = Path.GetFileName(item.DrawingPath ?? "") };
+
+                    string cellText = string.IsNullOrWhiteSpace(meta.Subtitle)
+                        ? meta.PrimaryName
+                        : meta.PrimaryName + " — " + meta.Subtitle;
+
                     int index = drawingItems.Rows.Add(ReviewStatusText(item.Status), item.BomItemNumber,
-                        item.PartNumber, Path.GetFileName(item.DrawingPath ?? ""));
+                        item.PartNumber, cellText);
                     drawingItems.Rows[index].Tag = item;
+                    drawingItems.Rows[index].Height = string.IsNullOrWhiteSpace(meta.Subtitle) ? 38 : 52;
                     ColorRow(drawingItems.Rows[index], item.Status, false);
                 }
 
-                itemCountBadge.Text = activeFilter == null
-                    ? filtered.Count + " bản vẽ"
-                    : filtered.Count + " / " + allItems.Count + " bản vẽ";
+                int distinctDrawingCount = filtered
+                    .Select(it => NormalizePathKey(it.DrawingPath))
+                    .Where(p => !string.IsNullOrWhiteSpace(p))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Count();
+
+                if (activeFilter == null)
+                {
+                    itemCountBadge.Text = (distinctDrawingCount > 0 && distinctDrawingCount < filtered.Count)
+                        ? (filtered.Count + " mục · " + distinctDrawingCount + " bản vẽ")
+                        : (filtered.Count + " mục");
+                }
+                else
+                {
+                    itemCountBadge.Text = filtered.Count + " / " + allItems.Count + " mục";
+                }
 
                 if (drawingItems.Rows.Count > 0)
                     drawingItems.CurrentCell = drawingItems.Rows[0].Cells[0];
@@ -481,22 +562,65 @@ namespace ADDIN.UI
                 drawingFields.Rows.Clear();
                 if (item == null)
                 {
+                    drawingFields.Columns[3].HeaderText = "Trên bản vẽ";
                     selectedDrawing.Text = activeFilter == null
-                        ? "Chưa có Drawing được xử lý."
-                        : "Không có bản vẽ trong bộ lọc này.";
+                        ? "Chưa có mục nào được xử lý."
+                        : "Không có mục nào trong bộ lọc này.";
                     selectedSubtext.Text = "Chọn bộ lọc khác trên thanh thống kê để xem danh sách.";
                 }
                 else
                 {
-                    selectedDrawing.Text = item.PartNumber + "   ·   " + Path.GetFileName(item.DrawingPath ?? "");
+                    ItemDisplayMeta meta;
+                    if (!itemMeta.TryGetValue(item, out meta))
+                        meta = new ItemDisplayMeta { PrimaryName = GetItemPrimaryName(item), DrawingFileName = Path.GetFileName(item.DrawingPath ?? "") };
+
+                    drawingFields.Columns[3].HeaderText = meta.IsSharedConsumer && !string.IsNullOrWhiteSpace(meta.DrawingFileName)
+                        ? ("Trên bản vẽ chung (" + meta.DrawingFileName + ")")
+                        : "Trên bản vẽ";
+
+                    if (!string.IsNullOrWhiteSpace(item.PartNumber) &&
+                        !string.Equals(item.PartNumber, meta.PrimaryName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        selectedDrawing.Text = item.PartNumber + "   ·   " + meta.PrimaryName;
+                    }
+                    else if (!string.IsNullOrWhiteSpace(item.BomItemNumber))
+                    {
+                        selectedDrawing.Text = "BOM " + item.BomItemNumber + "   ·   " + meta.PrimaryName;
+                    }
+                    else
+                    {
+                        selectedDrawing.Text = meta.PrimaryName;
+                    }
+
+                    string drwSummary;
+                    if (meta.IsSharedConsumer && !string.IsNullOrWhiteSpace(meta.DrawingFileName))
+                    {
+                        drwSummary = "Dùng chung bản vẽ: " + meta.DrawingFileName +
+                            (!string.IsNullOrWhiteSpace(meta.PeerSummary) ? " (" + meta.PeerSummary + ")" : "");
+                    }
+                    else if (meta.IsSharedPrimary && !string.IsNullOrWhiteSpace(meta.DrawingFileName))
+                    {
+                        drwSummary = "Bản vẽ chung: " + meta.DrawingFileName +
+                            (!string.IsNullOrWhiteSpace(meta.PeerSummary) ? " (" + meta.PeerSummary + ")" : "");
+                    }
+                    else if (!string.IsNullOrWhiteSpace(meta.DrawingFileName))
+                    {
+                        drwSummary = "Bản vẽ: " + meta.DrawingFileName;
+                    }
+                    else
+                    {
+                        drwSummary = "Chưa có bản vẽ";
+                    }
+
                     int errors = item.Fields.Count(field => field?.Status == DrawingBomCheckStatus.NG);
                     int warnings = item.Fields.Count(field => field?.Status == DrawingBomCheckStatus.Warning);
                     int matches = item.Fields.Count(field => field?.Status == DrawingBomCheckStatus.OK);
-                    selectedSubtext.Text = errors + " sai lệch   ·   " + warnings + " cần xem lại   ·   " + matches + " khớp";
+                    selectedSubtext.Text = drwSummary + "   ·   " + errors + " sai lệch · " + warnings + " cần xem lại · " + matches + " khớp";
                 }
                 detailBanner.Invalidate();
 
                 openDrawing.Enabled = item != null && navigate != null && !string.IsNullOrWhiteSpace(item.DrawingPath);
+                UpdateEditAibanButtonState();
                 if (item != null)
                 {
                     foreach (DrawingBomFieldResult field in item.Fields.Where(field => field != null))
@@ -622,6 +746,294 @@ namespace ADDIN.UI
             bool hasItems = result != null && result.Items != null && result.Items.Count > 0;
             report.Text = exportingReport ? "Đang xuất..." : (hasFile ? "Mở báo cáo" : "Xuất Excel");
             report.Enabled = !exportingReport && (hasFile || hasItems);
+        }
+
+        private void UpdateMergeButtonState()
+        {
+            if (IsDisposed) return;
+            int count = result?.SharedMergeGroups?.Count ?? 0;
+            bool show = count > 0 && mergeHandler != null;
+            mergeSharedButton.Visible = show;
+            mergeSharedButton.Enabled = show;
+            mergeSharedButton.Text = count > 0
+                ? ("Gom bản vẽ chung (" + count + ")...")
+                : "Gom bản vẽ chung...";
+        }
+
+        private void UpdateEditAibanButtonState()
+        {
+            if (IsDisposed) return;
+            DrawingCheckItemResult item = SelectedItem;
+            bool show = directEditHandler != null &&
+                item != null &&
+                !string.IsNullOrWhiteSpace(item.DrawingPath) &&
+                IsAssemblyReviewItem(item);
+            editAibanButton.Visible = show;
+            editAibanButton.Enabled = show;
+        }
+
+        private static bool IsAssemblyReviewItem(DrawingCheckItemResult item)
+        {
+            if (item == null) return false;
+            if (item.IsSharedUnitConsumer || !string.IsNullOrWhiteSpace(item.Goban))
+                return true;
+            if (!string.IsNullOrWhiteSpace(item.PartPath) &&
+                item.PartPath.Trim().EndsWith(".SLDASM", StringComparison.OrdinalIgnoreCase))
+                return true;
+            return item.Fields.Any(f =>
+                f != null && !string.IsNullOrWhiteSpace(f.FieldName) &&
+                f.FieldName.StartsWith("ASM:", StringComparison.OrdinalIgnoreCase));
+        }
+
+        private void OpenDirectAibanTableEditor()
+        {
+            if (IsDisposed || directEditHandler == null) return;
+            DrawingCheckItemResult selected = SelectedItem;
+            if (selected == null || string.IsNullOrWhiteSpace(selected.DrawingPath) || !IsAssemblyReviewItem(selected))
+                return;
+
+            string targetDrawingPath = selected.DrawingPath;
+            string normTarget = NormalizePathKey(targetDrawingPath);
+            DrawingCheckItemResult baseItem = result.Items.FirstOrDefault(it =>
+                it != null && !it.IsSharedUnitConsumer &&
+                string.Equals(NormalizePathKey(it.DrawingPath), normTarget, StringComparison.OrdinalIgnoreCase)) ?? selected;
+
+            var catalog = (result.BomUnitCatalog != null && result.BomUnitCatalog.Count > 0)
+                ? result.BomUnitCatalog
+                : result.Items.Where(IsAssemblyReviewItem).Select(it => new SharedUnitMergeMember
+                {
+                    BomRowIndex = it.BomRowIndex,
+                    BomItemNumber = it.BomItemNumber,
+                    ComponentName = GetItemPrimaryName(it),
+                    AssemblyPath = it.PartPath ?? "",
+                    DrawingPath = it.DrawingPath ?? "",
+                    Goban = it.Goban ?? ""
+                }).ToList();
+
+            SharedUnitMergeMember baseCatalogMember = catalog.FirstOrDefault(m =>
+                m != null && !string.IsNullOrWhiteSpace(m.DrawingPath) &&
+                string.Equals(NormalizePathKey(m.DrawingPath), normTarget, StringComparison.OrdinalIgnoreCase))
+                ?? catalog.FirstOrDefault(m =>
+                    m != null && string.Equals(m.ComponentName, GetItemPrimaryName(baseItem), StringComparison.OrdinalIgnoreCase));
+
+            string baseCompName = GetItemPrimaryName(baseItem);
+            string baseGoban = !string.IsNullOrWhiteSpace(baseItem.Goban)
+                ? baseItem.Goban.Trim()
+                : (baseCatalogMember?.Goban ?? "");
+            string baseSig = baseCatalogMember?.ComponentSignature ?? "";
+
+            DrawingAibanTableSnapshot snapshot;
+            try
+            {
+                snapshot = readAibanTableHandler != null
+                    ? readAibanTableHandler(targetDrawingPath)
+                    : BuildFallbackTableSnapshot(baseItem, targetDrawingPath, baseGoban, baseCatalogMember);
+            }
+            catch (Exception readEx)
+            {
+                MessageBox.Show(this, "Không đọc được bảng 合番 từ bản vẽ:\n" + readEx.Message,
+                    "CHỈNH SỬA BẢNG 合番", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            DirectAibanTableEditRequest editRequest;
+            using (var dlg = new DrawingAibanTableEditorDialog(
+                targetDrawingPath,
+                baseCompName,
+                baseGoban,
+                baseSig,
+                snapshot,
+                catalog,
+                inspectHandler))
+            {
+                if (dlg.ShowDialog(this) != DialogResult.OK || dlg.ResultRequest == null)
+                    return;
+                editRequest = dlg.ResultRequest;
+            }
+
+            Cursor previousCursor = Cursor.Current;
+            try
+            {
+                editAibanButton.Enabled = false;
+                status.ForeColor = TaiTheme.TextMuted;
+                status.Text = "Đang ghi bảng 合番 / 重量 / 数量 từ BOM và lưu " + Path.GetFileName(targetDrawingPath) + "...";
+                if (Visible)
+                {
+                    Cursor.Current = Cursors.WaitCursor;
+                    status.Refresh();
+                }
+
+                DirectAibanTableEditOutcome outcome = directEditHandler(editRequest);
+                RefreshAfterMerge();
+
+                if (outcome != null && !outcome.Succeeded)
+                {
+                    status.ForeColor = TaiTheme.Warning;
+                    status.Text = "Lỗi khi cập nhật bảng: " + outcome.Error;
+                    MessageBox.Show(this, "Không cập nhật được bảng 合番:\n" + outcome.Error,
+                        "CHỈNH SỬA BẢNG 合番 — LỖI", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
+
+                string file = Path.GetFileName(targetDrawingPath);
+                int rowCnt = editRequest.Rows.Count;
+                int bakCnt = outcome?.MovedBackupFiles?.Count ?? 0;
+                var msg = new System.Text.StringBuilder();
+                msg.AppendLine("Đã cập nhật bảng trên " + file + " (" + rowCnt + " dòng theo BOM) và lưu thành công.");
+                if (bakCnt > 0)
+                    msg.AppendLine("• Đã cất " + bakCnt + " file bản vẽ thừa vào _Backup_DaGom\\*.SLDDRW.bak.");
+                if (outcome != null && outcome.Warnings.Count > 0)
+                {
+                    foreach (string w in outcome.Warnings)
+                        msg.AppendLine("⚠ " + w);
+                }
+
+                status.ForeColor = (outcome != null && outcome.Warnings.Count > 0) ? TaiTheme.Warning : TaiTheme.Success;
+                status.Text = "Đã lưu bảng " + file + " (" + rowCnt + " dòng" + (bakCnt > 0 ? ", cất " + bakCnt + " file .bak" : "") + ").";
+
+                MessageBox.Show(this, msg.ToString().TrimEnd(),
+                    "CHỈNH SỬA BẢNG 合番",
+                    MessageBoxButtons.OK,
+                    (outcome != null && outcome.Warnings.Count > 0) ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+            }
+            catch (Exception ex)
+            {
+                status.ForeColor = TaiTheme.Warning;
+                status.Text = "Lỗi khi ghi bảng 合番: " + ex.Message;
+                MessageBox.Show(this, "Không thể ghi bảng 合番:\n" + ex.Message,
+                    "CHỈNH SỬA BẢNG 合番 — LỖI", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                if (Visible)
+                    Cursor.Current = previousCursor;
+                if (!IsDisposed)
+                {
+                    UpdateEditAibanButtonState();
+                    UpdateMergeButtonState();
+                    UpdateReportButtonState();
+                }
+            }
+        }
+
+        private static DrawingAibanTableSnapshot BuildFallbackTableSnapshot(
+            DrawingCheckItemResult baseItem,
+            string drawingPath,
+            string baseGoban,
+            SharedUnitMergeMember baseMember)
+        {
+            var snap = new DrawingAibanTableSnapshot
+            {
+                DrawingPath = drawingPath ?? ""
+            };
+            if (!string.IsNullOrWhiteSpace(baseGoban))
+            {
+                string w = baseMember?.Weight ?? "";
+                string q = !string.IsNullOrWhiteSpace(baseMember?.EffectiveQuantity) ? baseMember.EffectiveQuantity : "1";
+                snap.SourceWeightText = w;
+                snap.Rows.Add(new DrawingAibanTableRowInput
+                {
+                    Goban = baseGoban,
+                    WeightText = w,
+                    QuantityText = q,
+                    IsBaseRow = true,
+                    SourceMember = baseMember
+                });
+            }
+            return snap;
+        }
+
+        private void OpenSharedMergeDialog()
+        {
+            if (IsDisposed || mergeHandler == null || result?.SharedMergeGroups == null || result.SharedMergeGroups.Count == 0)
+                return;
+
+            List<SharedUnitMergeRequest> requests;
+            using (var dlg = new SharedUnitDrawingMergeDialog(result.SharedMergeGroups, inspectHandler))
+            {
+                if (dlg.ShowDialog(this) != DialogResult.OK || dlg.SelectedRequests.Count == 0)
+                    return;
+                requests = dlg.SelectedRequests.ToList();
+            }
+
+            Cursor previousCursor = Cursor.Current;
+            try
+            {
+                mergeSharedButton.Enabled = false;
+                status.ForeColor = TaiTheme.TextMuted;
+                status.Text = "Đang gom bản vẽ dùng chung và cập nhật bảng 合番...";
+                if (Visible)
+                {
+                    Cursor.Current = Cursors.WaitCursor;
+                    status.Refresh();
+                }
+
+                SharedUnitMergeExecutionSummary summary = mergeHandler(requests);
+                if (summary != null && summary.SucceededCount > 0)
+                    result.ReportPath = "";
+
+                RefreshAfterMerge();
+
+                if (summary != null)
+                {
+                    var msg = new System.Text.StringBuilder();
+                    msg.AppendLine("Đã xử lý xong " + summary.Outcomes.Count + " nhóm bản vẽ dùng chung:");
+                    msg.AppendLine("• Thành công: " + summary.SucceededCount + " · Lỗi: " + summary.FailedCount);
+                    msg.AppendLine("• Đã cất " + summary.TotalBackedUpFiles + " file bản vẽ thừa vào _Backup_DaGom\\*.SLDDRW.bak");
+                    foreach (SharedUnitMergeGroupOutcome o in summary.Outcomes)
+                    {
+                        if (o == null) continue;
+                        if (!o.Succeeded)
+                            msg.AppendLine("✗ " + Path.GetFileName(o.BaseDrawingPath ?? "") + ": " + o.Error);
+                        else
+                        {
+                            msg.AppendLine("✓ " + Path.GetFileName(o.BaseDrawingPath ?? "") + (o.TableUpdated ? " (đã cập nhật bảng & lưu)" : " (bảng đã khớp, đã lưu)"));
+                            foreach (string w in o.Warnings)
+                                msg.AppendLine("   ⚠ " + w);
+                        }
+                    }
+
+                    status.ForeColor = summary.FailedCount > 0 ? TaiTheme.Warning : TaiTheme.Success;
+                    status.Text = "Đã gom " + summary.SucceededCount + "/" + summary.Outcomes.Count +
+                        " nhóm bản vẽ dùng chung · Cất " + summary.TotalBackedUpFiles + " file vào _Backup_DaGom\\*.bak.";
+
+                    MessageBox.Show(this, msg.ToString().TrimEnd(),
+                        "GOM BẢN VẼ DÙNG CHUNG (共通図)",
+                        MessageBoxButtons.OK,
+                        summary.FailedCount > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+                }
+            }
+            catch (Exception ex)
+            {
+                status.ForeColor = TaiTheme.Warning;
+                status.Text = "Lỗi khi gom bản vẽ dùng chung: " + ex.Message;
+                MessageBox.Show(this, "Không thể thực hiện gom bản vẽ dùng chung:\n" + ex.Message,
+                    "GOM BẢN VẼ DÙNG CHUNG — LỖI", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                if (Visible)
+                    Cursor.Current = previousCursor;
+                if (!IsDisposed)
+                {
+                    UpdateMergeButtonState();
+                    UpdateReportButtonState();
+                }
+            }
+        }
+
+        private void RefreshAfterMerge()
+        {
+            if (IsDisposed || result == null) return;
+            pillAll.SetCount(result.TotalSelected);
+            pillOk.SetCount(result.OkCount);
+            pillNg.SetCount(result.NgCount);
+            pillWarning.SetCount(result.WarningCount);
+            UpdateFilterPills();
+            DisplayResults();
+            UpdateMergeButtonState();
+            UpdateEditAibanButtonState();
+            UpdateReportButtonState();
         }
 
         private void OpenReport()
@@ -987,7 +1399,7 @@ namespace ADDIN.UI
                 : TaiTheme.SuccessSoft;
         }
 
-        private static void PaintGridCell(object sender, DataGridViewCellPaintingEventArgs e)
+        private void PaintGridCell(object sender, DataGridViewCellPaintingEventArgs e)
         {
             if (e.RowIndex < 0) return;
             var grid = sender as DataGridView;
@@ -1020,6 +1432,82 @@ namespace ADDIN.UI
                     pillH);
 
                 DrawStatusPill(e.Graphics, pillRect, cellStatus);
+                e.Handled = true;
+                return;
+            }
+
+            if (ReferenceEquals(grid, drawingItems) && e.ColumnIndex == 3)
+            {
+                DrawingCheckItemResult item = grid.Rows[e.RowIndex].Tag as DrawingCheckItemResult;
+                if (item == null) return;
+
+                ItemDisplayMeta meta;
+                if (!itemMeta.TryGetValue(item, out meta))
+                    meta = new ItemDisplayMeta { PrimaryName = GetItemPrimaryName(item), DrawingFileName = Path.GetFileName(item.DrawingPath ?? "") };
+
+                e.PaintBackground(e.CellBounds, true);
+                using (var pen = new Pen(grid.GridColor))
+                {
+                    e.Graphics.DrawLine(pen, e.CellBounds.Left, e.CellBounds.Bottom - 1, e.CellBounds.Right - 1, e.CellBounds.Bottom - 1);
+                }
+
+                int leftPad = 8;
+                int rightPad = 8;
+                int contentX = e.CellBounds.X + leftPad;
+                int contentW = Math.Max(20, e.CellBounds.Width - leftPad - rightPad);
+
+                using (var primaryFont = new Font("Segoe UI", 10F, FontStyle.Bold))
+                using (var subFont = new Font("Segoe UI", 8.5F, FontStyle.Regular))
+                using (var badgeFont = new Font("Segoe UI", 8F, FontStyle.Bold))
+                {
+                    if (string.IsNullOrWhiteSpace(meta.Subtitle))
+                    {
+                        Rectangle textRect = new Rectangle(contentX, e.CellBounds.Y, contentW, e.CellBounds.Height);
+                        TextRenderer.DrawText(e.Graphics, meta.PrimaryName, primaryFont, textRect, TaiTheme.Text,
+                            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                    }
+                    else
+                    {
+                        int badgeW = 0;
+                        int badgeGap = 6;
+                        if (!string.IsNullOrWhiteSpace(meta.BadgeText))
+                        {
+                            Size badgeSize = TextRenderer.MeasureText(e.Graphics, meta.BadgeText, badgeFont, Size.Empty,
+                                TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+                            badgeW = badgeSize.Width + 14;
+                            if (contentW - badgeW - badgeGap >= 80)
+                            {
+                                Rectangle badgeRect = new Rectangle(
+                                    e.CellBounds.Right - rightPad - badgeW,
+                                    e.CellBounds.Y + 6,
+                                    badgeW,
+                                    20);
+                                TaiTheme.Prepare(e.Graphics);
+                                TaiTheme.FillRound(e.Graphics, badgeRect, 10, TaiTheme.AccentSoft, TaiTheme.AccentBorder);
+                                TextRenderer.DrawText(e.Graphics, meta.BadgeText, badgeFont, badgeRect, TaiTheme.Accent,
+                                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                            }
+                            else
+                            {
+                                badgeW = 0;
+                            }
+                        }
+
+                        int titleW = badgeW > 0 ? (contentW - badgeW - badgeGap) : contentW;
+                        Rectangle titleRect = new Rectangle(contentX, e.CellBounds.Y + 6, titleW, 20);
+                        TextRenderer.DrawText(e.Graphics, meta.PrimaryName, primaryFont, titleRect, TaiTheme.Text,
+                            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+
+                        Color subColor = meta.SubtitleColor == SubtitleTone.Danger ? TaiTheme.Danger
+                            : meta.SubtitleColor == SubtitleTone.Warning ? TaiTheme.Warning
+                            : meta.SubtitleColor == SubtitleTone.Accent ? TaiTheme.Accent
+                            : TaiTheme.TextMuted;
+                        Rectangle subRect = new Rectangle(contentX, e.CellBounds.Y + 28, contentW, 18);
+                        TextRenderer.DrawText(e.Graphics, meta.Subtitle, subFont, subRect, subColor,
+                            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                    }
+                }
+
                 e.Handled = true;
             }
         }
@@ -1169,7 +1657,7 @@ namespace ADDIN.UI
         private sealed class FilterPillButton : Control
         {
             private readonly string label;
-            private readonly int count;
+            private int count;
             private readonly Color hue;
             private readonly Color softFill;
             private readonly Color softBorder;
@@ -1180,6 +1668,14 @@ namespace ADDIN.UI
             {
                 get { return isActive; }
                 set { if (isActive != value) { isActive = value; Invalidate(); } }
+            }
+
+            public void SetCount(int newCount)
+            {
+                if (count == newCount) return;
+                count = newCount;
+                Width = MeasureWidth(label, count);
+                Invalidate();
             }
 
             public FilterPillButton(string label, int count, DrawingBomCheckStatus? status, Color hue, Color softFill, Color softBorder)
@@ -1263,6 +1759,261 @@ namespace ADDIN.UI
                         TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
                 }
             }
+        }
+
+        private enum SubtitleTone { Muted, Accent, Warning, Danger }
+
+        private sealed class ItemDisplayMeta
+        {
+            public string PrimaryName = "";
+            public string ShortLabel = "";
+            public string DrawingFileName = "";
+            public string Subtitle = "";
+            public string BadgeText = "";
+            public string PeerSummary = "";
+            public bool IsSharedPrimary;
+            public bool IsSharedConsumer;
+            public int SharedCount = 1;
+            public SubtitleTone SubtitleColor = SubtitleTone.Muted;
+        }
+
+        private void BuildItemDisplayMetadata(System.Collections.Generic.List<DrawingCheckItemResult> allItems)
+        {
+            itemMeta.Clear();
+            if (allItems == null || allItems.Count == 0)
+                return;
+
+            var byDrawingPath = new System.Collections.Generic.Dictionary<string, System.Collections.Generic.List<DrawingCheckItemResult>>(StringComparer.OrdinalIgnoreCase);
+            foreach (DrawingCheckItemResult item in allItems)
+            {
+                if (item == null) continue;
+                string drwKey = NormalizePathKey(item.DrawingPath);
+                if (string.IsNullOrWhiteSpace(drwKey)) continue;
+                System.Collections.Generic.List<DrawingCheckItemResult> group;
+                if (!byDrawingPath.TryGetValue(drwKey, out group))
+                {
+                    group = new System.Collections.Generic.List<DrawingCheckItemResult>();
+                    byDrawingPath[drwKey] = group;
+                }
+                group.Add(item);
+            }
+
+            foreach (DrawingCheckItemResult item in allItems)
+            {
+                if (item == null) continue;
+                string primaryName = GetItemPrimaryName(item);
+                string drawingFileName = Path.GetFileName(item.DrawingPath ?? "");
+                string drwKey = NormalizePathKey(item.DrawingPath);
+
+                System.Collections.Generic.List<DrawingCheckItemResult> group = null;
+                if (!string.IsNullOrWhiteSpace(drwKey))
+                    byDrawingPath.TryGetValue(drwKey, out group);
+
+                DrawingBomFieldResult sharedField = item.Fields.FirstOrDefault(f =>
+                    f != null && string.Equals(f.FieldName, "ASM:共通図", StringComparison.OrdinalIgnoreCase));
+                DrawingBomFieldResult overviewField = item.Fields.FirstOrDefault(f =>
+                    f != null && string.Equals(f.FieldName, "ASM:合番一覧", StringComparison.OrdinalIgnoreCase));
+                var mergeFields = item.Fields.Where(f =>
+                    f != null && !string.IsNullOrWhiteSpace(f.FieldName) &&
+                    f.FieldName.StartsWith("ASM:共通図・統合候補", StringComparison.OrdinalIgnoreCase)).ToList();
+
+                string drawingBaseNoExt = Path.GetFileNameWithoutExtension(drawingFileName ?? "");
+                bool matchesDrawingFileName = !string.IsNullOrWhiteSpace(drawingBaseNoExt) &&
+                    string.Equals(primaryName, drawingBaseNoExt, StringComparison.OrdinalIgnoreCase);
+
+                bool isSharedConsumer = item.IsSharedUnitConsumer || sharedField != null ||
+                    (group != null && group.Count > 1 && !matchesDrawingFileName);
+
+                var peerLabels = new System.Collections.Generic.List<string>();
+                if (group != null && group.Count > 1)
+                {
+                    var groupNames = group.Select(GetItemPrimaryName).ToList();
+                    foreach (DrawingCheckItemResult peer in group)
+                    {
+                        string lbl = !string.IsNullOrWhiteSpace(peer.Goban)
+                            ? peer.Goban.Trim()
+                            : ShortenDisplayName(GetItemPrimaryName(peer), groupNames);
+                        if (!string.IsNullOrWhiteSpace(lbl) && !peerLabels.Contains(lbl, StringComparer.OrdinalIgnoreCase))
+                            peerLabels.Add(lbl);
+                    }
+                }
+                else if (overviewField != null)
+                {
+                    peerLabels.AddRange(ExtractPeerLabelsFromSummaryField(overviewField));
+                }
+
+                string shortLabel = !string.IsNullOrWhiteSpace(item.Goban)
+                    ? item.Goban.Trim()
+                    : (group != null && group.Count > 1
+                        ? ShortenDisplayName(primaryName, group.Select(GetItemPrimaryName).ToList())
+                        : primaryName);
+
+                int sharedCount = Math.Max(group != null ? group.Count : 1, peerLabels.Count);
+                bool isSharedPrimary = !isSharedConsumer && (sharedCount > 1 || overviewField != null);
+                string peerSummary = peerLabels.Count > 1 ? string.Join(", ", peerLabels) : "";
+
+                string badgeText = isSharedPrimary && sharedCount > 1
+                    ? ("Chung ×" + sharedCount)
+                    : "";
+
+                string subtitle = "";
+                SubtitleTone tone = SubtitleTone.Muted;
+
+                if (isSharedConsumer)
+                {
+                    bool missingRowOnShared = sharedField != null &&
+                        sharedField.Status == DrawingBomCheckStatus.NG &&
+                        !string.IsNullOrWhiteSpace(sharedField.DrawingValue) &&
+                        sharedField.DrawingValue.IndexOf("Chưa có dòng", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                    if (missingRowOnShared)
+                    {
+                        subtitle = "↳ Thiếu dòng trên " + drawingFileName;
+                        tone = SubtitleTone.Danger;
+                    }
+                    else
+                    {
+                        subtitle = "↳ Chung bản vẽ " + drawingFileName;
+                        tone = SubtitleTone.Accent;
+                    }
+                }
+                else if (mergeFields.Count > 0)
+                {
+                    var candLabels = ExtractMergeCandidateLabels(mergeFields);
+                    subtitle = "⚠ Trùng chi tiết với " + string.Join(", ", candLabels) + " (tách bản vẽ)";
+                    tone = SubtitleTone.Warning;
+                }
+                else if (isSharedPrimary && !string.IsNullOrWhiteSpace(peerSummary))
+                {
+                    subtitle = "Bản vẽ chung: " + peerSummary;
+                    tone = SubtitleTone.Muted;
+                }
+                else if (string.IsNullOrWhiteSpace(item.DrawingPath))
+                {
+                    subtitle = "Chưa tìm thấy bản vẽ";
+                    tone = SubtitleTone.Warning;
+                }
+
+                itemMeta[item] = new ItemDisplayMeta
+                {
+                    PrimaryName = primaryName,
+                    ShortLabel = shortLabel,
+                    DrawingFileName = drawingFileName,
+                    Subtitle = subtitle,
+                    BadgeText = badgeText,
+                    PeerSummary = peerSummary,
+                    IsSharedPrimary = isSharedPrimary,
+                    IsSharedConsumer = isSharedConsumer,
+                    SharedCount = sharedCount,
+                    SubtitleColor = tone
+                };
+            }
+        }
+
+        private string BuildItemTooltip(DrawingCheckItemResult item)
+        {
+            if (item == null) return "";
+            ItemDisplayMeta meta;
+            if (!itemMeta.TryGetValue(item, out meta))
+                return item.DrawingPath ?? "";
+
+            var parts = new System.Collections.Generic.List<string>();
+            parts.Add("Tên: " + meta.PrimaryName);
+            if (!string.IsNullOrWhiteSpace(item.Goban))
+                parts.Add("合番: " + item.Goban);
+            if (!string.IsNullOrWhiteSpace(meta.PeerSummary))
+                parts.Add("Nhóm bản vẽ chung: " + meta.PeerSummary);
+            if (!string.IsNullOrWhiteSpace(item.DrawingPath))
+                parts.Add("Bản vẽ: " + item.DrawingPath);
+            else
+                parts.Add("Bản vẽ: (Chưa tìm thấy)");
+            return string.Join(Environment.NewLine, parts);
+        }
+
+        private static System.Collections.Generic.List<string> ExtractPeerLabelsFromSummaryField(DrawingBomFieldResult overviewField)
+        {
+            var labels = new System.Collections.Generic.List<string>();
+            string raw = !string.IsNullOrWhiteSpace(overviewField?.DrawingValue)
+                ? overviewField.DrawingValue
+                : (overviewField?.BomValue ?? "");
+            if (string.IsNullOrWhiteSpace(raw) || raw.IndexOf("Không có", StringComparison.OrdinalIgnoreCase) >= 0)
+                return labels;
+
+            foreach (string token in raw.Split(new[] { '/', ',' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string trimmed = token.Trim();
+                if (!string.IsNullOrWhiteSpace(trimmed) && !labels.Contains(trimmed, StringComparer.OrdinalIgnoreCase))
+                    labels.Add(trimmed);
+            }
+            return labels;
+        }
+
+        private static System.Collections.Generic.List<string> ExtractMergeCandidateLabels(System.Collections.Generic.List<DrawingBomFieldResult> mergeFields)
+        {
+            var labels = new System.Collections.Generic.List<string>();
+            foreach (DrawingBomFieldResult f in mergeFields)
+            {
+                string name = f.FieldName ?? "";
+                int open = name.IndexOf('[');
+                int close = name.LastIndexOf(']');
+                string lbl = (open >= 0 && close > open)
+                    ? name.Substring(open + 1, close - open - 1).Trim()
+                    : (f.BomValue ?? "");
+                if (!string.IsNullOrWhiteSpace(lbl) && !labels.Contains(lbl, StringComparer.OrdinalIgnoreCase))
+                    labels.Add(lbl);
+            }
+            return labels;
+        }
+
+        private static string GetItemPrimaryName(DrawingCheckItemResult item)
+        {
+            if (item == null) return "(Chưa rõ)";
+            if (!string.IsNullOrWhiteSpace(item.Component)) return item.Component.Trim();
+            if (!string.IsNullOrWhiteSpace(item.PartPath))
+            {
+                string fromPart = Path.GetFileNameWithoutExtension(item.PartPath);
+                if (!string.IsNullOrWhiteSpace(fromPart)) return fromPart;
+            }
+            if (!string.IsNullOrWhiteSpace(item.DrawingPath))
+            {
+                string fromDrw = Path.GetFileNameWithoutExtension(item.DrawingPath);
+                if (!string.IsNullOrWhiteSpace(fromDrw)) return fromDrw;
+            }
+            return "(Chưa rõ)";
+        }
+
+        private static string ShortenDisplayName(string name, System.Collections.Generic.List<string> groupNames)
+        {
+            if (string.IsNullOrWhiteSpace(name) || groupNames == null || groupNames.Count <= 1)
+                return name ?? "";
+
+            string prefix = groupNames[0] ?? "";
+            for (int i = 1; i < groupNames.Count; i++)
+            {
+                string other = groupNames[i] ?? "";
+                int max = Math.Min(prefix.Length, other.Length);
+                int len = 0;
+                while (len < max && char.ToUpperInvariant(prefix[len]) == char.ToUpperInvariant(other[len]))
+                    len++;
+                prefix = prefix.Substring(0, len);
+            }
+
+            if (prefix.Length < 4)
+                return name;
+
+            int cut = prefix.LastIndexOfAny(new[] { '-', '_' });
+            int trimLen = cut >= 2 ? cut + 1 : 0;
+            if (trimLen <= 0 || trimLen >= name.Length)
+                return name;
+
+            return name.Substring(trimLen);
+        }
+
+        private static string NormalizePathKey(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return "";
+            try { return Path.GetFullPath(path.Trim()); }
+            catch { return path.Trim(); }
         }
     }
 }

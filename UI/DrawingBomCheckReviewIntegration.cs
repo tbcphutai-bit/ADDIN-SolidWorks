@@ -12,7 +12,13 @@ namespace ADDIN
         {
             if (drawingBomCommandInProgress || result == null || result.ProcessedCount == 0) return;
             if (drawingBomReviewForm != null && !drawingBomReviewForm.IsDisposed) drawingBomReviewForm.Close();
-            drawingBomReviewForm = new UI.DrawingBomCheckReviewForm(result, NavigateDrawingCheckResult);
+            drawingBomReviewForm = new UI.DrawingBomCheckReviewForm(
+                result,
+                NavigateDrawingCheckResult,
+                requests => drawingBomChecker.ExecuteSharedUnitMerges(requests, result),
+                (drawingPath, assemblyPath) => drawingBomChecker.OpenModelOrDrawingForInspection(drawingPath, assemblyPath),
+                drawingPath => drawingBomChecker.ReadCurrentAibanTableSnapshot(drawingPath, result.BomUnitCatalog),
+                request => drawingBomChecker.ExecuteDirectAibanTableEdit(request, result));
             drawingBomReviewForm.PositionOnScreen(Screen.FromControl(this).WorkingArea);
             drawingBomReviewForm.FormClosed += (sender, args) => drawingBomReviewForm = null;
             drawingBomReviewForm.Show(this);

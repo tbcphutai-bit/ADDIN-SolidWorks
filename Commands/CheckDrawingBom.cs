@@ -135,6 +135,9 @@ namespace ADDIN.Commands
         public string Component { get; set; } = "";
         public string PartPath { get; set; } = "";
         public string DrawingPath { get; set; } = "";
+        public string Goban { get; set; } = "";
+        public bool IsSharedUnitConsumer { get; set; }
+        public string SharedDrawingBaseComponent { get; set; } = "";
         public DrawingBomCheckStatus Status { get; set; } = DrawingBomCheckStatus.OK;
         public List<DrawingBomFieldResult> Fields { get; } = new List<DrawingBomFieldResult>();
         public string Note { get; set; } = "";
@@ -145,6 +148,8 @@ namespace ADDIN.Commands
     internal sealed class DrawingBatchCheckResult
     {
         public List<DrawingCheckItemResult> Items { get; } = new List<DrawingCheckItemResult>();
+        public List<SharedUnitMergeGroup> SharedMergeGroups { get; } = new List<SharedUnitMergeGroup>();
+        public List<SharedUnitMergeMember> BomUnitCatalog { get; } = new List<SharedUnitMergeMember>();
         public int TotalSelected { get; set; }
         public int ProcessedCount { get; set; }
         public bool Canceled { get; set; }
@@ -202,6 +207,14 @@ namespace ADDIN.Commands
         // Probe at most one linked-Goban Drawing table export per batch.
         // Result is diagnostic evidence only, never a BOM comparison source.
         private bool gobanTableExportProbeDone;
+
+        // Per-batch UNIT / Assembly context (strictly .SLDASM only; never used for Part .SLDPRT).
+        private UnitAssemblyIndex activeUnitAssemblyIndex;
+        private Dictionary<string, List<UnitDrawingCoverageEntry>> activeUnitDrawingCoverage;
+        private HashSet<string> activeScannedUnitDrawingPaths;
+        private Dictionary<string, TableDiagnosticInfo> activeOutsideSheetSummaryTables;
+        private Dictionary<string, List<UnitDrawingCoverageEntry>> activeOutsideSheetCoverageByGoban;
+        private HashSet<string> activeMissingSummaryTableDrawings;
 
 
         private const double NumericTolerance = 0.01; // 0.01 mm tolerance cho W, L, 板厚
@@ -323,6 +336,16 @@ namespace ADDIN.Commands
 
                 var cdAsmAtStart = CdSnapshotOpenAssemblies("BATCH_START");
 
+                // UNIT / Assembly index & shared-drawing coverage (strictly .SLDASM rows from live Assembly + BOM).
+                activeUnitAssemblyIndex = BuildUnitAssemblyIndex(searchDirectories);
+                activeUnitDrawingCoverage = new Dictionary<string, List<UnitDrawingCoverageEntry>>(StringComparer.OrdinalIgnoreCase);
+                activeScannedUnitDrawingPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                activeOutsideSheetSummaryTables = new Dictionary<string, TableDiagnosticInfo>(StringComparer.OrdinalIgnoreCase);
+                activeOutsideSheetCoverageByGoban = new Dictionary<string, List<UnitDrawingCoverageEntry>>(StringComparer.OrdinalIgnoreCase);
+                activeMissingSummaryTableDrawings = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var pendingSharedUnitSlots = new List<PendingSharedUnitSlot>();
+                var unitItemsByDrawingPath = new Dictionary<string, DrawingCheckItemResult>(StringComparer.OrdinalIgnoreCase);
+
                 for (int i = 0; i < checkedRows.Count; i++)
                 {
                     if (isCancelRequested != null && isCancelRequested())
@@ -362,6 +385,27 @@ namespace ADDIN.Commands
 
                         if (string.IsNullOrWhiteSpace(drawingPath) || !File.Exists(drawingPath))
                         {
+                            bool isUnitRow =
+                                IsAssemblyModelPath(resolvedPartPath) ||
+                                IsAssemblyModelPath(fileName) ||
+                                (activeUnitAssemblyIndex != null && activeUnitAssemblyIndex.FindByRowIndex(row.Index) != null);
+
+                            if (isUnitRow)
+                            {
+                                // Pass 2 will resolve shared UNIT drawings (共通図) from scanned drawings or
+                                // live Assembly shared-component siblings while preserving BOM row order.
+                                int slotIndex = result.Items.Count;
+                                result.Items.Add(itemResult);
+                                pendingSharedUnitSlots.Add(new PendingSharedUnitSlot
+                                {
+                                    ResultIndex = slotIndex,
+                                    BomRow = row,
+                                    ResolvedPartPath = resolvedPartPath,
+                                    FileName = fileName
+                                });
+                                continue;
+                            }
+
                             itemResult.Status = DrawingBomCheckStatus.Warning;
                             itemResult.Note = "Drawing not found";
                             itemResult.Fields.Add(new DrawingBomFieldResult
@@ -416,6 +460,16 @@ namespace ADDIN.Commands
                             $"[DRAWING RESULT] component={itemResult.Component} " +
                             $"model={Path.GetFileName(itemResult.PartPath ?? "")} " +
                             $"drawing={Path.GetFileName(drawingPath)} status={itemResult.Status}");
+
+                        if (IsAssemblyModelPath(itemResult.PartPath) || IsAssemblyModelPath(fileName))
+                        {
+                            string normDrwPath = SafeNormalizeFullPath(drawingPath);
+                            if (!string.IsNullOrWhiteSpace(normDrwPath))
+                            {
+                                activeScannedUnitDrawingPaths.Add(normDrwPath);
+                                unitItemsByDrawingPath[normDrwPath] = itemResult;
+                            }
+                        }
 
                         result.Items.Add(itemResult);
                         result.ProcessedCount++;
@@ -483,6 +537,47 @@ namespace ADDIN.Commands
                     }
                 }
 
+                // Pass 2 (UNIT / Assembly only): resolve shared UNIT drawings (共通図) and run cross-drawing audits.
+                if (!result.Canceled)
+                {
+                    ResolvePendingSharedUnitRows(
+                        result,
+                        pendingSharedUnitSlots,
+                        originalTitle,
+                        cdAsmAtStart,
+                        unitItemsByDrawingPath);
+
+                    HashSet<string> outsidePaths =
+                        activeOutsideSheetSummaryTables != null && activeOutsideSheetSummaryTables.Count > 0
+                            ? new HashSet<string>(activeOutsideSheetSummaryTables.Keys, StringComparer.OrdinalIgnoreCase)
+                            : null;
+
+                    HashSet<string> missingPaths =
+                        activeMissingSummaryTableDrawings != null && activeMissingSummaryTableDrawings.Count > 0
+                            ? new HashSet<string>(activeMissingSummaryTableDrawings, StringComparer.OrdinalIgnoreCase)
+                            : null;
+
+                    ApplyCrossDrawingUnitAudits(
+                        result.Items,
+                        activeUnitAssemblyIndex,
+                        activeUnitDrawingCoverage,
+                        outsidePaths,
+                        missingPaths,
+                        activeOutsideSheetCoverageByGoban);
+
+                    List<SharedUnitMergeGroup> mergeGroups = BuildSharedUnitMergeGroups(
+                        result.Items,
+                        activeUnitAssemblyIndex,
+                        activeUnitDrawingCoverage,
+                        outsidePaths,
+                        missingPaths);
+                    result.SharedMergeGroups.Clear();
+                    result.SharedMergeGroups.AddRange(mergeGroups);
+
+                    result.BomUnitCatalog.Clear();
+                    result.BomUnitCatalog.AddRange(BuildBomUnitCatalog(activeUnitAssemblyIndex));
+                }
+
                 if (!strictHiddenBatch && originalDocument != null && !string.IsNullOrEmpty(originalTitle))
                 {
                     try
@@ -521,6 +616,12 @@ namespace ADDIN.Commands
 
             finally
             {
+                activeUnitAssemblyIndex = null;
+                activeUnitDrawingCoverage = null;
+                activeScannedUnitDrawingPaths = null;
+                activeOutsideSheetSummaryTables = null;
+                activeOutsideSheetCoverageByGoban = null;
+                activeMissingSummaryTableDrawings = null;
                 try { _isolatedFlatSideVerifier?.Dispose(); }
                 catch { }
                 _isolatedFlatSideVerifier = null;
@@ -643,8 +744,9 @@ namespace ADDIN.Commands
             List<NoteDiagnosticInfo> notes =
                 ScanCurrentSheetNotes(drawing, sheetName, frameBounds);
 
+            List<TableDiagnosticInfo> outsideSheetTables = new List<TableDiagnosticInfo>();
             List<TableDiagnosticInfo> tables =
-                ScanCurrentSheetTables(drawing, sheetName, drawingModel, frameBounds);
+                ScanCurrentSheetTables(drawing, sheetName, drawingModel, frameBounds, outsideSheetTables);
 
             // Read-only A/B evidence from the SAME Drawing table that the
             // comparer uses. No property-model fallback, activation or rebuild.
@@ -669,6 +771,15 @@ namespace ADDIN.Commands
 
             if (isAssemblyDrawing)
             {
+                int sheetCount = 1;
+                try
+                {
+                    int sc = drawing.GetSheetCount();
+                    if (sc > 0)
+                        sheetCount = sc;
+                }
+                catch { }
+
                 return CheckAssemblyDrawing(
                     itemResult,
                     drawing,
@@ -679,7 +790,11 @@ namespace ADDIN.Commands
                     referencedConfiguration,
                     partPath,
                     fileNameBom,
-                    bomQuantity);
+                    bomQuantity,
+                    outsideSheetTables,
+                    frameBounds,
+                    sheetName,
+                    sheetCount);
             }
 
             // Part Drawing template audit uses RAW table text only, not BOM/Part.
@@ -854,6 +969,8 @@ namespace ADDIN.Commands
 
             // Gắn tọa độ cho các field Part nào đã bắt được Note thật trên Drawing.
             AttachPartDrawingLocations(itemResult, drawingData);
+
+            AddPartTableBoundaryChecks(itemResult, tables, outsideSheetTables, frameBounds);
 
             FinalizeItemResult(itemResult, "BOM");
             return itemResult;
@@ -4792,10 +4909,10 @@ namespace ADDIN.Commands
             // --- VI. W/L Value Validation (Cases 30..41 - 12 Required Cases) ---
             RunWidthLengthSelfTests();
 
-            // --- VII. UNIT Summary Table Resolution (Case 42) ---
+            // --- VII. UNIT Summary Table & Multi-Goban Shared Drawing (Cases 42..50) ---
             RunUnitSummaryTableSelfTests();
 
-            LogDebug("[CHECK DRAWING SELFTEST] ALL_PASS count=42 source=SYNTHETIC_ONLY");
+            LogDebug("[CHECK DRAWING SELFTEST] ALL_PASS count=50 source=SYNTHETIC_ONLY");
         }
 
         private static void VerifyGobanFullCase(
@@ -5857,6 +5974,229 @@ namespace ADDIN.Commands
                 throw new InvalidOperationException("Fail case 42: UNIT summary table cell resolution failed");
             }
             LogDebug("[SELFTEST PASS] case=42_UNIT_SUMMARY_TABLE_LINK_RESOLVED goban=" + gobanCellText + " qty=" + qtyCellText + " weight=" + weightCellText);
+
+            // --- Case 43: Multi-Goban Shared UNIT Drawing (K1 + K3, shared ComponentSignature) -> ALL OK ---
+            string sigK1 = BuildCanonicalComponentSignature(new[]
+            {
+                Tuple.Create(@"D:\Test\4425-04-TI-K1-ks1.SLDPRT", "Default<ﾏｼﾝ加工>"),
+                Tuple.Create(@"D:\Test\4425-04-TI-K1-sutaddo.SLDPRT", "Default<ﾏｼﾝ加工>")
+            });
+            string sigK3 = BuildCanonicalComponentSignature(new[]
+            {
+                Tuple.Create(@"D:\Test\4425-04-TI-K1-sutaddo.SLDPRT", "Default<ﾏｼﾝ加工>"),
+                Tuple.Create(@"D:\Test\4425-04-TI-K1-ks1.SLDPRT", "Default<ﾏｼﾝ加工>")
+            });
+            string sigK2 = BuildCanonicalComponentSignature(new[]
+            {
+                Tuple.Create(@"D:\Test\4425-04-TI-K2-ks1.SLDPRT", "Default<ﾏｼﾝ加工>"),
+                Tuple.Create(@"D:\Test\4425-04-TI-K2-sutaddo.SLDPRT", "Default<ﾏｼﾝ加工>")
+            });
+            if (string.IsNullOrWhiteSpace(sigK1) || sigK1 != sigK3 || sigK1 == sigK2)
+                throw new InvalidOperationException("Fail case 43: canonical component signature mismatch");
+
+            var idx43 = new UnitAssemblyIndex();
+            var recK1 = new UnitAssemblyRecord
+            {
+                BomRowIndex = 40, ComponentName = "4425-02-TI-K1",
+                AssemblyPath = @"D:\Test\4425-02-TI-K1.SLDASM", DrawingPath = @"D:\Test\4425-02-TI-K1.SLDDRW",
+                Goban = "K1", Weight = "1.31", BomQuantity = "1",
+                ComponentSignature = sigK1, HasComponentSignature = true
+            };
+            var recK2 = new UnitAssemblyRecord
+            {
+                BomRowIndex = 41, ComponentName = "4425-02-TI-K2",
+                AssemblyPath = @"D:\Test\4425-02-TI-K2.SLDASM", DrawingPath = @"D:\Test\4425-02-TI-K2.SLDDRW",
+                Goban = "K2", Weight = "1.30", BomQuantity = "1",
+                ComponentSignature = sigK2, HasComponentSignature = true
+            };
+            var recK3 = new UnitAssemblyRecord
+            {
+                BomRowIndex = 42, ComponentName = "4425-02-TI-K3",
+                AssemblyPath = @"D:\Test\4425-02-TI-K3.SLDASM", DrawingPath = "",
+                Goban = "K3", Weight = "1.31", BomQuantity = "1",
+                ComponentSignature = sigK3, HasComponentSignature = true
+            };
+            idx43.Add(recK1);
+            idx43.Add(recK2);
+            idx43.Add(recK3);
+
+            var sharedTable43 = new TableDiagnosticInfo { Index = 1, RowCount = 3, ColumnCount = 3, X = 0.219, Y = 0.031 };
+            sharedTable43.Cells.Add(new TableCellDiagnosticInfo { Row = 0, Column = 0, DisplayedText = "合番", ApiDisplayedText = "合番", RawText = "合番", X = 0.219, Y = 0.031 });
+            sharedTable43.Cells.Add(new TableCellDiagnosticInfo { Row = 0, Column = 1, DisplayedText = "重量/1ﾕﾆｯﾄ", ApiDisplayedText = "重量/1ﾕﾆｯﾄ", RawText = "重量/1ﾕﾆｯﾄ", X = 0.219, Y = 0.031 });
+            sharedTable43.Cells.Add(new TableCellDiagnosticInfo { Row = 0, Column = 2, DisplayedText = "数量", ApiDisplayedText = "数量", RawText = "数量", X = 0.219, Y = 0.031 });
+            sharedTable43.Cells.Add(new TableCellDiagnosticInfo { Row = 1, Column = 0, DisplayedText = "", ApiDisplayedText = "", RawText = "$PRPSHEET:\"合番\"", X = 0.219, Y = 0.031 });
+            sharedTable43.Cells.Add(new TableCellDiagnosticInfo { Row = 1, Column = 1, DisplayedText = "(kg)", ApiDisplayedText = "(kg)", RawText = "$PRPSHEET:\"重量\"(kg)", X = 0.219, Y = 0.031 });
+            sharedTable43.Cells.Add(new TableCellDiagnosticInfo { Row = 1, Column = 2, DisplayedText = "", ApiDisplayedText = "", RawText = "$PRPSHEET:\"Qty\"", X = 0.219, Y = 0.031 });
+            sharedTable43.Cells.Add(new TableCellDiagnosticInfo { Row = 2, Column = 0, DisplayedText = "K3", ApiDisplayedText = "K3", RawText = "K3", X = 0.219, Y = 0.031 });
+            sharedTable43.Cells.Add(new TableCellDiagnosticInfo { Row = 2, Column = 1, DisplayedText = "(kg)", ApiDisplayedText = "(kg)", RawText = "$PRPSHEET:\"重量\"(kg)", X = 0.219, Y = 0.031 });
+            sharedTable43.Cells.Add(new TableCellDiagnosticInfo { Row = 2, Column = 2, DisplayedText = "", ApiDisplayedText = "", RawText = "$PRPSHEET:\"Qty\"", X = 0.219, Y = 0.031 });
+
+            var k1Props = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                { "合番", "K1" }, { "重量", "1.31" }, { "Qty", "1" }
+            };
+            ResolveAssemblyTableCellsCore(
+                new List<TableDiagnosticInfo> { sharedTable43 },
+                (raw, propName) => k1Props.ContainsKey(propName) ? k1Props[propName] : "");
+
+            var item43 = new DrawingCheckItemResult { BomRowIndex = 40, Component = "4425-02-TI-K1", PartPath = recK1.AssemblyPath, DrawingPath = recK1.DrawingPath };
+            var data43 = new DrawingDisplayedData();
+            var cov43 = new Dictionary<string, List<UnitDrawingCoverageEntry>>(StringComparer.OrdinalIgnoreCase);
+            var reg43 = new List<UnitDrawingCoverageEntry>();
+            EvaluateAssemblySummaryTableCore(item43, data43, sharedTable43, recK1, idx43, new HashSet<string>(StringComparer.OrdinalIgnoreCase), cov43, reg43);
+            AttachAssemblyDrawingLocations(item43, data43);
+            SyncUnitCoverageFieldLocations(item43, reg43);
+            FinalizeItemResult(item43, "Assembly");
+
+            if (item43.Status != DrawingBomCheckStatus.OK ||
+                item43.Fields.Count != 7 ||
+                !item43.Fields.Any(f => f.FieldName == "ASM:合番一覧" && f.DrawingValue == "K1 / K3" && f.Status == DrawingBomCheckStatus.OK) ||
+                !item43.Fields.Any(f => f.FieldName == "ASM:合番 [K3]" && f.Status == DrawingBomCheckStatus.OK && f.HasDrawingLocation) ||
+                !item43.Fields.Any(f => f.FieldName == "ASM:重量 [K3]" && f.Status == DrawingBomCheckStatus.OK) ||
+                !item43.Fields.Any(f => f.FieldName == "ASM:数量 [K3]" && f.Status == DrawingBomCheckStatus.OK) ||
+                !cov43.ContainsKey("K1") || !cov43.ContainsKey("K3") || cov43["K3"][0].RowFields.Count != 3)
+            {
+                throw new InvalidOperationException("Fail case 43: multi-Goban K1+K3 OK verification failed: status=" + item43.Status + " fields=" + item43.Fields.Count);
+            }
+            LogDebug("[SELFTEST PASS] case=43_UNIT_MULTI_GOBAN_K1_K3_OK fields=" + item43.Fields.Count);
+
+            // --- Case 44: Secondary row K3 has $PRPSHEET:"Qty" (=1 from K1) while BOM(K3)=2 -> NG ---
+            recK3.BomQuantity = "2";
+            var item44 = new DrawingCheckItemResult { BomRowIndex = 40, Component = "4425-02-TI-K1", PartPath = recK1.AssemblyPath, DrawingPath = recK1.DrawingPath };
+            EvaluateAssemblySummaryTableCore(item44, new DrawingDisplayedData(), sharedTable43, recK1, idx43, new HashSet<string>(StringComparer.OrdinalIgnoreCase), null);
+            FinalizeItemResult(item44, "Assembly");
+            DrawingBomFieldResult qtyK3Field44 = item44.Fields.FirstOrDefault(f => f.FieldName == "ASM:数量 [K3]");
+            if (item44.Status != DrawingBomCheckStatus.NG ||
+                qtyK3Field44 == null || qtyK3Field44.Status != DrawingBomCheckStatus.NG ||
+                !qtyK3Field44.Message.Contains("$PRPSHEET"))
+            {
+                throw new InvalidOperationException("Fail case 44: secondary linked qty mismatch did not produce NG");
+            }
+            recK3.BomQuantity = "1";
+            LogDebug("[SELFTEST PASS] case=44_UNIT_MULTI_GOBAN_SECONDARY_QTY_MISMATCH_NG");
+
+            // --- Case 45: Rounded mass display equivalence ---
+            if (!AreDisplayedMassValuesEquivalent("1.3(kg)", "1.31") ||
+                !AreDisplayedMassValuesEquivalent("1.0(kg)", "0.95") ||
+                !AreDisplayedMassValuesEquivalent("5.9(kg)", "5.86") ||
+                !AreDisplayedMassValuesEquivalent("4.2(kg)", "4.23") ||
+                !AreAssemblyValuesEquivalent("重量 [K3]", "1.3(kg)", "1.31") ||
+                AreDisplayedMassValuesEquivalent("1.4(kg)", "1.31") ||
+                AreDisplayedMassValuesEquivalent("1.30(kg)", "1.31"))
+            {
+                throw new InvalidOperationException("Fail case 45: rounded mass display equivalence check failed");
+            }
+            LogDebug("[SELFTEST PASS] case=45_UNIT_MULTI_GOBAN_ROUNDED_MASS");
+
+            // --- Case 46: Orphan Goban (K9) and Duplicate Goban (K1 twice) -> NG ---
+            var badTable46 = new TableDiagnosticInfo { Index = 1, RowCount = 4, ColumnCount = 3 };
+            badTable46.Cells.Add(new TableCellDiagnosticInfo { Row = 0, Column = 0, DisplayedText = "合番", RawText = "合番" });
+            badTable46.Cells.Add(new TableCellDiagnosticInfo { Row = 0, Column = 1, DisplayedText = "重量", RawText = "重量" });
+            badTable46.Cells.Add(new TableCellDiagnosticInfo { Row = 0, Column = 2, DisplayedText = "数量", RawText = "数量" });
+            badTable46.Cells.Add(new TableCellDiagnosticInfo { Row = 1, Column = 0, DisplayedText = "K1", RawText = "$PRPSHEET:\"合番\"" });
+            badTable46.Cells.Add(new TableCellDiagnosticInfo { Row = 1, Column = 1, DisplayedText = "1.31", RawText = "1.31" });
+            badTable46.Cells.Add(new TableCellDiagnosticInfo { Row = 1, Column = 2, DisplayedText = "1", RawText = "1" });
+            badTable46.Cells.Add(new TableCellDiagnosticInfo { Row = 2, Column = 0, DisplayedText = "K9", RawText = "K9" });
+            badTable46.Cells.Add(new TableCellDiagnosticInfo { Row = 2, Column = 1, DisplayedText = "1.3(kg)", RawText = "1.3(kg)" });
+            badTable46.Cells.Add(new TableCellDiagnosticInfo { Row = 2, Column = 2, DisplayedText = "1", RawText = "1" });
+            badTable46.Cells.Add(new TableCellDiagnosticInfo { Row = 3, Column = 0, DisplayedText = "K1", RawText = "K1" });
+            badTable46.Cells.Add(new TableCellDiagnosticInfo { Row = 3, Column = 1, DisplayedText = "1.31", RawText = "1.31" });
+            badTable46.Cells.Add(new TableCellDiagnosticInfo { Row = 3, Column = 2, DisplayedText = "1", RawText = "1" });
+            var item46 = new DrawingCheckItemResult { BomRowIndex = 40, Component = "4425-02-TI-K1", PartPath = recK1.AssemblyPath, DrawingPath = recK1.DrawingPath };
+            EvaluateAssemblySummaryTableCore(item46, new DrawingDisplayedData(), badTable46, recK1, idx43, new HashSet<string>(StringComparer.OrdinalIgnoreCase), null);
+            FinalizeItemResult(item46, "Assembly");
+            if (item46.Status != DrawingBomCheckStatus.NG ||
+                !item46.Fields.Any(f => f.FieldName == "ASM:合番 [K9]" && f.Status == DrawingBomCheckStatus.NG) ||
+                item46.Fields.Count(f => f.FieldName == "ASM:合番 [K1]" && f.Status == DrawingBomCheckStatus.NG) != 1)
+            {
+                throw new InvalidOperationException("Fail case 46: orphan/duplicate goban did not fail cleanly");
+            }
+            LogDebug("[SELFTEST PASS] case=46_UNIT_MULTI_GOBAN_ORPHAN_AND_DUPLICATE_NG");
+
+            // --- Case 47: Wrong UNIT K2 (different ComponentSignature) listed on K1.SLDDRW -> NG ---
+            var mismatchTable47 = new TableDiagnosticInfo { Index = 1, RowCount = 3, ColumnCount = 3 };
+            mismatchTable47.Cells.Add(new TableCellDiagnosticInfo { Row = 0, Column = 0, DisplayedText = "合番", RawText = "合番" });
+            mismatchTable47.Cells.Add(new TableCellDiagnosticInfo { Row = 0, Column = 1, DisplayedText = "重量", RawText = "重量" });
+            mismatchTable47.Cells.Add(new TableCellDiagnosticInfo { Row = 0, Column = 2, DisplayedText = "数量", RawText = "数量" });
+            mismatchTable47.Cells.Add(new TableCellDiagnosticInfo { Row = 1, Column = 0, DisplayedText = "K1", RawText = "$PRPSHEET:\"合番\"" });
+            mismatchTable47.Cells.Add(new TableCellDiagnosticInfo { Row = 1, Column = 1, DisplayedText = "1.31", RawText = "1.31" });
+            mismatchTable47.Cells.Add(new TableCellDiagnosticInfo { Row = 1, Column = 2, DisplayedText = "1", RawText = "1" });
+            mismatchTable47.Cells.Add(new TableCellDiagnosticInfo { Row = 2, Column = 0, DisplayedText = "K2", RawText = "K2" });
+            mismatchTable47.Cells.Add(new TableCellDiagnosticInfo { Row = 2, Column = 1, DisplayedText = "1.30", RawText = "1.30" });
+            mismatchTable47.Cells.Add(new TableCellDiagnosticInfo { Row = 2, Column = 2, DisplayedText = "1", RawText = "1" });
+            var item47 = new DrawingCheckItemResult { BomRowIndex = 40, Component = "4425-02-TI-K1", PartPath = recK1.AssemblyPath, DrawingPath = recK1.DrawingPath };
+            EvaluateAssemblySummaryTableCore(item47, new DrawingDisplayedData(), mismatchTable47, recK1, idx43, new HashSet<string>(StringComparer.OrdinalIgnoreCase), null);
+            FinalizeItemResult(item47, "Assembly");
+            if (item47.Status != DrawingBomCheckStatus.NG ||
+                !item47.Fields.Any(f => f.FieldName == "ASM:合番 [K2]" && f.Status == DrawingBomCheckStatus.NG && f.Message.Contains("không dùng chung")))
+            {
+                throw new InvalidOperationException("Fail case 47: non-shared component secondary UNIT did not fail as NG");
+            }
+            LogDebug("[SELFTEST PASS] case=47_UNIT_MULTI_GOBAN_COMPONENT_MISMATCH_NG");
+
+            // --- Case 48: Cross-audit warns on H4.SLDDRW when shared-component sibling H5 has no drawing & is missing from H4 table ---
+            var singleH4Table = new TableDiagnosticInfo { Index = 1, RowCount = 2, ColumnCount = 3 };
+            singleH4Table.Cells.Add(new TableCellDiagnosticInfo { Row = 0, Column = 0, DisplayedText = "合番", RawText = "合番" });
+            singleH4Table.Cells.Add(new TableCellDiagnosticInfo { Row = 0, Column = 1, DisplayedText = "重量", RawText = "重量" });
+            singleH4Table.Cells.Add(new TableCellDiagnosticInfo { Row = 0, Column = 2, DisplayedText = "数量", RawText = "数量" });
+            singleH4Table.Cells.Add(new TableCellDiagnosticInfo { Row = 1, Column = 0, DisplayedText = "K1", RawText = "$PRPSHEET:\"合番\"" });
+            singleH4Table.Cells.Add(new TableCellDiagnosticInfo { Row = 1, Column = 1, DisplayedText = "1.31", RawText = "1.31" });
+            singleH4Table.Cells.Add(new TableCellDiagnosticInfo { Row = 1, Column = 2, DisplayedText = "1", RawText = "1" });
+            var item48 = new DrawingCheckItemResult { BomRowIndex = 40, Component = "4425-02-TI-K1", PartPath = recK1.AssemblyPath, DrawingPath = recK1.DrawingPath };
+            var cov48 = new Dictionary<string, List<UnitDrawingCoverageEntry>>(StringComparer.OrdinalIgnoreCase);
+            EvaluateAssemblySummaryTableCore(item48, new DrawingDisplayedData(), singleH4Table, recK1, idx43, new HashSet<string>(StringComparer.OrdinalIgnoreCase), cov48);
+            FinalizeItemResult(item48, "Assembly");
+            ApplyCrossDrawingUnitAudits(new List<DrawingCheckItemResult> { item48 }, idx43, cov48);
+            if (item48.Status != DrawingBomCheckStatus.Warning ||
+                !item48.Fields.Any(f => f.FieldName == "ASM:共通図・漏れ [K3]" && f.Status == DrawingBomCheckStatus.Warning))
+            {
+                throw new InvalidOperationException("Fail case 48: missing shared-component sibling warning not emitted");
+            }
+            LogDebug("[SELFTEST PASS] case=48_UNIT_CROSS_AUDIT_MISSING_SIBLING_WARNING");
+
+            // --- Case 49: Cross-audit flags NG when K3 appears on 2 distinct Drawings ---
+            var item49A = new DrawingCheckItemResult { BomRowIndex = 40, Component = "4425-02-TI-K1", PartPath = recK1.AssemblyPath, DrawingPath = recK1.DrawingPath, Status = DrawingBomCheckStatus.OK };
+            var item49B = new DrawingCheckItemResult { BomRowIndex = 42, Component = "4425-02-TI-K3", PartPath = recK3.AssemblyPath, DrawingPath = @"D:\Test\4425-02-TI-K3.SLDDRW", Status = DrawingBomCheckStatus.OK };
+            var cov49 = new Dictionary<string, List<UnitDrawingCoverageEntry>>(StringComparer.OrdinalIgnoreCase)
+            {
+                {
+                    "K3", new List<UnitDrawingCoverageEntry>
+                    {
+                        new UnitDrawingCoverageEntry { Goban = "K3", GobanNormalized = "K3", SourceDrawingPath = recK1.DrawingPath },
+                        new UnitDrawingCoverageEntry { Goban = "K3", GobanNormalized = "K3", SourceDrawingPath = item49B.DrawingPath }
+                    }
+                }
+            };
+            ApplyCrossDrawingUnitAudits(new List<DrawingCheckItemResult> { item49A, item49B }, idx43, cov49);
+            if (item49A.Status != DrawingBomCheckStatus.NG || item49B.Status != DrawingBomCheckStatus.NG ||
+                !item49A.Fields.Any(f => f.FieldName == "ASM:共通図・重複 [K3]" && f.Status == DrawingBomCheckStatus.NG))
+            {
+                throw new InvalidOperationException("Fail case 49: duplicate coverage across 2 drawings did not trigger NG");
+            }
+            LogDebug("[SELFTEST PASS] case=49_UNIT_CROSS_AUDIT_DUPLICATE_COVERAGE_NG");
+
+            // --- Case 50: Single-row UNIT (K2, no shared sibling) keeps exact legacy field names ---
+            var singleK2Table = new TableDiagnosticInfo { Index = 1, RowCount = 2, ColumnCount = 3 };
+            singleK2Table.Cells.Add(new TableCellDiagnosticInfo { Row = 0, Column = 0, DisplayedText = "合番", RawText = "合番" });
+            singleK2Table.Cells.Add(new TableCellDiagnosticInfo { Row = 0, Column = 1, DisplayedText = "重量", RawText = "重量" });
+            singleK2Table.Cells.Add(new TableCellDiagnosticInfo { Row = 0, Column = 2, DisplayedText = "数量", RawText = "数量" });
+            singleK2Table.Cells.Add(new TableCellDiagnosticInfo { Row = 1, Column = 0, DisplayedText = "K2", RawText = "$PRPSHEET:\"合番\"" });
+            singleK2Table.Cells.Add(new TableCellDiagnosticInfo { Row = 1, Column = 1, DisplayedText = "1.30", RawText = "$PRPSHEET:\"重量\"(kg)" });
+            singleK2Table.Cells.Add(new TableCellDiagnosticInfo { Row = 1, Column = 2, DisplayedText = "1", RawText = "$PRPSHEET:\"Qty\"" });
+            var item50 = new DrawingCheckItemResult { BomRowIndex = 41, Component = "4425-02-TI-K2", PartPath = recK2.AssemblyPath, DrawingPath = recK2.DrawingPath };
+            var cov50 = new Dictionary<string, List<UnitDrawingCoverageEntry>>(StringComparer.OrdinalIgnoreCase);
+            EvaluateAssemblySummaryTableCore(item50, new DrawingDisplayedData(), singleK2Table, recK2, idx43, new HashSet<string>(StringComparer.OrdinalIgnoreCase), cov50);
+            FinalizeItemResult(item50, "Assembly");
+            ApplyCrossDrawingUnitAudits(new List<DrawingCheckItemResult> { item50 }, idx43, cov50);
+            if (item50.Status != DrawingBomCheckStatus.OK ||
+                item50.Fields.Count != 3 ||
+                !item50.Fields.Any(f => f.FieldName == "ASM:合番") ||
+                !item50.Fields.Any(f => f.FieldName == "ASM:重量") ||
+                !item50.Fields.Any(f => f.FieldName == "ASM:数量"))
+            {
+                throw new InvalidOperationException("Fail case 50: single-row legacy field names regressed");
+            }
+            LogDebug("[SELFTEST PASS] case=50_UNIT_SINGLE_GOBAN_BACKWARD_COMPAT");
         }
 #endif
 
@@ -7609,7 +7949,11 @@ namespace ADDIN.Commands
             string referencedConfiguration,
             string resolvedModelPath,
             string fileNameBom,
-            string bomQuantity)
+            string bomQuantity,
+            List<TableDiagnosticInfo> outsideSheetTables = null,
+            SheetFrameBounds frameBounds = null,
+            string sheetName = "",
+            int sheetCount = 1)
         {
             bool openedAssemblyByCommand = false;
             ModelDoc2 assemblyModel = referencedModel;
@@ -7659,12 +8003,61 @@ namespace ADDIN.Commands
                 if (string.IsNullOrWhiteSpace(configurationName))
                     configurationName = GetSafeActiveConfigurationName(assemblyModel);
 
+                string actualAsmPath = "";
+                try { actualAsmPath = assemblyModel.GetPathName() ?? ""; } catch { }
+                string actualAsmName = Path.GetFileNameWithoutExtension(actualAsmPath);
+                string expectedBomAsmName = !string.IsNullOrWhiteSpace(resolvedModelPath)
+                    ? Path.GetFileNameWithoutExtension(resolvedModelPath)
+                    : Path.GetFileNameWithoutExtension(fileNameBom ?? "");
+                if (string.IsNullOrWhiteSpace(expectedBomAsmName) && !string.IsNullOrWhiteSpace(itemResult.Component))
+                    expectedBomAsmName = itemResult.Component;
+
+                if (!string.IsNullOrWhiteSpace(actualAsmName) &&
+                    !string.IsNullOrWhiteSpace(expectedBomAsmName) &&
+                    !string.Equals(actualAsmName, expectedBomAsmName, StringComparison.OrdinalIgnoreCase))
+                {
+                    itemResult.Fields.Add(new DrawingBomFieldResult
+                    {
+                        FieldName = "ASM:参照モデル",
+                        DrawingValue = actualAsmName + ".SLDASM",
+                        BomValue = expectedBomAsmName + ".SLDASM",
+                        Source = "ASSEMBLY_REFERENCE_MISMATCH",
+                        Status = DrawingBomCheckStatus.NG,
+                        Message =
+                            $"Drawing đang tham chiếu model 3D '{actualAsmName}.SLDASM' nhưng dòng BOM là '{expectedBomAsmName}.SLDASM'. Kiểm tra lại View tham chiếu hoặc tên bản vẽ."
+                    });
+                }
+
                 ResolveAssemblyTableCells(
                     tables,
                     drawing as ModelDoc2,
                     assemblyModel,
                     configurationName);
 
+                if (outsideSheetTables != null && outsideSheetTables.Count > 0)
+                {
+                    ResolveAssemblyTableCells(
+                        outsideSheetTables,
+                        drawing as ModelDoc2,
+                        assemblyModel,
+                        configurationName);
+                }
+
+                UnitAssemblyIndex unitIndex =
+                    activeUnitAssemblyIndex ?? BuildUnitAssemblyIndex(BuildSearchDirectories(assemblyModel));
+
+                UnitAssemblyRecord primaryRecord =
+                    ResolveOrCreatePrimaryUnitRecord(
+                        unitIndex,
+                        itemResult,
+                        assemblyModel,
+                        configurationName,
+                        bomQuantity);
+
+                if (primaryRecord != null && string.IsNullOrWhiteSpace(itemResult.Goban) && !string.IsNullOrWhiteSpace(primaryRecord.Goban))
+                    itemResult.Goban = primaryRecord.Goban;
+
+                bool summaryTableFound;
                 int matchedPropertyCount = AddAssemblyPropertyChecks(
                     itemResult,
                     drawingData,
@@ -7672,12 +8065,24 @@ namespace ADDIN.Commands
                     tables,
                     assemblyModel,
                     configurationName,
-                    bomQuantity);
+                    bomQuantity,
+                    unitIndex,
+                    primaryRecord,
+                    activeUnitDrawingCoverage,
+                    out summaryTableFound,
+                    outsideSheetTables,
+                    frameBounds,
+                    expectedBomAsmName,
+                    sheetName,
+                    sheetCount);
 
-                ApplyAssemblyMassLinkAudit(
-                    itemResult,
-                    assemblyModel,
-                    configurationName);
+                if (!summaryTableFound)
+                {
+                    ApplyAssemblyMassLinkAudit(
+                        itemResult,
+                        assemblyModel,
+                        configurationName);
+                }
 
                 if (matchedPropertyCount == 0)
                 {
@@ -8619,8 +9024,19 @@ namespace ADDIN.Commands
             List<TableDiagnosticInfo> tables,
             ModelDoc2 assemblyModel,
             string configurationName,
-            string bomQuantity)
+            string bomQuantity,
+            UnitAssemblyIndex unitIndex,
+            UnitAssemblyRecord primaryRecord,
+            Dictionary<string, List<UnitDrawingCoverageEntry>> coverageByGoban,
+            out bool summaryTableFound,
+            List<TableDiagnosticInfo> outsideSheetTables = null,
+            SheetFrameBounds frameBounds = null,
+            string expectedBomModelName = "",
+            string sheetName = "",
+            int sheetCount = 1)
         {
+            summaryTableFound = false;
+
             if (itemResult == null ||
                 drawingData == null ||
                 assemblyModel == null)
@@ -8646,20 +9062,20 @@ namespace ADDIN.Commands
             NoteDiagnosticInfo tehaiDisplayNote =
                 FindVisibleTehaiNoNote(notes);
 
+            string assemblyTehaiNoProp =
+                GetModelCustomProperty(
+                    assemblyModel,
+                    configurationName,
+                    "手配番号");
+
             if (tehaiDisplayNote != null)
             {
                 string drawingTehaiNo =
                     ExtractFourDigitTehaiNo(
                         tehaiDisplayNote.DisplayedText);
 
-                string assemblyTehaiNo =
-                    GetModelCustomProperty(
-                        assemblyModel,
-                        configurationName,
-                        "手配番号");
-
                 if (!string.IsNullOrWhiteSpace(drawingTehaiNo) &&
-                    !string.IsNullOrWhiteSpace(assemblyTehaiNo))
+                    !string.IsNullOrWhiteSpace(assemblyTehaiNoProp))
                 {
                     drawingData.TehaiNo =
                         drawingTehaiNo;
@@ -8677,15 +9093,61 @@ namespace ADDIN.Commands
                             itemResult,
                             "手配番号",
                             drawingTehaiNo,
-                            assemblyTehaiNo,
+                            assemblyTehaiNoProp,
                             "ASSEMBLY_TITLEBLOCK_NO");
 
                     LogDebug(
                         $"[TEHAI NO] drawing=\"{drawingTehaiNo}\" " +
-                        $"assembly=\"{assemblyTehaiNo}\" " +
+                        $"assembly=\"{assemblyTehaiNoProp}\" " +
                         $"X={tehaiDisplayNote.X:F6} " +
                         $"Y={tehaiDisplayNote.Y:F6}");
                 }
+                else if (!string.IsNullOrWhiteSpace(drawingTehaiNo))
+                {
+                    drawingData.TehaiNo = drawingTehaiNo;
+                    SaveDrawingValueLocation(drawingData, "手配番号", tehaiDisplayNote);
+                    checkedLogicalNames.Add("手配番号");
+                    itemResult.Fields.Add(new DrawingBomFieldResult
+                    {
+                        FieldName = "ASM:手配番号",
+                        DrawingValue = drawingTehaiNo,
+                        BomValue = "(Trống trên Assembly 3D)",
+                        Source = "ASSEMBLY_TITLEBLOCK_NO",
+                        Status = DrawingBomCheckStatus.Warning,
+                        Message = "Assembly 3D thiếu Custom Property '手配番号' để đối chiếu với No. trên khung tên."
+                    });
+                    matchedPropertyCount++;
+                }
+                else if (string.IsNullOrWhiteSpace(drawingTehaiNo))
+                {
+                    SaveDrawingValueLocation(drawingData, "手配番号", tehaiDisplayNote);
+                    checkedLogicalNames.Add("手配番号");
+                    itemResult.Fields.Add(new DrawingBomFieldResult
+                    {
+                        FieldName = "ASM:手配番号",
+                        DrawingValue = "(Trống / sai định dạng)",
+                        BomValue = !string.IsNullOrWhiteSpace(assemblyTehaiNoProp) ? assemblyTehaiNoProp : "(No. 4 chữ số)",
+                        Source = "ASSEMBLY_TITLEBLOCK_NO",
+                        Status = DrawingBomCheckStatus.NG,
+                        Message = "Ghi chú 'No.' (手配番号) trên khung tên bị trống hoặc không có 4 chữ số hợp lệ."
+                    });
+                    matchedPropertyCount++;
+                }
+            }
+
+            if (!checkedLogicalNames.Contains("手配番号") && notes.Count > 0)
+            {
+                checkedLogicalNames.Add("手配番号");
+                itemResult.Fields.Add(new DrawingBomFieldResult
+                {
+                    FieldName = "ASM:手配番号",
+                    DrawingValue = "(Thiếu trên khung tên)",
+                    BomValue = !string.IsNullOrWhiteSpace(assemblyTehaiNoProp) ? assemblyTehaiNoProp : "(No. / 手配番号)",
+                    Source = "ASSEMBLY_TITLEBLOCK_NO",
+                    Status = DrawingBomCheckStatus.NG,
+                    Message = "Không tìm thấy ghi chú 'No.' (手配番号) trong phạm vi khung bản vẽ."
+                });
+                matchedPropertyCount++;
             }
 
             matchedPropertyCount +=
@@ -8759,6 +9221,10 @@ namespace ADDIN.Commands
                     {
                     }
 
+                    string expectedFileName = !string.IsNullOrWhiteSpace(expectedBomModelName)
+                        ? expectedBomModelName
+                        : assemblyFileName;
+
                     SaveDrawingValueLocation(
                         drawingData,
                         logicalName,
@@ -8769,7 +9235,7 @@ namespace ADDIN.Commands
                             itemResult,
                             logicalName,
                             drawingFileName,
-                            assemblyFileName);
+                            expectedFileName);
 
                     continue;
                 }
@@ -8806,200 +9272,2728 @@ namespace ADDIN.Commands
                         assemblyValue);
             }
 
-            matchedPropertyCount += AddAssemblySummaryTableChecks(
+            if (!checkedLogicalNames.Contains("Assem-ﾌｧｲﾙ名") && notes.Count > 0)
+            {
+                const string logicalName = "Assem-ﾌｧｲﾙ名";
+                checkedLogicalNames.Add(logicalName);
+
+                string expectedAsmFileName = !string.IsNullOrWhiteSpace(expectedBomModelName)
+                    ? expectedBomModelName
+                    : "";
+                if (string.IsNullOrWhiteSpace(expectedAsmFileName))
+                {
+                    try { expectedAsmFileName = Path.GetFileNameWithoutExtension(assemblyModel.GetPathName() ?? ""); }
+                    catch { }
+                }
+
+                NoteDiagnosticInfo staticAsmNote = notes.FirstOrDefault(n =>
+                {
+                    if (n == null || string.IsNullOrWhiteSpace(n.DisplayedText))
+                        return false;
+                    string norm = NormalizeText(n.DisplayedText);
+                    return norm.IndexOf("Assem", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                           (norm.IndexOf("ﾌｧｲﾙ名", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            norm.IndexOf("ファイル名", StringComparison.OrdinalIgnoreCase) >= 0);
+                });
+
+                if (staticAsmNote != null)
+                {
+                    string drawName = ExtractDisplayedAssemblyFileName(staticAsmNote.DisplayedText);
+                    SaveDrawingValueLocation(drawingData, logicalName, staticAsmNote);
+                    bool nameMatches = !string.IsNullOrWhiteSpace(expectedAsmFileName) &&
+                        AreAssemblyValuesEquivalent(logicalName, drawName, expectedAsmFileName);
+                    itemResult.Fields.Add(new DrawingBomFieldResult
+                    {
+                        FieldName = "ASM:" + logicalName,
+                        DrawingValue = string.IsNullOrWhiteSpace(drawName) ? "(Trống)" : drawName,
+                        BomValue = expectedAsmFileName,
+                        Source = "ASSEMBLY_TITLEBLOCK_MISSING",
+                        Status = nameMatches ? DrawingBomCheckStatus.Warning : DrawingBomCheckStatus.NG,
+                        HasDrawingLocation = staticAsmNote.HasPosition,
+                        DrawingX = staticAsmNote.X,
+                        DrawingY = staticAsmNote.Y,
+                        DrawingViewName = staticAsmNote.ViewName ?? "",
+                        Message = nameMatches
+                            ? "Ghi chú 'Assem-ﾌｧｲﾙ名' đang nhập chữ cứng, chưa dùng $PRPSHEET:\"SW-ﾌｧｲﾙ名(File Name)\"."
+                            : $"Drawing='{drawName}' != Assembly='{expectedAsmFileName}'"
+                    });
+                }
+                else
+                {
+                    itemResult.Fields.Add(new DrawingBomFieldResult
+                    {
+                        FieldName = "ASM:" + logicalName,
+                        DrawingValue = "(Thiếu trên bản vẽ)",
+                        BomValue = expectedAsmFileName,
+                        Source = "ASSEMBLY_TITLEBLOCK_MISSING",
+                        Status = DrawingBomCheckStatus.NG,
+                        Message = "Không tìm thấy ghi chú 'Assem-ﾌｧｲﾙ名' trong phạm vi khung bản vẽ (hoặc note đã bị kéo ra ngoài khung)."
+                    });
+                }
+                matchedPropertyCount++;
+            }
+
+            EmitStandardNonSummaryTableBoundaryChecks(
                 itemResult,
-                drawingData,
                 tables,
-                assemblyModel,
-                configurationName,
-                checkedLogicalNames,
-                bomQuantity);
+                outsideSheetTables,
+                frameBounds);
+
+            List<TableDiagnosticInfo> insideSummaryTables = FindAllAssemblySummaryTables(tables);
+            TableDiagnosticInfo summaryTable = insideSummaryTables.Count > 0 ? insideSummaryTables[0] : null;
+            summaryTableFound = summaryTable != null;
+
+            double sheetW = (frameBounds != null && frameBounds.IsValid) ? (frameBounds.MaxX - frameBounds.MinX) : 0.0;
+            double sheetH = (frameBounds != null && frameBounds.IsValid) ? (frameBounds.MaxY - frameBounds.MinY) : 0.0;
+
+            List<UnitDrawingCoverageEntry> registeredCoverages = new List<UnitDrawingCoverageEntry>();
+            if (summaryTable != null)
+            {
+                if (summaryTable.IsPartiallyOutsideSheet && frameBounds != null && frameBounds.IsValid)
+                {
+                    string overflowDesc = summaryTable.HasFootprint
+                        ? DescribeSheetOverflow(summaryTable.MinX, summaryTable.MaxX, summaryTable.MinY, summaryTable.MaxY,
+                            frameBounds.MinX, frameBounds.MinY, frameBounds.MaxX, frameBounds.MaxY)
+                        : "";
+                    string sheetSizeText = $"{sheetW * 1000.0:0}×{sheetH * 1000.0:0}mm";
+                    itemResult.Fields.Add(new DrawingBomFieldResult
+                    {
+                        FieldName = "ASM:合番表・枠外",
+                        BomValue = !string.IsNullOrWhiteSpace(primaryRecord?.Goban) ? primaryRecord.Goban : $"Trong khổ {sheetSizeText}",
+                        DrawingValue = $"Tràn mép khung ({(string.IsNullOrWhiteSpace(overflowDesc) ? "ngoài khổ giấy" : overflowDesc)})",
+                        Source = "ASSEMBLY_TABLE_OUTSIDE_SHEET",
+                        Status = DrawingBomCheckStatus.NG,
+                        HasDrawingLocation = summaryTable.HasPosition,
+                        DrawingX = summaryTable.X,
+                        DrawingY = summaryTable.Y,
+                        DrawingViewName = summaryTable.ViewName ?? "",
+                        Message =
+                            $"Bảng 合番 / 重量 / 数量 bị tràn một phần ra ngoài khung khổ giấy ({sheetSizeText}: {overflowDesc}). Hãy kéo bảng vào hoàn toàn trong khung bản vẽ."
+                    });
+                    matchedPropertyCount++;
+                }
+
+                if (insideSummaryTables.Count > 1)
+                {
+                    itemResult.Fields.Add(new DrawingBomFieldResult
+                    {
+                        FieldName = "ASM:合番表・重複表",
+                        BomValue = "1 bảng 合番 / 重量 / 数量",
+                        DrawingValue = $"{insideSummaryTables.Count} bảng trên sheet",
+                        Source = "ASSEMBLY_TABLE_PROPERTY",
+                        Status = DrawingBomCheckStatus.NG,
+                        HasDrawingLocation = summaryTable.HasPosition,
+                        DrawingX = summaryTable.X,
+                        DrawingY = summaryTable.Y,
+                        DrawingViewName = summaryTable.ViewName ?? "",
+                        Message =
+                            $"Trên cùng Sheet phát hiện {insideSummaryTables.Count} bảng có tiêu đề 合番 / 重量 / 数量. Chỉ giữ lại 1 bảng duy nhất."
+                    });
+                    matchedPropertyCount++;
+                }
+
+                EmitSummaryTableStructuralAudits(
+                    itemResult,
+                    summaryTable,
+                    tables,
+                    outsideSheetTables,
+                    isOffSheet: false);
+
+                matchedPropertyCount += EvaluateAssemblySummaryTableCore(
+                    itemResult,
+                    drawingData,
+                    summaryTable,
+                    primaryRecord,
+                    unitIndex,
+                    checkedLogicalNames,
+                    coverageByGoban,
+                    registeredCoverages);
+            }
+            else
+            {
+                List<TableDiagnosticInfo> outsideSummaries = FindAllAssemblySummaryTables(outsideSheetTables);
+                TableDiagnosticInfo outsideSummary = outsideSummaries.Count > 0 ? outsideSummaries[0] : null;
+                if (outsideSummary != null)
+                {
+                    itemResult.Fields.Add(CreateOutsideSheetSummaryTableField(
+                        primaryRecord != null ? primaryRecord.Goban : "",
+                        outsideSummary.X,
+                        outsideSummary.Y,
+                        sheetW,
+                        sheetH,
+                        outsideSummary.ViewName));
+                    matchedPropertyCount++;
+
+                    if (outsideSummaries.Count > 1)
+                    {
+                        itemResult.Fields.Add(new DrawingBomFieldResult
+                        {
+                            FieldName = "ASM:合番表・枠外重複",
+                            BomValue = "1 bảng hợp lệ",
+                            DrawingValue = $"{outsideSummaries.Count} bảng ngoài khung",
+                            Source = "ASSEMBLY_TABLE_OUTSIDE_SHEET",
+                            Status = DrawingBomCheckStatus.Warning,
+                            HasDrawingLocation = outsideSummary.HasPosition,
+                            DrawingX = outsideSummary.X,
+                            DrawingY = outsideSummary.Y,
+                            DrawingViewName = outsideSummary.ViewName ?? "",
+                            Message = $"Phát hiện {outsideSummaries.Count} bảng 合番 / 重量 / 数量 đang nằm ngoài khung bản vẽ."
+                        });
+                    }
+
+                    EmitSummaryTableStructuralAudits(
+                        itemResult,
+                        outsideSummary,
+                        null,
+                        outsideSheetTables,
+                        isOffSheet: true);
+
+                    matchedPropertyCount += EvaluateAssemblySummaryTableCore(
+                        itemResult,
+                        drawingData,
+                        outsideSummary,
+                        primaryRecord,
+                        unitIndex,
+                        checkedLogicalNames,
+                        activeOutsideSheetCoverageByGoban,
+                        registeredCoverages);
+
+                    summaryTableFound = true;
+
+                    string normDrw = SafeNormalizeFullPath(itemResult.DrawingPath);
+                    if (activeOutsideSheetSummaryTables != null && !string.IsNullOrWhiteSpace(normDrw))
+                        activeOutsideSheetSummaryTables[normDrw] = outsideSummary;
+
+                    LogDebug(
+                        $"[ASM SUMMARY TABLE OUTSIDE SHEET] drawing=\"{Path.GetFileName(itemResult.DrawingPath ?? "")}\" " +
+                        $"X={outsideSummary.X:F6} Y={outsideSummary.Y:F6}");
+                }
+                else
+                {
+                    string missingCols;
+                    bool partialIsOutside = false;
+                    TableDiagnosticInfo partialTable = FindPartialHeaderAssemblyTable(tables, out missingCols);
+                    if (partialTable == null)
+                    {
+                        partialTable = FindPartialHeaderAssemblyTable(outsideSheetTables, out missingCols);
+                        partialIsOutside = partialTable != null;
+                    }
+
+                    itemResult.Fields.Add(CreateMissingSummaryTableField(
+                        primaryRecord != null ? primaryRecord.Goban : "",
+                        sheetW,
+                        sheetH,
+                        sheetName,
+                        sheetCount,
+                        missingCols,
+                        partialIsOutside,
+                        partialTable));
+                    matchedPropertyCount++;
+
+                    string normDrw = SafeNormalizeFullPath(itemResult.DrawingPath);
+                    if (activeMissingSummaryTableDrawings != null && !string.IsNullOrWhiteSpace(normDrw))
+                        activeMissingSummaryTableDrawings.Add(normDrw);
+
+                    LogDebug(
+                        $"[ASM SUMMARY TABLE MISSING] drawing=\"{Path.GetFileName(itemResult.DrawingPath ?? "")}\" " +
+                        $"partialColsMissing=\"{missingCols}\" sheetCount={sheetCount}");
+                }
+            }
 
             AttachAssemblyDrawingLocations(
                 itemResult,
                 drawingData);
 
+            SyncUnitCoverageFieldLocations(
+                itemResult,
+                registeredCoverages);
+
             return matchedPropertyCount;
         }
 
-        private int AddAssemblySummaryTableChecks(
-            DrawingCheckItemResult itemResult,
-            DrawingDisplayedData drawingData,
-            List<TableDiagnosticInfo> tables,
-            ModelDoc2 assemblyModel,
-            string configurationName,
-            HashSet<string> checkedLogicalNames,
-            string bomQuantity)
+        private static List<TableDiagnosticInfo> FindAllAssemblySummaryTables(
+            List<TableDiagnosticInfo> tables)
         {
-            if (itemResult == null ||
-                drawingData == null ||
-                assemblyModel == null ||
-                tables == null)
+            var found = new List<TableDiagnosticInfo>();
+            if (tables == null)
+                return found;
+
+            foreach (TableDiagnosticInfo table in tables)
             {
-                return 0;
+                if (table == null || table.RowCount < 1)
+                    continue;
+
+                if (FindAssemblySummaryHeaderRow(table) >= 0)
+                    found.Add(table);
             }
 
-            TableDiagnosticInfo summaryTable =
-                FindAssemblySummaryTable(tables);
+            return found;
+        }
 
-            if (summaryTable == null)
+        private static TableDiagnosticInfo FindPartialHeaderAssemblyTable(
+            List<TableDiagnosticInfo> tables,
+            out string missingColumnsText)
+        {
+            missingColumnsText = "";
+            if (tables == null)
+                return null;
+
+            foreach (TableDiagnosticInfo t in tables)
+            {
+                if (t == null || t.RowCount < 1)
+                    continue;
+                if (FindAssemblySummaryHeaderRow(t) >= 0)
+                    continue;
+
+                for (int r = 0; r < t.RowCount; r++)
+                {
+                    bool hasBuhinNo = FindHeaderColumnInRow(t, r, "部品番号") >= 0;
+                    if (hasBuhinNo)
+                        continue;
+
+                    bool hasGoban = FindHeaderColumnInRow(t, r, "合番") >= 0;
+                    bool hasWeight = FindHeaderColumnInRow(t, r, "重量") >= 0;
+                    bool hasQty = FindHeaderColumnInRow(t, r, "数量") >= 0;
+
+                    if (hasGoban || (hasWeight && hasQty))
+                    {
+                        var missing = new List<string>();
+                        if (!hasGoban) missing.Add("合番");
+                        if (!hasWeight) missing.Add("重量");
+                        if (!hasQty) missing.Add("数量");
+                        if (missing.Count > 0)
+                        {
+                            missingColumnsText = string.Join(", ", missing);
+                            return t;
+                        }
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        private static bool IsAssemblySummaryOrPartialTable(TableDiagnosticInfo table)
+        {
+            if (table == null)
+                return false;
+            if (FindAssemblySummaryHeaderRow(table) >= 0)
+                return true;
+
+            for (int r = 0; r < table.RowCount; r++)
+            {
+                if (FindHeaderColumnInRow(table, r, "部品番号") >= 0)
+                    return false;
+                if (FindHeaderColumnInRow(table, r, "合番") >= 0)
+                    return true;
+                if (FindHeaderColumnInRow(table, r, "重量") >= 0 && FindHeaderColumnInRow(table, r, "数量") >= 0)
+                    return true;
+            }
+            return false;
+        }
+
+        private static void EmitStandardNonSummaryTableBoundaryChecks(
+            DrawingCheckItemResult itemResult,
+            List<TableDiagnosticInfo> insideTables,
+            List<TableDiagnosticInfo> outsideSheetTables,
+            SheetFrameBounds frameBounds)
+        {
+            if (itemResult == null || frameBounds == null || !frameBounds.IsValid)
+                return;
+
+            double sheetW = frameBounds.MaxX - frameBounds.MinX;
+            double sheetH = frameBounds.MaxY - frameBounds.MinY;
+            string sheetSizeText = $"{sheetW * 1000.0:0}×{sheetH * 1000.0:0}mm";
+
+            if (insideTables != null)
+            {
+                foreach (TableDiagnosticInfo t in insideTables)
+                {
+                    if (t == null || !t.IsPartiallyOutsideSheet || IsAssemblySummaryOrPartialTable(t))
+                        continue;
+
+                    string label = GetFriendlyTableLabel(t);
+                    string overflowDesc = t.HasFootprint
+                        ? DescribeSheetOverflow(t.MinX, t.MaxX, t.MinY, t.MaxY, frameBounds.MinX, frameBounds.MinY, frameBounds.MaxX, frameBounds.MaxY)
+                        : "";
+                    itemResult.Fields.Add(new DrawingBomFieldResult
+                    {
+                        FieldName = $"ASM:表枠外 [{label}]",
+                        DrawingValue = $"Tràn mép khung ({(string.IsNullOrWhiteSpace(overflowDesc) ? "ngoài khổ giấy" : overflowDesc)})",
+                        BomValue = $"Trong khổ {sheetSizeText}",
+                        Source = "ASSEMBLY_TABLE_OUTSIDE_SHEET",
+                        Status = DrawingBomCheckStatus.NG,
+                        HasDrawingLocation = t.HasPosition,
+                        DrawingX = t.X,
+                        DrawingY = t.Y,
+                        DrawingViewName = t.ViewName ?? "",
+                        Message = $"{label} bị tràn khỏi mép khung bản vẽ ({sheetSizeText}: {overflowDesc})."
+                    });
+                }
+            }
+
+            if (outsideSheetTables != null)
+            {
+                foreach (TableDiagnosticInfo t in outsideSheetTables)
+                {
+                    if (t == null || IsAssemblySummaryOrPartialTable(t) || !IsStandardDrawingTable(t))
+                        continue;
+
+                    string label = GetFriendlyTableLabel(t);
+                    string posText = $"X={t.X * 1000.0:0.0}mm, Y={t.Y * 1000.0:0.0}mm";
+                    itemResult.Fields.Add(new DrawingBomFieldResult
+                    {
+                        FieldName = $"ASM:表枠外 [{label}]",
+                        DrawingValue = $"Ngoài khung ({posText})",
+                        BomValue = $"Trong khổ {sheetSizeText}",
+                        Source = "ASSEMBLY_TABLE_OUTSIDE_SHEET",
+                        Status = DrawingBomCheckStatus.NG,
+                        HasDrawingLocation = t.HasPosition,
+                        DrawingX = t.X,
+                        DrawingY = t.Y,
+                        DrawingViewName = t.ViewName ?? "",
+                        Message = $"{label} đang nằm hoàn toàn ngoài khung bản vẽ ({posText}; khổ {sheetSizeText})."
+                    });
+                }
+            }
+        }
+
+        private static void EmitSummaryTableStructuralAudits(
+            DrawingCheckItemResult itemResult,
+            TableDiagnosticInfo summaryTable,
+            List<TableDiagnosticInfo> insideTables,
+            List<TableDiagnosticInfo> outsideSheetTables,
+            bool isOffSheet)
+        {
+            if (itemResult == null || summaryTable == null)
+                return;
+
+            if (summaryTable.IsSplitTable)
+            {
+                itemResult.Fields.Add(new DrawingBomFieldResult
+                {
+                    FieldName = "ASM:合番表・分割",
+                    BomValue = "Bảng liền (không split)",
+                    DrawingValue = "(Bảng đang bị tách Split)",
+                    Source = "ASSEMBLY_TABLE_PROPERTY",
+                    Status = DrawingBomCheckStatus.Warning,
+                    HasDrawingLocation = summaryTable.HasPosition,
+                    DrawingX = summaryTable.X,
+                    DrawingY = summaryTable.Y,
+                    DrawingViewName = summaryTable.ViewName ?? "",
+                    Message = "Bảng 合番 / 重量 / 数量 đang bị tách làm nhiều đoạn (Split Table). Hãy gộp lại (Un-split) để tránh sót dòng khi in/kiểm tra."
+                });
+            }
+
+            if (summaryTable.HiddenRowCount > 0)
+            {
+                string rowList = summaryTable.HiddenRowIndices.Count > 0
+                    ? string.Join(", ", summaryTable.HiddenRowIndices.Select(r => (r + 1).ToString(CultureInfo.InvariantCulture)))
+                    : "";
+                itemResult.Fields.Add(new DrawingBomFieldResult
+                {
+                    FieldName = "ASM:合番表・非表示行",
+                    BomValue = "0 dòng ẩn",
+                    DrawingValue = $"{summaryTable.HiddenRowCount} dòng đang ẩn" + (!string.IsNullOrWhiteSpace(rowList) ? $" (dòng {rowList})" : ""),
+                    Source = "ASSEMBLY_TABLE_PROPERTY",
+                    Status = DrawingBomCheckStatus.Warning,
+                    HasDrawingLocation = summaryTable.HasPosition,
+                    DrawingX = summaryTable.X,
+                    DrawingY = summaryTable.Y,
+                    DrawingViewName = summaryTable.ViewName ?? "",
+                    Message = "Bảng 合番 / 重量 / 数量 có dòng đang bị ẩn (Hide Row). Kiểm tra lại xem có dòng nào bị ẩn nhầm không."
+                });
+            }
+
+            if (!isOffSheet && outsideSheetTables != null)
+            {
+                List<TableDiagnosticInfo> extraOffSheetSummaries = FindAllAssemblySummaryTables(outsideSheetTables);
+                if (extraOffSheetSummaries.Count > 0)
+                {
+                    TableDiagnosticInfo firstOff = extraOffSheetSummaries[0];
+                    itemResult.Fields.Add(new DrawingBomFieldResult
+                    {
+                        FieldName = "ASM:合番表・枠外重複",
+                        BomValue = "Không có bảng thừa ngoài khung",
+                        DrawingValue = $"{extraOffSheetSummaries.Count} bảng ngoài khung (X={firstOff.X * 1000.0:0.0}mm, Y={firstOff.Y * 1000.0:0.0}mm)",
+                        Source = "ASSEMBLY_TABLE_OUTSIDE_SHEET",
+                        Status = DrawingBomCheckStatus.Warning,
+                        HasDrawingLocation = firstOff.HasPosition,
+                        DrawingX = firstOff.X,
+                        DrawingY = firstOff.Y,
+                        DrawingViewName = firstOff.ViewName ?? "",
+                        Message = "Ngoài bảng 合番 trong khung bản vẽ, còn có bảng 合番 dư bị kéo ra ngoài khung. Nên xóa bảng thừa ngoài khung."
+                    });
+                }
+            }
+
+            if (!isOffSheet && insideTables != null && summaryTable.HasFootprint)
+            {
+                foreach (TableDiagnosticInfo other in insideTables)
+                {
+                    if (other == null || ReferenceEquals(other, summaryTable) || !other.HasFootprint)
+                        continue;
+
+                    if (TablesOverlapSignificantly(
+                        summaryTable.MinX, summaryTable.MinY, summaryTable.MaxX, summaryTable.MaxY,
+                        other.MinX, other.MinY, other.MaxX, other.MaxY, 0.001))
+                    {
+                        string otherLabel = GetFriendlyTableLabel(other);
+                        itemResult.Fields.Add(new DrawingBomFieldResult
+                        {
+                            FieldName = "ASM:合番表・重なり",
+                            BomValue = "Không chồng lấn bảng khác",
+                            DrawingValue = $"Đè lên {otherLabel}",
+                            Source = "ASSEMBLY_TABLE_PROPERTY",
+                            Status = DrawingBomCheckStatus.Warning,
+                            HasDrawingLocation = summaryTable.HasPosition,
+                            DrawingX = summaryTable.X,
+                            DrawingY = summaryTable.Y,
+                            DrawingViewName = summaryTable.ViewName ?? "",
+                            Message = $"Bảng 合番 / 重量 / 数量 đang bị chồng lấn diện tích với {otherLabel} (> 1mm). Hãy căn lại vị trí để tránh che chữ."
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+
+        private static DrawingBomFieldResult CreateMissingSummaryTableField(
+            string expectedGoban,
+            double sheetWidthMeters,
+            double sheetHeightMeters,
+            string sheetName = "",
+            int sheetCount = 1,
+            string missingColumns = "",
+            bool partialTableIsOutside = false,
+            TableDiagnosticInfo partialTable = null)
+        {
+            string sheetInfo = (sheetWidthMeters > 0.0 && sheetHeightMeters > 0.0)
+                ? $"{sheetWidthMeters * 1000.0:0}×{sheetHeightMeters * 1000.0:0}mm"
+                : "";
+
+            bool isPartial = !string.IsNullOrWhiteSpace(missingColumns);
+            string drawingVal = isPartial
+                ? (partialTableIsOutside
+                    ? $"(Bảng ngoài khung thiếu cột: {missingColumns})"
+                    : $"(Thiếu cột tiêu đề: {missingColumns})")
+                : "(Không có bảng 合番)";
+
+            var sb = new StringBuilder();
+            if (isPartial)
+            {
+                sb.Append($"Bảng tổng hợp UNIT bị thiếu cột tiêu đề bắt buộc: {missingColumns}");
+                if (partialTableIsOutside)
+                    sb.Append(" và đang nằm ngoài khung bản vẽ");
+                sb.Append(". Cần đủ 3 cột 合番 / 重量 / 数量.");
+            }
+            else
+            {
+                sb.Append("Không tìm thấy bảng 合番 / 重量 / 数量 trên Sheet hiện tại");
+                if (!string.IsNullOrWhiteSpace(sheetName))
+                    sb.Append($" ('{sheetName}')");
+                if (!string.IsNullOrWhiteSpace(sheetInfo))
+                    sb.Append($" (khổ {sheetInfo})");
+                sb.Append(" (kể cả vùng ngoài khung bản vẽ).");
+                if (sheetCount > 1)
+                    sb.Append($" Lưu ý: Drawing có {sheetCount} sheet — kiểm tra xem bảng có đang nằm ở Sheet khác không.");
+            }
+
+            return new DrawingBomFieldResult
+            {
+                FieldName = "ASM:合番表",
+                BomValue = !string.IsNullOrWhiteSpace(expectedGoban) ? expectedGoban.Trim() : "合番 / 重量 / 数量",
+                DrawingValue = drawingVal,
+                Source = "ASSEMBLY_TABLE_MISSING",
+                Status = DrawingBomCheckStatus.NG,
+                HasDrawingLocation = partialTable != null && partialTable.HasPosition,
+                DrawingX = partialTable != null ? partialTable.X : 0.0,
+                DrawingY = partialTable != null ? partialTable.Y : 0.0,
+                DrawingViewName = partialTable != null ? (partialTable.ViewName ?? "") : "",
+                Message = sb.ToString()
+            };
+        }
+
+        internal static DrawingBomFieldResult CreateOutsideSheetSummaryTableField(
+            string expectedGoban,
+            double tableX,
+            double tableY,
+            double sheetWidthMeters,
+            double sheetHeightMeters,
+            string viewName)
+        {
+            string posDetail = "X=" + (tableX * 1000.0).ToString("F1", CultureInfo.InvariantCulture) +
+                "mm, Y=" + (tableY * 1000.0).ToString("F1", CultureInfo.InvariantCulture) + "mm";
+            if (sheetWidthMeters > 0.0 && sheetHeightMeters > 0.0)
+            {
+                posDetail += "; khung " + (sheetWidthMeters * 1000.0).ToString("F0", CultureInfo.InvariantCulture) +
+                    "×" + (sheetHeightMeters * 1000.0).ToString("F0", CultureInfo.InvariantCulture) + "mm";
+            }
+
+            return new DrawingBomFieldResult
+            {
+                FieldName = "ASM:合番表",
+                BomValue = !string.IsNullOrWhiteSpace(expectedGoban) ? expectedGoban.Trim() : "(Trong khung bản vẽ)",
+                DrawingValue = "(Nằm ngoài khung bản vẽ)",
+                Source = "ASSEMBLY_TABLE_OUTSIDE_SHEET",
+                Status = DrawingBomCheckStatus.NG,
+                HasDrawingLocation = true,
+                DrawingX = tableX,
+                DrawingY = tableY,
+                DrawingViewName = viewName ?? "",
+                Message = "Bảng 合番 / 重量 / 数量 đang nằm ngoài khung khổ giấy (" + posDetail +
+                    "). Hãy kéo bảng vào trong khung bản vẽ, lưu lại và chạy CHECK DRAWING lại."
+            };
+        }
+
+        internal sealed class UnitAssemblyRecord
+        {
+            public int BomRowIndex { get; set; } = -1;
+            public DataGridViewRow BomRow { get; set; }
+            public string BomItemNumber { get; set; } = "";
+            public string PartNumber { get; set; } = "";
+            public string ComponentName { get; set; } = "";
+            public string AssemblyPath { get; set; } = "";
+            public string DrawingPath { get; set; } = "";
+            public string ConfigurationName { get; set; } = "";
+            public string Goban { get; set; } = "";
+            public string GobanNormalized { get; set; } = "";
+            public string Weight { get; set; } = "";
+            public string BomQuantity { get; set; } = "";
+            public string PropertyQuantity { get; set; } = "";
+            public string ComponentSignature { get; set; } = "";
+            public bool HasComponentSignature { get; set; }
+            public List<SharedUnitPartCount> ChildPartCounts { get; } = new List<SharedUnitPartCount>();
+            public ModelPropertyLinkAudit WeightLinkAudit { get; set; }
+        }
+
+        internal sealed class UnitAssemblyIndex
+        {
+            private readonly List<UnitAssemblyRecord> records = new List<UnitAssemblyRecord>();
+            private readonly Dictionary<int, UnitAssemblyRecord> byRowIndex = new Dictionary<int, UnitAssemblyRecord>();
+            private readonly Dictionary<string, UnitAssemblyRecord> byAssemblyPath = new Dictionary<string, UnitAssemblyRecord>(StringComparer.OrdinalIgnoreCase);
+            private readonly Dictionary<string, List<UnitAssemblyRecord>> byGoban = new Dictionary<string, List<UnitAssemblyRecord>>(StringComparer.OrdinalIgnoreCase);
+            private readonly Dictionary<string, List<UnitAssemblyRecord>> byComponentSignature = new Dictionary<string, List<UnitAssemblyRecord>>(StringComparer.OrdinalIgnoreCase);
+
+            public IReadOnlyList<UnitAssemblyRecord> Records => records;
+
+            public void Add(UnitAssemblyRecord record)
+            {
+                if (record == null)
+                    return;
+
+                record.GobanNormalized = NormalizeGobanToken(record.Goban);
+                records.Add(record);
+
+                if (record.BomRowIndex >= 0 && !byRowIndex.ContainsKey(record.BomRowIndex))
+                    byRowIndex[record.BomRowIndex] = record;
+
+                string normPath = SafeNormalizeFullPath(record.AssemblyPath);
+                if (!string.IsNullOrWhiteSpace(normPath) && !byAssemblyPath.ContainsKey(normPath))
+                    byAssemblyPath[normPath] = record;
+
+                if (!string.IsNullOrWhiteSpace(record.GobanNormalized))
+                {
+                    List<UnitAssemblyRecord> list;
+                    if (!byGoban.TryGetValue(record.GobanNormalized, out list))
+                    {
+                        list = new List<UnitAssemblyRecord>();
+                        byGoban[record.GobanNormalized] = list;
+                    }
+                    list.Add(record);
+                }
+
+                if (record.HasComponentSignature && !string.IsNullOrWhiteSpace(record.ComponentSignature))
+                {
+                    List<UnitAssemblyRecord> sigList;
+                    if (!byComponentSignature.TryGetValue(record.ComponentSignature, out sigList))
+                    {
+                        sigList = new List<UnitAssemblyRecord>();
+                        byComponentSignature[record.ComponentSignature] = sigList;
+                    }
+                    sigList.Add(record);
+                }
+            }
+
+            public UnitAssemblyRecord FindByRowIndex(int rowIndex)
+            {
+                UnitAssemblyRecord rec;
+                return rowIndex >= 0 && byRowIndex.TryGetValue(rowIndex, out rec) ? rec : null;
+            }
+
+            public UnitAssemblyRecord FindByAssemblyPath(string assemblyPath)
+            {
+                string norm = SafeNormalizeFullPath(assemblyPath);
+                UnitAssemblyRecord rec;
+                return !string.IsNullOrWhiteSpace(norm) && byAssemblyPath.TryGetValue(norm, out rec) ? rec : null;
+            }
+
+            public List<UnitAssemblyRecord> FindByGoban(string goban)
+            {
+                string norm = NormalizeGobanToken(goban);
+                List<UnitAssemblyRecord> list;
+                if (string.IsNullOrWhiteSpace(norm) || !byGoban.TryGetValue(norm, out list))
+                    return new List<UnitAssemblyRecord>();
+                return new List<UnitAssemblyRecord>(list);
+            }
+
+            public List<UnitAssemblyRecord> FindSharedComponentSiblings(UnitAssemblyRecord record)
+            {
+                var result = new List<UnitAssemblyRecord>();
+                if (record == null || !record.HasComponentSignature || string.IsNullOrWhiteSpace(record.ComponentSignature))
+                    return result;
+
+                List<UnitAssemblyRecord> group;
+                if (!byComponentSignature.TryGetValue(record.ComponentSignature, out group))
+                    return result;
+
+                foreach (UnitAssemblyRecord candidate in group)
+                {
+                    if (candidate == null || ReferenceEquals(candidate, record))
+                        continue;
+
+                    if (candidate.BomRowIndex >= 0 && record.BomRowIndex >= 0 &&
+                        candidate.BomRowIndex == record.BomRowIndex)
+                    {
+                        continue;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(candidate.AssemblyPath) &&
+                        !string.IsNullOrWhiteSpace(record.AssemblyPath) &&
+                        PathsEqualSafe(candidate.AssemblyPath, record.AssemblyPath))
+                    {
+                        continue;
+                    }
+
+                    result.Add(candidate);
+                }
+
+                return result;
+            }
+        }
+
+        private sealed class AssemblySummaryRowInfo
+        {
+            public int RowIndex { get; set; } = -1;
+            public TableCellDiagnosticInfo GobanCell { get; set; }
+            public TableCellDiagnosticInfo WeightCell { get; set; }
+            public TableCellDiagnosticInfo QuantityCell { get; set; }
+            public string GobanDisplayed { get; set; } = "";
+            public string WeightDisplayed { get; set; } = "";
+            public string QuantityDisplayed { get; set; } = "";
+            public bool GobanIsLinked { get; set; }
+            public bool WeightIsLinked { get; set; }
+            public bool QuantityIsLinked { get; set; }
+            public bool IsPrimaryRow { get; set; }
+        }
+
+        internal sealed class UnitDrawingCoverageEntry
+        {
+            public string Goban { get; set; } = "";
+            public string GobanNormalized { get; set; } = "";
+            public string SourceDrawingPath { get; set; } = "";
+            public string BaseAssemblyName { get; set; } = "";
+            public string BaseAssemblyPath { get; set; } = "";
+            public string BaseGoban { get; set; } = "";
+            public bool IsPrimaryOnDrawing { get; set; }
+            public bool SharedComponentVerified { get; set; }
+            public bool SharedComponentMismatch { get; set; }
+            public List<DrawingBomFieldResult> RowFields { get; } = new List<DrawingBomFieldResult>();
+            public List<string> SourceFieldNames { get; } = new List<string>();
+        }
+
+        private sealed class PendingSharedUnitSlot
+        {
+            public int ResultIndex { get; set; }
+            public DataGridViewRow BomRow { get; set; }
+            public string ResolvedPartPath { get; set; } = "";
+            public string FileName { get; set; } = "";
+        }
+
+        private static string SafeNormalizeFullPath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+                return "";
+            try { return Path.GetFullPath(path.Trim()); }
+            catch { return path.Trim(); }
+        }
+
+        internal static string BuildCanonicalComponentSignature(
+            IEnumerable<Tuple<string, string>> childPathAndConfigPairs)
+        {
+            if (childPathAndConfigPairs == null)
+                return "";
+
+            var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (Tuple<string, string> pair in childPathAndConfigPairs)
+            {
+                if (pair == null || string.IsNullOrWhiteSpace(pair.Item1))
+                    continue;
+
+                string pathOrName = pair.Item1.Trim();
+                string keyName;
+                try
+                {
+                    keyName = Path.GetFileName(pathOrName).ToLowerInvariant();
+                    if (string.IsNullOrWhiteSpace(keyName))
+                        keyName = pathOrName.ToLowerInvariant();
+                }
+                catch
+                {
+                    keyName = pathOrName.ToLowerInvariant();
+                }
+
+                string cfg = NormalizeText(pair.Item2 ?? "").ToLowerInvariant();
+                string key = keyName + "|" + cfg;
+                int prev;
+                counts[key] = counts.TryGetValue(key, out prev) ? prev + 1 : 1;
+            }
+
+            if (counts.Count == 0)
+                return "";
+
+            var sorted = counts.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase)
+                .Select(k => k + "=" + counts[k].ToString(CultureInfo.InvariantCulture));
+            return string.Join(";", sorted);
+        }
+
+        private static string ReadLiveAssemblyComponentSignature(
+            ModelDoc2 assemblyModel,
+            Component2 bomComponent,
+            out bool hasSignature)
+        {
+            List<SharedUnitPartCount> unused;
+            return ReadLiveAssemblyComponentSignature(assemblyModel, bomComponent, "", out hasSignature, out unused);
+        }
+
+        private static string ReadLiveAssemblyComponentSignature(
+            ModelDoc2 assemblyModel,
+            Component2 bomComponent,
+            string configurationName,
+            out bool hasSignature,
+            out List<SharedUnitPartCount> partCounts)
+        {
+            hasSignature = false;
+            partCounts = new List<SharedUnitPartCount>();
+            var pairs = new List<Tuple<string, string>>();
+            bool internalIdMismatch = false;
+
+            try
+            {
+                Component2 rootComp = null;
+                if (assemblyModel != null)
+                {
+                    Configuration cfg = null;
+                    try
+                    {
+                        cfg = !string.IsNullOrWhiteSpace(configurationName)
+                            ? assemblyModel.GetConfigurationByName(configurationName) as Configuration
+                            : null;
+                    }
+                    catch { }
+                    if (cfg == null)
+                    {
+                        try { cfg = assemblyModel.ConfigurationManager?.ActiveConfiguration; } catch { }
+                    }
+                    if (cfg != null)
+                    {
+                        try { rootComp = cfg.GetRootComponent3(true) as Component2; } catch { }
+                    }
+                }
+
+                if (rootComp != null)
+                {
+                    CollectLeafPartsRecursive(rootComp, pairs, ref internalIdMismatch);
+                }
+
+                if (internalIdMismatch)
+                {
+                    pairs.Clear();
+                }
+                else if (pairs.Count == 0)
+                {
+                    object[] children = null;
+                    AssemblyDoc asmDoc = assemblyModel as AssemblyDoc;
+                    if (asmDoc != null)
+                    {
+                        try { children = asmDoc.GetComponents(true) as object[]; }
+                        catch { }
+                    }
+
+                    if ((children == null || children.Length == 0) && bomComponent != null)
+                    {
+                        try { children = bomComponent.GetChildren() as object[]; }
+                        catch { }
+                    }
+
+                    if (children != null)
+                    {
+                        foreach (object obj in children)
+                        {
+                            Component2 child = obj as Component2;
+                            if (child == null)
+                                continue;
+
+                            bool suppressed = false;
+                            bool envelope = false;
+                            try { suppressed = child.IsSuppressed(); } catch { }
+                            try { envelope = child.IsEnvelope(); } catch { }
+                            if (suppressed || envelope)
+                                continue;
+
+                            string childPath = "";
+                            string childCfg = "";
+                            try { childPath = child.GetPathName() ?? ""; } catch { }
+                            try { childCfg = child.ReferencedConfiguration ?? ""; } catch { }
+
+                            if (string.IsNullOrWhiteSpace(childPath))
+                            {
+                                try { childPath = child.Name2 ?? ""; } catch { }
+                            }
+
+                            if (!string.IsNullOrWhiteSpace(childPath) &&
+                                !IsAssemblyModelPath(childPath) &&
+                                Has3DBodyIfResolved(child))
+                            {
+                                pairs.Add(Tuple.Create(childPath, childCfg));
+                            }
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                LogDebug("[UNIT COMP SIG ERROR] " + ex.Message);
+            }
+
+            if (internalIdMismatch)
+                return "";
+
+            partCounts = SharedUnitDrawingMerger.BuildPartCountSummary(pairs);
+            string signature = BuildCanonicalComponentSignature(pairs);
+            hasSignature = !string.IsNullOrWhiteSpace(signature);
+            return signature;
+        }
+
+        private static void CollectLeafPartsRecursive(
+            Component2 parent,
+            List<Tuple<string, string>> pairs,
+            ref bool internalIdMismatch)
+        {
+            if (parent == null || internalIdMismatch)
+                return;
+
+            object[] children = null;
+            try { children = parent.GetChildren() as object[]; } catch { }
+            if (children == null || children.Length == 0)
+                return;
+
+            foreach (object obj in children)
+            {
+                Component2 child = obj as Component2;
+                if (child == null)
+                    continue;
+
+                int supState = -1;
+                try { supState = child.GetSuppression2(); } catch { }
+                if (supState == (int)swComponentSuppressionState_e.swComponentInternalIdMismatch)
+                {
+                    internalIdMismatch = true;
+                    return;
+                }
+                if (supState == (int)swComponentSuppressionState_e.swComponentSuppressed)
+                    continue;
+
+                bool suppressed = false;
+                bool envelope = false;
+                try { suppressed = child.IsSuppressed(); } catch { }
+                try { envelope = child.IsEnvelope(); } catch { }
+                if (suppressed || envelope)
+                    continue;
+
+                string childPath = "";
+                string childCfg = "";
+                try { childPath = child.GetPathName() ?? ""; } catch { }
+                try { childCfg = child.ReferencedConfiguration ?? ""; } catch { }
+                if (string.IsNullOrWhiteSpace(childPath))
+                {
+                    try { childPath = child.Name2 ?? ""; } catch { }
+                }
+                if (string.IsNullOrWhiteSpace(childPath))
+                    continue;
+
+                if (IsAssemblyModelPath(childPath))
+                {
+                    CollectLeafPartsRecursive(child, pairs, ref internalIdMismatch);
+                    if (internalIdMismatch) return;
+                }
+                else if (Has3DBodyIfResolved(child))
+                {
+                    pairs.Add(Tuple.Create(childPath, childCfg));
+                }
+            }
+        }
+
+        private static bool Has3DBodyIfResolved(Component2 component)
+        {
+            if (component == null)
+                return false;
+
+            int supState = -1;
+            try { supState = component.GetSuppression2(); } catch { }
+            if (supState != (int)swComponentSuppressionState_e.swComponentResolved &&
+                supState != (int)swComponentSuppressionState_e.swComponentFullyResolved)
+            {
+                // Lightweight components cannot report 3D bodies without resolving; keep fail-safe
+                return true;
+            }
+
+            try
+            {
+                object info;
+                object solidBodies = component.GetBodies3((int)swBodyType_e.swSolidBody, out info);
+                if (solidBodies is Array solidArr && solidArr.Length > 0)
+                    return true;
+
+                object sheetBodies = component.GetBodies3((int)swBodyType_e.swSheetBody, out info);
+                if (sheetBodies is Array sheetArr && sheetArr.Length > 0)
+                    return true;
+
+                return false;
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
+        private UnitAssemblyIndex BuildUnitAssemblyIndex(List<string> searchDirectories)
+        {
+            var index = new UnitAssemblyIndex();
+            if (bomGrid == null || bomGrid.Rows == null || bomGrid.Rows.Count == 0)
+                return index;
+
+            foreach (DataGridViewRow row in bomGrid.Rows)
+            {
+                if (row == null || row.IsNewRow)
+                    continue;
+
+                string fileName = GetCellText(row, 5);
+                Component2 firstComp = null;
+                ModelDoc2 liveModel = null;
+                string compCfg = "";
+                string resolvedAsmPath = "";
+
+                object tag = row.Tag;
+                if (tag is object[] comps && comps.Length > 0)
+                {
+                    foreach (object obj in comps)
+                    {
+                        Component2 c = obj as Component2;
+                        if (c == null) continue;
+                        firstComp = c;
+                        try { resolvedAsmPath = c.GetPathName() ?? ""; } catch { }
+                        try { liveModel = c.GetModelDoc2() as ModelDoc2; } catch { }
+                        try { compCfg = c.ReferencedConfiguration ?? ""; } catch { }
+                        if (liveModel != null || !string.IsNullOrWhiteSpace(resolvedAsmPath))
+                            break;
+                    }
+                }
+
+                string drawingPath = ResolveDrawingPath(row, searchDirectories, out string pathFromResolver);
+                if (string.IsNullOrWhiteSpace(resolvedAsmPath))
+                    resolvedAsmPath = pathFromResolver;
+
+                bool isUnitRow =
+                    IsAssemblyDocument(liveModel) ||
+                    IsAssemblyModelPath(resolvedAsmPath) ||
+                    IsAssemblyModelPath(fileName);
+
+                if (!isUnitRow)
+                    continue;
+
+                bool openedTemporarily = false;
+                try
+                {
+                    if (liveModel == null && swApp != null && !string.IsNullOrWhiteSpace(resolvedAsmPath))
+                    {
+                        liveModel = swApp.GetOpenDocumentByName(resolvedAsmPath) as ModelDoc2;
+                    }
+
+                    if (liveModel == null && !string.IsNullOrWhiteSpace(resolvedAsmPath) && File.Exists(resolvedAsmPath))
+                    {
+                        liveModel = OpenAssemblyDocumentSilentReadOnly(resolvedAsmPath, out openedTemporarily);
+                    }
+
+                    if (string.IsNullOrWhiteSpace(compCfg) && liveModel != null)
+                        compCfg = GetSafeActiveConfigurationName(liveModel);
+
+                    string goban = liveModel != null
+                        ? GetModelCustomProperty(liveModel, compCfg, "合番")
+                        : "";
+                    string weight = liveModel != null
+                        ? GetModelCustomProperty(liveModel, compCfg, "重量")
+                        : "";
+                    string propQty = liveModel != null
+                        ? GetModelCustomProperty(liveModel, compCfg, "数量")
+                        : "";
+                    if (string.IsNullOrWhiteSpace(propQty) && liveModel != null)
+                        propQty = GetModelCustomProperty(liveModel, compCfg, "Qty");
+                    ModelPropertyLinkAudit weightAudit = liveModel != null
+                        ? ReadModelPropertyLinkAudit(liveModel, compCfg, "重量")
+                        : null;
+
+                    bool hasSig;
+                    List<SharedUnitPartCount> partCounts;
+                    string sig = ReadLiveAssemblyComponentSignature(liveModel, firstComp, compCfg, out hasSig, out partCounts);
+
+                    string compName = Path.GetFileNameWithoutExtension(
+                        !string.IsNullOrWhiteSpace(resolvedAsmPath) ? resolvedAsmPath : fileName);
+
+                    var rec = new UnitAssemblyRecord
+                    {
+                        BomRowIndex = row.Index,
+                        BomRow = row,
+                        BomItemNumber = GetBomNumberValues(row)?.ItemNumber ?? "",
+                        PartNumber = GetCellText(row, 1),
+                        ComponentName = compName ?? "",
+                        AssemblyPath = resolvedAsmPath ?? "",
+                        DrawingPath = (!string.IsNullOrWhiteSpace(drawingPath) && File.Exists(drawingPath)) ? drawingPath : "",
+                        ConfigurationName = compCfg ?? "",
+                        Goban = (goban ?? "").Trim(),
+                        Weight = (weight ?? "").Trim(),
+                        BomQuantity = GetBomQuantityFromRow(row),
+                        PropertyQuantity = (propQty ?? "").Trim(),
+                        ComponentSignature = sig,
+                        HasComponentSignature = hasSig,
+                        WeightLinkAudit = weightAudit
+                    };
+                    if (partCounts != null)
+                        rec.ChildPartCounts.AddRange(partCounts);
+
+                    index.Add(rec);
+
+                    LogDebug(
+                        $"[UNIT INDEX] row={rec.BomRowIndex} item=\"{rec.BomItemNumber}\" " +
+                        $"asm=\"{rec.ComponentName}\" goban=\"{rec.Goban}\" weight=\"{rec.Weight}\" " +
+                        $"bomQty=\"{rec.BomQuantity}\" hasDrw={!string.IsNullOrWhiteSpace(rec.DrawingPath)} " +
+                        $"hasSig={rec.HasComponentSignature}");
+                }
+                catch (Exception ex)
+                {
+                    LogDebug($"[UNIT INDEX WARN] row={row.Index} file=\"{fileName}\" error=\"{ex.Message}\"");
+                }
+                finally
+                {
+                    if (openedTemporarily && liveModel != null)
+                    {
+                        string closeTitle = "";
+                        try { closeTitle = liveModel.GetTitle(); } catch { }
+                        SafeCloseDocument(closeTitle);
+                    }
+                }
+            }
+
+            return index;
+        }
+
+        private UnitAssemblyRecord ResolveOrCreatePrimaryUnitRecord(
+            UnitAssemblyIndex unitIndex,
+            DrawingCheckItemResult itemResult,
+            ModelDoc2 assemblyModel,
+            string configurationName,
+            string bomQuantity)
+        {
+            string asmPath = itemResult?.PartPath ?? "";
+            if (string.IsNullOrWhiteSpace(asmPath) && assemblyModel != null)
+            {
+                try { asmPath = assemblyModel.GetPathName() ?? ""; } catch { }
+            }
+
+            UnitAssemblyRecord rec = null;
+            if (unitIndex != null)
+            {
+                if (itemResult != null && itemResult.BomRowIndex >= 0)
+                    rec = unitIndex.FindByRowIndex(itemResult.BomRowIndex);
+                if (rec == null && !string.IsNullOrWhiteSpace(asmPath))
+                    rec = unitIndex.FindByAssemblyPath(asmPath);
+            }
+
+            if (rec != null)
+            {
+                if (string.IsNullOrWhiteSpace(rec.Goban))
+                    rec.Goban = GetModelCustomProperty(assemblyModel, configurationName, "合番");
+                if (string.IsNullOrWhiteSpace(rec.Weight))
+                    rec.Weight = GetModelCustomProperty(assemblyModel, configurationName, "重量");
+                if (string.IsNullOrWhiteSpace(rec.BomQuantity))
+                    rec.BomQuantity = (bomQuantity ?? "").Trim();
+                if (rec.WeightLinkAudit == null && assemblyModel != null)
+                    rec.WeightLinkAudit = ReadModelPropertyLinkAudit(assemblyModel, configurationName, "重量");
+                if (!rec.HasComponentSignature && assemblyModel != null)
+                {
+                    bool hasSig;
+                    string sig = ReadLiveAssemblyComponentSignature(assemblyModel, null, out hasSig);
+                    rec.ComponentSignature = sig;
+                    rec.HasComponentSignature = hasSig;
+                }
+                rec.GobanNormalized = NormalizeGobanToken(rec.Goban);
+                return rec;
+            }
+
+            bool createdHasSig = false;
+            string createdSig = assemblyModel != null
+                ? ReadLiveAssemblyComponentSignature(assemblyModel, null, out createdHasSig)
+                : "";
+
+            var created = new UnitAssemblyRecord
+            {
+                BomRowIndex = itemResult != null ? itemResult.BomRowIndex : -1,
+                BomItemNumber = itemResult?.BomItemNumber ?? "",
+                PartNumber = itemResult?.PartNumber ?? "",
+                ComponentName = !string.IsNullOrWhiteSpace(itemResult?.Component)
+                    ? itemResult.Component
+                    : Path.GetFileNameWithoutExtension(asmPath ?? ""),
+                AssemblyPath = asmPath ?? "",
+                DrawingPath = itemResult?.DrawingPath ?? "",
+                ConfigurationName = configurationName ?? "",
+                Goban = GetModelCustomProperty(assemblyModel, configurationName, "合番"),
+                Weight = GetModelCustomProperty(assemblyModel, configurationName, "重量"),
+                BomQuantity = (bomQuantity ?? "").Trim(),
+                ComponentSignature = createdSig,
+                HasComponentSignature = createdHasSig,
+                WeightLinkAudit = ReadModelPropertyLinkAudit(assemblyModel, configurationName, "重量")
+            };
+            created.GobanNormalized = NormalizeGobanToken(created.Goban);
+            return created;
+        }
+
+        private static List<AssemblySummaryRowInfo> ExtractAssemblySummaryRows(
+            TableDiagnosticInfo table,
+            int headerRow,
+            string primaryGoban)
+        {
+            bool dummy;
+            return ExtractAssemblySummaryRows(table, headerRow, primaryGoban, out dummy);
+        }
+
+        private static List<AssemblySummaryRowInfo> ExtractAssemblySummaryRows(
+            TableDiagnosticInfo table,
+            int headerRow,
+            string primaryGoban,
+            out bool hasInternalBlankRow)
+        {
+            hasInternalBlankRow = false;
+            var rows = new List<AssemblySummaryRowInfo>();
+            if (table == null || headerRow < 0)
+                return rows;
+
+            int gobanCol = FindTableHeaderColumn(table, "合番", headerRow);
+            int weightCol = FindTableHeaderColumn(table, "重量", headerRow);
+            int qtyCol = FindTableHeaderColumn(table, "数量", headerRow);
+
+            if (gobanCol < 0 && qtyCol < 0 && weightCol < 0)
+                return rows;
+
+            bool sawBlankAfterData = false;
+
+            for (int r = headerRow + 1; r < table.RowCount; r++)
+            {
+                TableCellDiagnosticInfo gobanCell = gobanCol >= 0 ? FindTableCell(table, r, gobanCol) : null;
+                TableCellDiagnosticInfo weightCell = weightCol >= 0 ? FindTableCell(table, r, weightCol) : null;
+                TableCellDiagnosticInfo qtyCell = qtyCol >= 0 ? FindTableCell(table, r, qtyCol) : null;
+
+                string gobanText = CleanTableCellText(gobanCell?.DisplayedText ?? "");
+                string weightText = CleanTableCellText(weightCell?.DisplayedText ?? "");
+                string qtyText = CleanTableCellText(qtyCell?.DisplayedText ?? "");
+
+                string gobanRaw = gobanCell?.RawText ?? "";
+                string weightRaw = weightCell?.RawText ?? "";
+                string qtyRaw = qtyCell?.RawText ?? "";
+
+                bool allBlank =
+                    string.IsNullOrWhiteSpace(gobanText) &&
+                    string.IsNullOrWhiteSpace(weightText) &&
+                    string.IsNullOrWhiteSpace(qtyText) &&
+                    string.IsNullOrWhiteSpace(gobanRaw) &&
+                    string.IsNullOrWhiteSpace(weightRaw) &&
+                    string.IsNullOrWhiteSpace(qtyRaw);
+
+                if (allBlank)
+                {
+                    if (rows.Count > 0)
+                        sawBlankAfterData = true;
+                    continue;
+                }
+
+                if (sawBlankAfterData)
+                    hasInternalBlankRow = true;
+
+                if (!string.IsNullOrWhiteSpace(gobanText) && HeaderMatchesLogicalName(gobanText, "合番"))
+                    continue;
+
+                rows.Add(new AssemblySummaryRowInfo
+                {
+                    RowIndex = r,
+                    GobanCell = gobanCell,
+                    WeightCell = weightCell,
+                    QuantityCell = qtyCell,
+                    GobanDisplayed = gobanText,
+                    WeightDisplayed = weightText,
+                    QuantityDisplayed = qtyText,
+                    GobanIsLinked = ContainsTablePropertyExpression(gobanRaw),
+                    WeightIsLinked = ContainsTablePropertyExpression(weightRaw),
+                    QuantityIsLinked = ContainsTablePropertyExpression(qtyRaw)
+                });
+            }
+
+            if (rows.Count > 0)
+            {
+                string normPrimary = NormalizeGobanToken(primaryGoban);
+                int primaryIndex = -1;
+                if (!string.IsNullOrWhiteSpace(normPrimary))
+                {
+                    for (int i = 0; i < rows.Count; i++)
+                    {
+                        if (string.Equals(
+                                NormalizeGobanToken(rows[i].GobanDisplayed),
+                                normPrimary,
+                                StringComparison.OrdinalIgnoreCase))
+                        {
+                            primaryIndex = i;
+                            break;
+                        }
+                    }
+                }
+                if (primaryIndex < 0)
+                {
+                    for (int i = 0; i < rows.Count; i++)
+                    {
+                        if (rows[i].GobanIsLinked)
+                        {
+                            primaryIndex = i;
+                            break;
+                        }
+                    }
+                }
+                if (primaryIndex < 0)
+                    primaryIndex = 0;
+
+                rows[primaryIndex].IsPrimaryRow = true;
+            }
+
+            return rows;
+        }
+
+        private static void CheckPrimaryRowPropertyLinkAudit(
+            DrawingCheckItemResult itemResult,
+            List<AssemblySummaryRowInfo> rows,
+            TableDiagnosticInfo summaryTable)
+        {
+            if (itemResult == null || rows == null || rows.Count == 0 || summaryTable == null)
+                return;
+
+            AssemblySummaryRowInfo primaryRow = rows.FirstOrDefault(r => r != null && r.IsPrimaryRow);
+            if (primaryRow == null)
+                return;
+
+            var unlinkedCols = new List<string>();
+            if (primaryRow.GobanCell != null && primaryRow.GobanCell.RawTextReadSucceeded &&
+                !ContainsTablePropertyExpression(primaryRow.GobanCell.RawText))
+            {
+                unlinkedCols.Add("合番");
+            }
+            if (primaryRow.WeightCell != null && primaryRow.WeightCell.RawTextReadSucceeded &&
+                !ContainsTablePropertyExpression(primaryRow.WeightCell.RawText))
+            {
+                unlinkedCols.Add("重量");
+            }
+            if (primaryRow.QuantityCell != null && primaryRow.QuantityCell.RawTextReadSucceeded &&
+                !ContainsTablePropertyExpression(primaryRow.QuantityCell.RawText))
+            {
+                unlinkedCols.Add("数量");
+            }
+
+            if (unlinkedCols.Count > 0)
+            {
+                itemResult.Fields.Add(new DrawingBomFieldResult
+                {
+                    FieldName = "ASM:合番表・リンク",
+                    BomValue = "$PRPSHEET (dòng gốc)",
+                    DrawingValue = $"Nhập tay / mất link: {string.Join(", ", unlinkedCols)}",
+                    Source = "ASSEMBLY_TABLE_PROPERTY_LINK",
+                    Status = DrawingBomCheckStatus.Warning,
+                    HasDrawingLocation = summaryTable.HasPosition,
+                    DrawingX = summaryTable.X,
+                    DrawingY = summaryTable.Y,
+                    DrawingViewName = summaryTable.ViewName ?? "",
+                    Message =
+                        $"Dòng gốc trên bảng 合番 (dòng {primaryRow.RowIndex + 1}) có cột nhập tay / mất liên kết $PRPSHEET: {string.Join(", ", unlinkedCols)}. Dòng gốc nên dùng $PRPSHEET để tự cập nhật theo Assembly."
+                });
+            }
+        }
+
+        private static int EvaluateAssemblySummaryTableCore(
+            DrawingCheckItemResult itemResult,
+            DrawingDisplayedData drawingData,
+            TableDiagnosticInfo summaryTable,
+            UnitAssemblyRecord primaryRecord,
+            UnitAssemblyIndex unitIndex,
+            HashSet<string> checkedLogicalNames,
+            Dictionary<string, List<UnitDrawingCoverageEntry>> coverageByGoban,
+            List<UnitDrawingCoverageEntry> registeredCoverages = null)
+        {
+            if (itemResult == null || drawingData == null || summaryTable == null || primaryRecord == null)
                 return 0;
 
-            int added = 0;
+            if (string.IsNullOrWhiteSpace(itemResult.Goban) && !string.IsNullOrWhiteSpace(primaryRecord.Goban))
+                itemResult.Goban = primaryRecord.Goban;
 
-            added += AddAssemblySummaryTableField(
-                itemResult,
-                drawingData,
-                summaryTable,
-                assemblyModel,
-                configurationName,
-                checkedLogicalNames,
-                bomQuantity,
-                "合番");
+            int headerRow = FindAssemblySummaryHeaderRow(summaryTable);
+            if (headerRow < 0)
+                return 0;
 
-            added += AddAssemblySummaryTableField(
-                itemResult,
-                drawingData,
-                summaryTable,
-                assemblyModel,
-                configurationName,
-                checkedLogicalNames,
-                bomQuantity,
-                "重量");
+            bool hasInternalBlankRow;
+            List<AssemblySummaryRowInfo> rows =
+                ExtractAssemblySummaryRows(summaryTable, headerRow, primaryRecord.Goban, out hasInternalBlankRow);
 
-            added += AddAssemblySummaryTableField(
-                itemResult,
-                drawingData,
-                summaryTable,
-                assemblyModel,
-                configurationName,
-                checkedLogicalNames,
-                bomQuantity,
-                "数量");
+            int addedStructural = 0;
+            if (hasInternalBlankRow)
+            {
+                itemResult.Fields.Add(new DrawingBomFieldResult
+                {
+                    FieldName = "ASM:合番表・空行",
+                    BomValue = "Không có dòng trống xen giữa",
+                    DrawingValue = "(Có dòng trống trong bảng)",
+                    Source = "ASSEMBLY_TABLE_PROPERTY",
+                    Status = DrawingBomCheckStatus.Warning,
+                    HasDrawingLocation = summaryTable.HasPosition,
+                    DrawingX = summaryTable.X,
+                    DrawingY = summaryTable.Y,
+                    DrawingViewName = summaryTable.ViewName ?? "",
+                    Message = "Bảng 合番 / 重量 / 数量 có dòng trống xen giữa các dòng dữ liệu. Nên xóa dòng trống thừa để tránh lỗi đọc/hiển thị."
+                });
+                addedStructural++;
+            }
+
+            if (rows.Count == 0)
+            {
+                itemResult.Fields.Add(new DrawingBomFieldResult
+                {
+                    FieldName = summaryTable.IsOutsideSheet ? "ASM:合番表・内容" : "ASM:合番表",
+                    BomValue = !string.IsNullOrWhiteSpace(primaryRecord.Goban) ? primaryRecord.Goban : "(Có dòng dữ liệu UNIT)",
+                    DrawingValue = "(Bảng rỗng - chưa có dữ liệu)",
+                    Source = "ASSEMBLY_TABLE_EMPTY",
+                    Status = DrawingBomCheckStatus.NG,
+                    HasDrawingLocation = summaryTable.HasPosition,
+                    DrawingX = summaryTable.X,
+                    DrawingY = summaryTable.Y,
+                    DrawingViewName = summaryTable.ViewName ?? "",
+                    Message = summaryTable.IsOutsideSheet
+                        ? "Bảng 合番 / 重量 / 数量 ngoài khung cũng chưa có dòng dữ liệu nào."
+                        : "Bảng 合番 / 重量 / 数量 trên Drawing chỉ có dòng tiêu đề, chưa có dòng dữ liệu nào."
+                });
+                return addedStructural + 1;
+            }
+
+            CheckPrimaryRowPropertyLinkAudit(itemResult, rows, summaryTable);
+
+            // Single-row UNIT summary table: preserve exact legacy field names
+            // ("ASM:合番", "ASM:重量", "ASM:数量") for 100% backward compatibility.
+            if (rows.Count == 1)
+            {
+                AssemblySummaryRowInfo singleRow = rows[0];
+                int addedSingle = addedStructural;
+
+                var singleCov = new UnitDrawingCoverageEntry
+                {
+                    Goban = !string.IsNullOrWhiteSpace(singleRow.GobanDisplayed) ? singleRow.GobanDisplayed : primaryRecord.Goban,
+                    GobanNormalized = NormalizeGobanToken(!string.IsNullOrWhiteSpace(singleRow.GobanDisplayed) ? singleRow.GobanDisplayed : primaryRecord.Goban),
+                    SourceDrawingPath = itemResult.DrawingPath ?? "",
+                    BaseAssemblyName = primaryRecord.ComponentName ?? "",
+                    BaseAssemblyPath = primaryRecord.AssemblyPath ?? "",
+                    BaseGoban = primaryRecord.Goban ?? "",
+                    IsPrimaryOnDrawing = true,
+                    SharedComponentVerified = true
+                };
+
+                addedSingle += EmitUnitSummaryRowFields(
+                    itemResult,
+                    drawingData,
+                    summaryTable,
+                    headerRow,
+                    singleRow,
+                    primaryRecord,
+                    primaryRecord,
+                    useRowSuffix: false,
+                    rowTag: "",
+                    checkedLogicalNames: checkedLogicalNames,
+                    coverageOut: singleCov,
+                    isDuplicateGoban: false,
+                    sharedComponentCheckOk: true,
+                    sharedComponentUnverified: false);
+
+                if (primaryRecord.WeightLinkAudit != null)
+                {
+                    ApplyAssemblyMassLinkAuditFromAudit(itemResult, primaryRecord.WeightLinkAudit, "ASM:重量");
+                }
+
+                RegisterUnitDrawingCoverage(coverageByGoban, singleCov, registeredCoverages);
+                return addedSingle;
+            }
+
+            // Multi-row UNIT summary table (shared UNIT drawing / 共通図, e.g., K1 + K3).
+            int added = addedStructural;
+            checkedLogicalNames?.Add("合番");
+            checkedLogicalNames?.Add("重量");
+            checkedLogicalNames?.Add("数量");
+
+            var drawingGobans = new List<string>();
+            var expectedGobans = new List<string>();
+            var overviewIssues = new List<string>();
+            var seenRowGobans = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            // Insert overview field placeholder first so it appears above individual [K1], [K3] rows.
+            var overviewField = new DrawingBomFieldResult
+            {
+                FieldName = "ASM:合番一覧",
+                Source = "ASSEMBLY_SHARED_SUMMARY_TABLE",
+                Status = DrawingBomCheckStatus.OK
+            };
+            itemResult.Fields.Add(overviewField);
+            added++;
+
+            TableCellDiagnosticInfo overviewAnchorCell =
+                rows[0].GobanCell ?? rows[0].WeightCell ?? rows[0].QuantityCell;
+            if (overviewAnchorCell != null)
+            {
+                SaveDrawingTableValueLocation(drawingData, "合番一覧", summaryTable, overviewAnchorCell);
+            }
+
+            for (int i = 0; i < rows.Count; i++)
+            {
+                AssemblySummaryRowInfo row = rows[i];
+                string rowGoban = (row.GobanDisplayed ?? "").Trim();
+                string normGoban = NormalizeGobanToken(rowGoban);
+                string rowTag = !string.IsNullOrWhiteSpace(rowGoban)
+                    ? rowGoban
+                    : ("Row" + row.RowIndex.ToString(CultureInfo.InvariantCulture));
+
+                drawingGobans.Add(rowTag);
+
+                bool isDuplicate = !string.IsNullOrWhiteSpace(normGoban) && !seenRowGobans.Add(normGoban);
+
+                if (row.IsPrimaryRow)
+                {
+                    if (!string.IsNullOrWhiteSpace(primaryRecord.Goban))
+                        expectedGobans.Add(primaryRecord.Goban);
+
+                    var primaryCov = new UnitDrawingCoverageEntry
+                    {
+                        Goban = rowGoban,
+                        GobanNormalized = normGoban,
+                        SourceDrawingPath = itemResult.DrawingPath ?? "",
+                        BaseAssemblyName = primaryRecord.ComponentName ?? "",
+                        BaseAssemblyPath = primaryRecord.AssemblyPath ?? "",
+                        BaseGoban = primaryRecord.Goban ?? "",
+                        IsPrimaryOnDrawing = true,
+                        SharedComponentVerified = true
+                    };
+
+                    added += EmitUnitSummaryRowFields(
+                        itemResult,
+                        drawingData,
+                        summaryTable,
+                        headerRow,
+                        row,
+                        primaryRecord,
+                        primaryRecord,
+                        useRowSuffix: true,
+                        rowTag: rowTag,
+                        checkedLogicalNames: null,
+                        coverageOut: primaryCov,
+                        isDuplicateGoban: isDuplicate,
+                        sharedComponentCheckOk: true,
+                        sharedComponentUnverified: false);
+
+                    if (primaryRecord.WeightLinkAudit != null)
+                    {
+                        ApplyAssemblyMassLinkAuditFromAudit(
+                            itemResult,
+                            primaryRecord.WeightLinkAudit,
+                            "ASM:重量 [" + rowTag + "]");
+                    }
+
+                    RegisterUnitDrawingCoverage(coverageByGoban, primaryCov, registeredCoverages);
+                    if (isDuplicate)
+                        overviewIssues.Add("Trùng dòng 合番 '" + rowTag + "'");
+                    continue;
+                }
+
+                // Secondary row (e.g., K3 on K1.SLDDRW): resolve strictly from live Assembly/BOM index.
+                List<UnitAssemblyRecord> matchedRecords = unitIndex != null
+                    ? unitIndex.FindByGoban(rowGoban)
+                    : new List<UnitAssemblyRecord>();
+
+                UnitAssemblyRecord targetRecord = SelectBestMatchingUnitRecord(primaryRecord, matchedRecords);
+
+                if (isDuplicate)
+                {
+                    string dupLogical = "合番 [" + rowTag + "]";
+                    if (row.GobanCell != null)
+                        SaveDrawingTableValueLocation(drawingData, dupLogical, summaryTable, row.GobanCell);
+
+                    itemResult.Fields.Add(new DrawingBomFieldResult
+                    {
+                        FieldName = "ASM:" + dupLogical,
+                        DrawingValue = string.IsNullOrWhiteSpace(rowGoban) ? "(Trống)" : rowGoban,
+                        BomValue = targetRecord != null ? targetRecord.Goban : "(Trùng dòng)",
+                        Source = "ASSEMBLY_SHARED_SUMMARY_TABLE",
+                        Status = DrawingBomCheckStatus.NG,
+                        Message = "Trùng dòng 合番 '" + rowTag + "' trong cùng bảng tổng hợp của bản vẽ."
+                    });
+                    added++;
+                    overviewIssues.Add("Trùng dòng 合番 '" + rowTag + "'");
+                    continue;
+                }
+
+                if (targetRecord == null)
+                {
+                    string orphanLogical = "合番 [" + rowTag + "]";
+                    if (row.GobanCell != null)
+                        SaveDrawingTableValueLocation(drawingData, orphanLogical, summaryTable, row.GobanCell);
+
+                    itemResult.Fields.Add(new DrawingBomFieldResult
+                    {
+                        FieldName = "ASM:" + orphanLogical,
+                        DrawingValue = string.IsNullOrWhiteSpace(rowGoban) ? "(Trống)" : rowGoban,
+                        BomValue = "(Không có trong BOM)",
+                        Source = "ASSEMBLY_SHARED_SUMMARY_TABLE",
+                        Status = DrawingBomCheckStatus.NG,
+                        Message = "合番 '" + rowTag + "' có trong bảng Drawing nhưng không tồn tại trong BOM / Assembly đang mở."
+                    });
+                    added++;
+                    overviewIssues.Add("合番 '" + rowTag + "' không có trong BOM");
+                    continue;
+                }
+
+                expectedGobans.Add(targetRecord.Goban);
+
+                bool sharedCompOk = false;
+                bool sharedCompUnverified = false;
+                if (primaryRecord.HasComponentSignature && targetRecord.HasComponentSignature)
+                {
+                    sharedCompOk = string.Equals(
+                        primaryRecord.ComponentSignature,
+                        targetRecord.ComponentSignature,
+                        StringComparison.OrdinalIgnoreCase);
+                }
+                else
+                {
+                    sharedCompUnverified = true;
+                }
+
+                var secondaryCov = new UnitDrawingCoverageEntry
+                {
+                    Goban = rowGoban,
+                    GobanNormalized = normGoban,
+                    SourceDrawingPath = itemResult.DrawingPath ?? "",
+                    BaseAssemblyName = primaryRecord.ComponentName ?? "",
+                    BaseAssemblyPath = primaryRecord.AssemblyPath ?? "",
+                    BaseGoban = primaryRecord.Goban ?? "",
+                    IsPrimaryOnDrawing = false,
+                    SharedComponentVerified = sharedCompOk,
+                    SharedComponentMismatch = !sharedCompOk && !sharedCompUnverified
+                };
+
+                added += EmitUnitSummaryRowFields(
+                    itemResult,
+                    drawingData,
+                    summaryTable,
+                    headerRow,
+                    row,
+                    primaryRecord,
+                    targetRecord,
+                    useRowSuffix: true,
+                    rowTag: rowTag,
+                    checkedLogicalNames: null,
+                    coverageOut: secondaryCov,
+                    isDuplicateGoban: false,
+                    sharedComponentCheckOk: sharedCompOk,
+                    sharedComponentUnverified: sharedCompUnverified);
+
+                if (targetRecord.WeightLinkAudit != null)
+                {
+                    ApplyAssemblyMassLinkAuditFromAudit(
+                        itemResult,
+                        targetRecord.WeightLinkAudit,
+                        "ASM:重量 [" + rowTag + "]");
+                }
+
+                if (!sharedCompOk && !sharedCompUnverified)
+                    overviewIssues.Add(rowTag + " không chung Component với " + primaryRecord.Goban);
+                else if (sharedCompUnverified)
+                    overviewIssues.Add("Chưa xác minh cây Component của " + rowTag);
+
+                RegisterUnitDrawingCoverage(coverageByGoban, secondaryCov, registeredCoverages);
+            }
+
+            var expectedSame3DGobans = new List<string>();
+            var expectedSame3DSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrWhiteSpace(primaryRecord.Goban))
+            {
+                expectedSame3DGobans.Add(primaryRecord.Goban.Trim());
+                expectedSame3DSet.Add(NormalizeGobanToken(primaryRecord.Goban));
+            }
+            if (unitIndex != null && primaryRecord.HasComponentSignature)
+            {
+                List<UnitAssemblyRecord> same3DSiblings = unitIndex.FindSharedComponentSiblings(primaryRecord);
+                if (same3DSiblings != null && same3DSiblings.Count > 0)
+                {
+                    foreach (UnitAssemblyRecord sib in same3DSiblings
+                        .OrderBy(r => { int n; return int.TryParse((r.BomItemNumber ?? "").Trim(), out n) ? n : int.MaxValue; })
+                        .ThenBy(r => r.BomRowIndex)
+                        .ThenBy(r => r.ComponentName, StringComparer.OrdinalIgnoreCase))
+                    {
+                        if (sib == null || string.IsNullOrWhiteSpace(sib.Goban))
+                            continue;
+                        string sibNorm = NormalizeGobanToken(sib.Goban);
+                        if (!string.IsNullOrWhiteSpace(sibNorm) && expectedSame3DSet.Add(sibNorm))
+                            expectedSame3DGobans.Add(sib.Goban.Trim());
+                    }
+                }
+            }
+
+            overviewField.DrawingValue = string.Join(" / ", drawingGobans);
+            overviewField.BomValue = expectedSame3DGobans.Count > 0
+                ? string.Join(" / ", expectedSame3DGobans)
+                : (expectedGobans.Count > 0 ? string.Join(" / ", expectedGobans) : "(Không có)");
+
+            if (overviewIssues.Count > 0)
+            {
+                bool hasHardError = itemResult.Fields.Any(f =>
+                    f != null &&
+                    !ReferenceEquals(f, overviewField) &&
+                    f.Status == DrawingBomCheckStatus.NG &&
+                    f.FieldName != null &&
+                    f.FieldName.StartsWith("ASM:合番 [", StringComparison.OrdinalIgnoreCase));
+
+                overviewField.Status = hasHardError
+                    ? DrawingBomCheckStatus.NG
+                    : DrawingBomCheckStatus.Warning;
+                overviewField.Message = string.Join(" ; ", overviewIssues);
+            }
+            else
+            {
+                overviewField.Status = DrawingBomCheckStatus.OK;
+                overviewField.Message = "Bản vẽ dùng chung " + rows.Count.ToString(CultureInfo.InvariantCulture) +
+                    " UNIT (chung Component thực tế trong Assembly).";
+            }
+
+            LogDebug(
+                $"[ASM MULTI-GOBAN SUMMARY] drawing=\"{Path.GetFileName(itemResult.DrawingPath ?? "")}\" " +
+                $"rows={rows.Count} drawingGobans=\"{overviewField.DrawingValue}\" " +
+                $"expected=\"{overviewField.BomValue}\" status={overviewField.Status}");
 
             return added;
         }
 
-        private int AddAssemblySummaryTableField(
+        private static UnitAssemblyRecord SelectBestMatchingUnitRecord(
+            UnitAssemblyRecord primaryRecord,
+            List<UnitAssemblyRecord> candidates)
+        {
+            if (candidates == null || candidates.Count == 0)
+                return null;
+
+            if (candidates.Count == 1)
+                return candidates[0];
+
+            // Prefer candidate that shares exact ComponentSignature with primaryRecord.
+            if (primaryRecord != null && primaryRecord.HasComponentSignature)
+            {
+                UnitAssemblyRecord shared = candidates.FirstOrDefault(c =>
+                    c != null &&
+                    c.HasComponentSignature &&
+                    string.Equals(c.ComponentSignature, primaryRecord.ComponentSignature, StringComparison.OrdinalIgnoreCase));
+                if (shared != null)
+                    return shared;
+            }
+
+            return candidates[0];
+        }
+
+        private static int EmitUnitSummaryRowFields(
             DrawingCheckItemResult itemResult,
             DrawingDisplayedData drawingData,
             TableDiagnosticInfo table,
-            ModelDoc2 assemblyModel,
-            string configurationName,
+            int headerRow,
+            AssemblySummaryRowInfo row,
+            UnitAssemblyRecord primaryRecord,
+            UnitAssemblyRecord targetRecord,
+            bool useRowSuffix,
+            string rowTag,
             HashSet<string> checkedLogicalNames,
-            string bomQuantity,
-            string logicalName)
+            UnitDrawingCoverageEntry coverageOut,
+            bool isDuplicateGoban,
+            bool sharedComponentCheckOk,
+            bool sharedComponentUnverified)
         {
-            if (table == null ||
-                string.IsNullOrWhiteSpace(logicalName))
+            int added = 0;
+            string suffix = useRowSuffix ? (" [" + rowTag + "]") : "";
+
+            // 1) 合番
+            string gobanLogical = "合番" + suffix;
+            if (row.GobanCell != null && (checkedLogicalNames == null || checkedLogicalNames.Add(gobanLogical)))
             {
-                return 0;
+                string drawGoban = CleanTableCellText(row.GobanDisplayed);
+                string expGoban = (targetRecord?.Goban ?? "").Trim();
+
+                if (string.IsNullOrWhiteSpace(expGoban) && row.IsPrimaryRow)
+                {
+                    SaveDrawingTableValueLocation(drawingData, gobanLogical, table, row.GobanCell);
+                    itemResult.Fields.Add(new DrawingBomFieldResult
+                    {
+                        FieldName = "ASM:" + gobanLogical,
+                        DrawingValue = string.IsNullOrWhiteSpace(drawGoban) ? "(Trống)" : drawGoban,
+                        BomValue = "(Trống trên Assembly 3D)",
+                        Source = "ASSEMBLY_TABLE_PROPERTY",
+                        Status = DrawingBomCheckStatus.Warning,
+                        Message = "Assembly 3D chưa có Custom Property '合番' để đối chiếu với bảng."
+                    });
+                    added++;
+                }
+                else if (!string.IsNullOrWhiteSpace(expGoban))
+                {
+                    LogDebug(
+                        $"[ASM TABLE FIELD] field=\"{gobanLogical}\" " +
+                        $"table={table.Index} headerRow={headerRow} row={row.RowIndex} col={row.GobanCell.Column} " +
+                        $"drawing=\"{drawGoban}\" expected=\"{expGoban}\" " +
+                        $"expectedSource=\"ASSEMBLY_PROPERTY\" " +
+                        $"source=\"{row.GobanCell.ValueSource}\" " +
+                        $"apiDisplayed=\"{row.GobanCell.ApiDisplayedText}\" " +
+                        $"apiDisplayedHidden=\"{row.GobanCell.ApiDisplayedTextWithHidden}\" " +
+                        $"raw=\"{row.GobanCell.RawText}\" " +
+                        $"X={row.GobanCell.X:F6} Y={row.GobanCell.Y:F6}");
+
+                    SaveDrawingTableValueLocation(drawingData, gobanLogical, table, row.GobanCell);
+
+                    var gobanField = new DrawingBomFieldResult
+                    {
+                        FieldName = "ASM:" + gobanLogical,
+                        DrawingValue = string.IsNullOrWhiteSpace(drawGoban) ? "(Trống)" : drawGoban,
+                        BomValue = expGoban,
+                        Source = row.IsPrimaryRow ? "ASSEMBLY_TABLE_PROPERTY" : "SHARED_UNIT_ASSEMBLY"
+                    };
+
+                    if (isDuplicateGoban)
+                    {
+                        gobanField.Status = DrawingBomCheckStatus.NG;
+                        gobanField.Message = "Trùng dòng 合番 '" + drawGoban + "' trong cùng bảng tổng hợp.";
+                    }
+                    else if (string.IsNullOrWhiteSpace(drawGoban))
+                    {
+                        gobanField.Status = DrawingBomCheckStatus.Warning;
+                        gobanField.Message = $"Drawing không đọc được 合番, Assembly='{expGoban}'.";
+                    }
+                    else if (!AreAssemblyValuesEquivalent("合番", drawGoban, expGoban))
+                    {
+                        gobanField.Status = DrawingBomCheckStatus.NG;
+                        gobanField.Message = $"Drawing='{drawGoban}' != Assembly='{expGoban}'";
+                    }
+                    else if (!row.IsPrimaryRow && !sharedComponentCheckOk && !sharedComponentUnverified)
+                    {
+                        gobanField.Status = DrawingBomCheckStatus.NG;
+                        gobanField.Message =
+                            $"Assembly '{targetRecord.ComponentName}' ({expGoban}) không dùng chung bộ Component thực tế với Assembly gốc '{primaryRecord.ComponentName}' ({primaryRecord.Goban}).";
+                    }
+                    else if (!row.IsPrimaryRow && sharedComponentUnverified)
+                    {
+                        gobanField.Status = DrawingBomCheckStatus.Warning;
+                        gobanField.Message =
+                            $"Đã khớp 合番 '{expGoban}' trong BOM nhưng chưa đọc được cây Component con để xác minh chung Component với '{primaryRecord.ComponentName}'.";
+                    }
+                    else
+                    {
+                        gobanField.Status = DrawingBomCheckStatus.OK;
+                        if (!row.IsPrimaryRow)
+                        {
+                            gobanField.Message =
+                                $"Khớp Assembly '{targetRecord.ComponentName}' (chung Component thực tế với '{primaryRecord.ComponentName}').";
+                        }
+                    }
+
+                    itemResult.Fields.Add(gobanField);
+                    coverageOut?.SourceFieldNames.Add(gobanField.FieldName);
+                    added++;
+                }
             }
 
-            if (checkedLogicalNames != null &&
-                !checkedLogicalNames.Add(logicalName))
+            // 2) 重量
+            string weightLogical = "重量" + suffix;
+            if (row.WeightCell != null && (checkedLogicalNames == null || checkedLogicalNames.Add(weightLogical)))
             {
-                return 0;
+                string drawWeight = CleanTableCellText(row.WeightDisplayed);
+                string expWeight = (targetRecord?.Weight ?? "").Trim();
+
+                if (string.IsNullOrWhiteSpace(expWeight) && row.IsPrimaryRow)
+                {
+                    SaveDrawingTableValueLocation(drawingData, weightLogical, table, row.WeightCell);
+                    itemResult.Fields.Add(new DrawingBomFieldResult
+                    {
+                        FieldName = "ASM:" + weightLogical,
+                        DrawingValue = string.IsNullOrWhiteSpace(drawWeight) ? "(Trống)" : drawWeight,
+                        BomValue = "(Trống trên Assembly 3D)",
+                        Source = "ASSEMBLY_TABLE_PROPERTY",
+                        Status = DrawingBomCheckStatus.Warning,
+                        Message = "Assembly 3D chưa có Custom Property '重量' để đối chiếu với bảng."
+                    });
+                    added++;
+                }
+                else if (!string.IsNullOrWhiteSpace(expWeight))
+                {
+                    LogDebug(
+                        $"[ASM TABLE FIELD] field=\"{weightLogical}\" " +
+                        $"table={table.Index} headerRow={headerRow} row={row.RowIndex} col={row.WeightCell.Column} " +
+                        $"drawing=\"{drawWeight}\" expected=\"{expWeight}\" " +
+                        $"expectedSource=\"ASSEMBLY_PROPERTY\" " +
+                        $"source=\"{row.WeightCell.ValueSource}\" " +
+                        $"apiDisplayed=\"{row.WeightCell.ApiDisplayedText}\" " +
+                        $"apiDisplayedHidden=\"{row.WeightCell.ApiDisplayedTextWithHidden}\" " +
+                        $"raw=\"{row.WeightCell.RawText}\" " +
+                        $"X={row.WeightCell.X:F6} Y={row.WeightCell.Y:F6}");
+
+                    SaveDrawingTableValueLocation(drawingData, weightLogical, table, row.WeightCell);
+
+                    var weightField = new DrawingBomFieldResult
+                    {
+                        FieldName = "ASM:" + weightLogical,
+                        DrawingValue = string.IsNullOrWhiteSpace(drawWeight) ? "(Trống)" : drawWeight,
+                        BomValue = expWeight,
+                        Source = (!row.IsPrimaryRow && row.WeightIsLinked)
+                            ? "ASSEMBLY_TABLE_PROPERTY_SHARED_LINK"
+                            : "ASSEMBLY_TABLE_PROPERTY"
+                    };
+
+                    if (string.IsNullOrWhiteSpace(drawWeight))
+                    {
+                        weightField.Status = DrawingBomCheckStatus.Warning;
+                        weightField.Message = $"Drawing không đọc được 重量, Assembly='{expWeight}'.";
+                    }
+                    else if (AreAssemblyValuesEquivalent("重量", drawWeight, expWeight))
+                    {
+                        weightField.Status = DrawingBomCheckStatus.OK;
+                    }
+                    else
+                    {
+                        weightField.Status = DrawingBomCheckStatus.NG;
+                        weightField.Message = (!row.IsPrimaryRow && row.WeightIsLinked)
+                            ? $"Drawing='{drawWeight}' (ô đang dùng $PRPSHEET theo Assembly gốc '{primaryRecord.Goban}') != Assembly '{targetRecord.Goban}'='{expWeight}'"
+                            : $"Drawing='{drawWeight}' != Assembly='{expWeight}'";
+                    }
+
+                    itemResult.Fields.Add(weightField);
+                    coverageOut?.SourceFieldNames.Add(weightField.FieldName);
+                    added++;
+                }
             }
 
-            int headerRow = FindAssemblySummaryHeaderRow(table);
-            if (headerRow < 0)
-                return 0;
-
-            int column =
-                FindTableHeaderColumn(
-                    table,
-                    logicalName,
-                    headerRow);
-
-            if (column < 0)
-                return 0;
-
-            string expectedGoban =
-                GetModelCustomProperty(
-                    assemblyModel,
-                    configurationName,
-                    "合番");
-
-            int dataRow =
-                FindAssemblySummaryDataRow(
-                    table,
-                    headerRow,
-                    expectedGoban);
-
-            if (dataRow < 0)
-                return 0;
-
-            TableCellDiagnosticInfo valueCell =
-                FindTableCell(
-                    table,
-                    dataRow,
-                    column);
-
-            if (valueCell == null)
-                return 0;
-
-            string drawingValue =
-                CleanTableCellText(
-                    valueCell.DisplayedText);
-
-            bool isQuantity =
-                string.Equals(logicalName, "数量", StringComparison.OrdinalIgnoreCase);
-
-            string assemblyValue =
-                isQuantity
-                    ? (bomQuantity ?? "").Trim()
-                    : GetModelCustomProperty(
-                        assemblyModel,
-                        configurationName,
-                        logicalName);
-
-            // Với 数量, kể cả BOM quantity bị trống vẫn tạo field Warning để
-            // người dùng thấy rõ BOM không có số lượng cho UNIT này.
-            if (!isQuantity && string.IsNullOrWhiteSpace(assemblyValue))
-                return 0;
-
-            LogDebug(
-                $"[ASM TABLE FIELD] field=\"{logicalName}\" " +
-                $"table={table.Index} headerRow={headerRow} row={dataRow} col={column} " +
-                $"drawing=\"{drawingValue}\" expected=\"{assemblyValue}\" " +
-                $"expectedSource=\"{(isQuantity ? "BOM_QUANTITY" : "ASSEMBLY_PROPERTY")}\" " +
-                $"source=\"{valueCell.ValueSource}\" " +
-                $"apiDisplayed=\"{valueCell.ApiDisplayedText}\" " +
-                $"apiDisplayedHidden=\"{valueCell.ApiDisplayedTextWithHidden}\" " +
-                $"raw=\"{valueCell.RawText}\" " +
-                $"X={valueCell.X:F6} Y={valueCell.Y:F6}");
-
-            // X/Y chỉ lưu sau khi đã xác định đúng table/row/column bằng cấu trúc.
-            SaveDrawingTableValueLocation(
-                drawingData,
-                logicalName,
-                table,
-                valueCell);
-
-            if (isQuantity)
+            // 3) 数量 (Always compared against the EXACT BOM row for THIS UNIT assembly!)
+            string qtyLogical = "数量" + suffix;
+            if (row.QuantityCell != null && (checkedLogicalNames == null || checkedLogicalNames.Add(qtyLogical)))
             {
-                DrawingBomFieldResult quantityField =
-                    CompareQuantityField(
-                        drawingValue,
-                        assemblyValue,
-                        "BOM_QUANTITY");
-
-                quantityField.FieldName = "ASM:数量";
-                itemResult.Fields.Add(quantityField);
+                string drawQty = CleanTableCellText(row.QuantityDisplayed);
+                string expBomQty = (targetRecord?.BomQuantity ?? "").Trim();
 
                 LogDebug(
-                    $"[ASM QTY BOM] drawing=\"{drawingValue}\" bom=\"{assemblyValue}\" status={quantityField.Status}");
+                    $"[ASM TABLE FIELD] field=\"{qtyLogical}\" " +
+                    $"table={table.Index} headerRow={headerRow} row={row.RowIndex} col={row.QuantityCell.Column} " +
+                    $"drawing=\"{drawQty}\" expected=\"{expBomQty}\" " +
+                    $"expectedSource=\"BOM_QUANTITY\" " +
+                    $"source=\"{row.QuantityCell.ValueSource}\" " +
+                    $"apiDisplayed=\"{row.QuantityCell.ApiDisplayedText}\" " +
+                    $"apiDisplayedHidden=\"{row.QuantityCell.ApiDisplayedTextWithHidden}\" " +
+                    $"raw=\"{row.QuantityCell.RawText}\" " +
+                    $"X={row.QuantityCell.X:F6} Y={row.QuantityCell.Y:F6}");
 
-                return 1;
+                SaveDrawingTableValueLocation(drawingData, qtyLogical, table, row.QuantityCell);
+
+                DrawingBomFieldResult quantityField =
+                    CompareQuantityField(drawQty, expBomQty, "BOM_QUANTITY");
+
+                quantityField.FieldName = "ASM:" + qtyLogical;
+                if (quantityField.Status == DrawingBomCheckStatus.NG &&
+                    !row.IsPrimaryRow &&
+                    row.QuantityIsLinked)
+                {
+                    quantityField.Message =
+                        $"Số lượng không khớp: Drawing={drawQty} (ô đang dùng $PRPSHEET theo Assembly gốc '{primaryRecord.Goban}') != BOM({targetRecord?.Goban ?? rowTag})={expBomQty}";
+                }
+
+                itemResult.Fields.Add(quantityField);
+                coverageOut?.SourceFieldNames.Add(quantityField.FieldName);
+
+                LogDebug(
+                    $"[ASM QTY BOM] field=\"{quantityField.FieldName}\" drawing=\"{drawQty}\" bom=\"{expBomQty}\" status={quantityField.Status}");
+                added++;
             }
 
-            return AddAssemblyPropertyComparison(
-                itemResult,
-                logicalName,
-                drawingValue,
-                assemblyValue,
-                "ASSEMBLY_TABLE_PROPERTY");
+            return added;
+        }
+
+        private static void RegisterUnitDrawingCoverage(
+            Dictionary<string, List<UnitDrawingCoverageEntry>> coverageByGoban,
+            UnitDrawingCoverageEntry entry,
+            List<UnitDrawingCoverageEntry> registeredList)
+        {
+            if (entry == null || string.IsNullOrWhiteSpace(entry.GobanNormalized))
+                return;
+
+            registeredList?.Add(entry);
+
+            if (coverageByGoban == null)
+                return;
+
+            List<UnitDrawingCoverageEntry> list;
+            if (!coverageByGoban.TryGetValue(entry.GobanNormalized, out list))
+            {
+                list = new List<UnitDrawingCoverageEntry>();
+                coverageByGoban[entry.GobanNormalized] = list;
+            }
+
+            bool alreadyFromSameDrawing = list.Any(e =>
+                e != null &&
+                PathsEqualSafe(e.SourceDrawingPath, entry.SourceDrawingPath));
+
+            if (!alreadyFromSameDrawing)
+                list.Add(entry);
+        }
+
+        private static void SyncUnitCoverageFieldLocations(
+            DrawingCheckItemResult itemResult,
+            List<UnitDrawingCoverageEntry> registeredCoverages)
+        {
+            if (itemResult == null || registeredCoverages == null || registeredCoverages.Count == 0)
+                return;
+
+            foreach (UnitDrawingCoverageEntry cov in registeredCoverages)
+            {
+                if (cov == null) continue;
+                cov.RowFields.Clear();
+                foreach (string fieldName in cov.SourceFieldNames)
+                {
+                    DrawingBomFieldResult src = itemResult.Fields.FirstOrDefault(f =>
+                        f != null && string.Equals(f.FieldName, fieldName, StringComparison.OrdinalIgnoreCase));
+                    if (src != null)
+                        cov.RowFields.Add(CloneDrawingBomFieldResult(src));
+                }
+            }
+        }
+
+        private static DrawingBomFieldResult CloneDrawingBomFieldResult(DrawingBomFieldResult src)
+        {
+            if (src == null) return null;
+            return new DrawingBomFieldResult
+            {
+                FieldName = src.FieldName,
+                BomValue = src.BomValue,
+                DrawingValue = src.DrawingValue,
+                Source = src.Source,
+                Status = src.Status,
+                Message = src.Message,
+                HasDrawingLocation = src.HasDrawingLocation,
+                DrawingX = src.DrawingX,
+                DrawingY = src.DrawingY,
+                DrawingViewName = src.DrawingViewName
+            };
+        }
+
+        private void ResolvePendingSharedUnitRows(
+            DrawingBatchCheckResult result,
+            List<PendingSharedUnitSlot> pendingSlots,
+            string originalTitle,
+            Dictionary<string, string> cdAsmAtStart,
+            Dictionary<string, DrawingCheckItemResult> unitItemsByDrawingPath)
+        {
+            if (result == null || pendingSlots == null || pendingSlots.Count == 0)
+                return;
+
+            foreach (PendingSharedUnitSlot slot in pendingSlots)
+            {
+                if (slot == null || slot.ResultIndex < 0 || slot.ResultIndex >= result.Items.Count)
+                    continue;
+
+                DrawingCheckItemResult itemResult = result.Items[slot.ResultIndex];
+                UnitAssemblyRecord unitRec = activeUnitAssemblyIndex?.FindByRowIndex(slot.BomRow != null ? slot.BomRow.Index : -1);
+                if (unitRec == null && !string.IsNullOrWhiteSpace(slot.ResolvedPartPath))
+                    unitRec = activeUnitAssemblyIndex?.FindByAssemblyPath(slot.ResolvedPartPath);
+
+                string normGoban = unitRec != null ? unitRec.GobanNormalized : "";
+
+                List<UnitDrawingCoverageEntry> coverages = null;
+                if (!string.IsNullOrWhiteSpace(normGoban) && activeUnitDrawingCoverage != null)
+                    activeUnitDrawingCoverage.TryGetValue(normGoban, out coverages);
+
+                // If not yet covered in Pass 1 (e.g., user ticked ONLY K3 without ticking K1, or H5 missing on H4):
+                // Look strictly at live Assembly siblings sharing the same ComponentSignature.
+                List<UnitAssemblyRecord> siblingsWithDrawing = new List<UnitAssemblyRecord>();
+                if ((coverages == null || coverages.Count == 0) && unitRec != null && activeUnitAssemblyIndex != null)
+                {
+                    foreach (UnitAssemblyRecord sib in activeUnitAssemblyIndex.FindSharedComponentSiblings(unitRec))
+                    {
+                        if (sib == null || string.IsNullOrWhiteSpace(sib.DrawingPath) || !File.Exists(sib.DrawingPath))
+                            continue;
+
+                        siblingsWithDrawing.Add(sib);
+
+                        string normSibDrw = SafeNormalizeFullPath(sib.DrawingPath);
+                        if (activeScannedUnitDrawingPaths != null && !activeScannedUnitDrawingPaths.Contains(normSibDrw))
+                        {
+                            ScanSiblingUnitDrawingReadOnly(sib, originalTitle, cdAsmAtStart);
+                            activeScannedUnitDrawingPaths.Add(normSibDrw);
+                        }
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(normGoban) && activeUnitDrawingCoverage != null)
+                        activeUnitDrawingCoverage.TryGetValue(normGoban, out coverages);
+                }
+
+                if (coverages != null && coverages.Count > 0)
+                {
+                    UnitDrawingCoverageEntry primaryCov = coverages[0];
+                    itemResult.DrawingPath = primaryCov.SourceDrawingPath;
+                    itemResult.PartPath = !string.IsNullOrWhiteSpace(unitRec?.AssemblyPath)
+                        ? unitRec.AssemblyPath
+                        : slot.ResolvedPartPath;
+                    itemResult.Goban = !string.IsNullOrWhiteSpace(unitRec?.Goban)
+                        ? unitRec.Goban
+                        : (primaryCov.Goban ?? "");
+                    itemResult.IsSharedUnitConsumer = true;
+                    itemResult.SharedDrawingBaseComponent = primaryCov.BaseAssemblyName ?? "";
+
+                    DrawingBomFieldResult firstLocated = primaryCov.RowFields.FirstOrDefault(f => f != null && f.HasDrawingLocation);
+
+                    var sharedField = new DrawingBomFieldResult
+                    {
+                        FieldName = "ASM:共通図",
+                        BomValue = primaryCov.BaseAssemblyName + " (chung Component với " + (unitRec?.ComponentName ?? itemResult.Component) + ")",
+                        DrawingValue = Path.GetFileName(primaryCov.SourceDrawingPath ?? ""),
+                        Source = "SHARED_UNIT_DRAWING",
+                        Status = primaryCov.SharedComponentMismatch
+                            ? DrawingBomCheckStatus.NG
+                            : (primaryCov.SharedComponentVerified ? DrawingBomCheckStatus.OK : DrawingBomCheckStatus.Warning),
+                        Message = primaryCov.SharedComponentMismatch
+                            ? "Bản vẽ dùng chung nhưng cây Component thực tế trong Assembly không khớp với bản vẽ gốc."
+                            : "Dùng chung bản vẽ " + Path.GetFileName(primaryCov.SourceDrawingPath ?? "") +
+                              " (chung Component thực tế trong Assembly).",
+                        HasDrawingLocation = firstLocated != null && firstLocated.HasDrawingLocation,
+                        DrawingX = firstLocated != null ? firstLocated.DrawingX : 0.0,
+                        DrawingY = firstLocated != null ? firstLocated.DrawingY : 0.0,
+                        DrawingViewName = firstLocated != null ? firstLocated.DrawingViewName : ""
+                    };
+                    itemResult.Fields.Add(sharedField);
+
+                    foreach (DrawingBomFieldResult cloned in primaryCov.RowFields)
+                    {
+                        if (cloned != null)
+                            itemResult.Fields.Add(CloneDrawingBomFieldResult(cloned));
+                    }
+
+                    if (coverages.Count > 1)
+                    {
+                        string dupFiles = string.Join(", ", coverages.Select(c => Path.GetFileName(c.SourceDrawingPath ?? "")));
+                        itemResult.Fields.Add(new DrawingBomFieldResult
+                        {
+                            FieldName = "ASM:共通図・重複",
+                            BomValue = unitRec?.Goban ?? normGoban,
+                            DrawingValue = dupFiles,
+                            Source = "SHARED_UNIT_DRAWING_AUDIT",
+                            Status = DrawingBomCheckStatus.NG,
+                            Message = "合番 '" + (unitRec?.Goban ?? normGoban) + "' xuất hiện trên nhiều bản vẽ dùng chung: " + dupFiles
+                        });
+                    }
+
+                    FinalizeItemResult(itemResult, "Assembly");
+                    result.ProcessedCount++;
+
+                    LogDebug(
+                        $"[SHARED UNIT RESOLVED] component={itemResult.Component} goban=\"{unitRec?.Goban}\" " +
+                        $"sharedDrawing=\"{Path.GetFileName(itemResult.DrawingPath ?? "")}\" status={itemResult.Status}");
+                    continue;
+                }
+
+                // Not covered by any drawing's table. Check if a live Assembly sibling shares the same Component!
+                if (siblingsWithDrawing.Count == 0 && unitRec != null && activeUnitAssemblyIndex != null)
+                {
+                    foreach (UnitAssemblyRecord sib in activeUnitAssemblyIndex.FindSharedComponentSiblings(unitRec))
+                    {
+                        if (sib != null && !string.IsNullOrWhiteSpace(sib.DrawingPath) && File.Exists(sib.DrawingPath))
+                            siblingsWithDrawing.Add(sib);
+                    }
+                }
+
+                if (siblingsWithDrawing.Count > 0)
+                {
+                    UnitAssemblyRecord sib = siblingsWithDrawing[0];
+                    itemResult.DrawingPath = sib.DrawingPath;
+                    itemResult.PartPath = !string.IsNullOrWhiteSpace(unitRec?.AssemblyPath)
+                        ? unitRec.AssemblyPath
+                        : slot.ResolvedPartPath;
+                    itemResult.Goban = unitRec?.Goban ?? "";
+                    itemResult.IsSharedUnitConsumer = true;
+                    itemResult.SharedDrawingBaseComponent = sib.ComponentName ?? "";
+
+                    string sibDrwName = Path.GetFileName(sib.DrawingPath ?? "");
+                    string normSibDrw = SafeNormalizeFullPath(sib.DrawingPath);
+                    TableDiagnosticInfo offTable = null;
+                    if (activeOutsideSheetSummaryTables != null && !string.IsNullOrWhiteSpace(normSibDrw))
+                        activeOutsideSheetSummaryTables.TryGetValue(normSibDrw, out offTable);
+
+                    bool missingSummaryTableOnSib =
+                        activeMissingSummaryTableDrawings != null &&
+                        !string.IsNullOrWhiteSpace(normSibDrw) &&
+                        activeMissingSummaryTableDrawings.Contains(normSibDrw);
+
+                    if (missingSummaryTableOnSib)
+                    {
+                        itemResult.Fields.Add(new DrawingBomFieldResult
+                        {
+                            FieldName = "ASM:共通図",
+                            BomValue = unitRec.Goban + " (chung Component với " + sib.ComponentName + ")",
+                            DrawingValue = "(Bản vẽ " + sibDrwName + " chưa có bảng 合番)",
+                            Source = "SHARED_UNIT_DRAWING_AUDIT",
+                            Status = DrawingBomCheckStatus.NG,
+                            Message =
+                                $"Bản vẽ dùng chung {sibDrwName} hiện chưa có bảng 合番 / 重量 / 数量 nào trên bản vẽ (cần tạo bảng và thêm cả '{sib.Goban}' và '{unitRec.Goban}')."
+                        });
+                        FinalizeItemResult(itemResult, "Assembly");
+                        result.ProcessedCount++;
+
+                        LogDebug(
+                            $"[SHARED UNIT MISSING SUMMARY TABLE] component={itemResult.Component} goban=\"{unitRec.Goban}\" " +
+                            $"drawing=\"{sibDrwName}\" status=NG");
+                        continue;
+                    }
+
+                    if (offTable != null)
+                    {
+                        List<UnitDrawingCoverageEntry> offCovList = null;
+                        bool coveredInOutsideTable =
+                            activeOutsideSheetCoverageByGoban != null &&
+                            !string.IsNullOrWhiteSpace(unitRec.GobanNormalized) &&
+                            activeOutsideSheetCoverageByGoban.TryGetValue(unitRec.GobanNormalized, out offCovList) &&
+                            offCovList != null &&
+                            offCovList.Any(c => c != null && PathsEqualSafe(c.SourceDrawingPath, sib.DrawingPath));
+
+                        itemResult.Fields.Add(new DrawingBomFieldResult
+                        {
+                            FieldName = "ASM:共通図",
+                            BomValue = unitRec.Goban + " (chung Component với " + sib.ComponentName + ")",
+                            DrawingValue = coveredInOutsideTable
+                                ? "(Bảng ngoài khung trên " + sibDrwName + " đã có dòng '" + unitRec.Goban + "')"
+                                : "(Bảng ngoài khung trên " + sibDrwName + " và thiếu dòng '" + unitRec.Goban + "')",
+                            Source = "SHARED_UNIT_DRAWING_AUDIT",
+                            Status = coveredInOutsideTable ? DrawingBomCheckStatus.Warning : DrawingBomCheckStatus.NG,
+                            HasDrawingLocation = offTable.HasPosition,
+                            DrawingX = offTable.X,
+                            DrawingY = offTable.Y,
+                            DrawingViewName = offTable.ViewName ?? "",
+                            Message = coveredInOutsideTable
+                                ? $"Bảng 合番 trên bản vẽ dùng chung {sibDrwName} đã có dòng '{unitRec.Goban}' nhưng cả bảng đang nằm ngoài khung khổ giấy. Hãy kéo bảng vào trong khung."
+                                : $"Bảng 合番 trên bản vẽ dùng chung {sibDrwName} đang nằm ngoài khung khổ giấy VÀ chưa có dòng '{unitRec.Goban}'."
+                        });
+                        FinalizeItemResult(itemResult, "Assembly");
+                        result.ProcessedCount++;
+
+                        LogDebug(
+                            $"[SHARED UNIT TABLE OUTSIDE SHEET] component={itemResult.Component} goban=\"{unitRec.Goban}\" " +
+                            $"drawing=\"{sibDrwName}\" coveredInOutside={coveredInOutsideTable}");
+                        continue;
+                    }
+
+                    itemResult.Fields.Add(new DrawingBomFieldResult
+                    {
+                        FieldName = "ASM:共通図",
+                        BomValue = unitRec.Goban + " (chung Component với " + sib.ComponentName + ")",
+                        DrawingValue = "(Chưa có dòng '" + unitRec.Goban + "' trên " + sibDrwName + ")",
+                        Source = "SHARED_UNIT_DRAWING_AUDIT",
+                        Status = DrawingBomCheckStatus.NG,
+                        Message =
+                            $"Assembly '{unitRec.ComponentName}' ({unitRec.Goban}) chung Component thực tế với '{sib.ComponentName}' ({sibDrwName}), nhưng bảng 合番 trên bản vẽ {sibDrwName} chưa có dòng '{unitRec.Goban}'."
+                    });
+                    FinalizeItemResult(itemResult, "Assembly");
+                    result.ProcessedCount++;
+
+                    LogDebug(
+                        $"[SHARED UNIT MISSING ROW] component={itemResult.Component} goban=\"{unitRec.Goban}\" " +
+                        $"expectedOn=\"{sibDrwName}\" status=NG");
+                    continue;
+                }
+
+                // Truly missing UNIT drawing.
+                itemResult.Status = DrawingBomCheckStatus.Warning;
+                itemResult.Note = "Drawing not found";
+                itemResult.Fields.Add(new DrawingBomFieldResult
+                {
+                    FieldName = "Drawing",
+                    Status = DrawingBomCheckStatus.Warning,
+                    Message = "Không tìm thấy file Drawing tương ứng."
+                });
+                result.ProcessedCount++;
+            }
+        }
+
+        private void ScanSiblingUnitDrawingReadOnly(
+            UnitAssemblyRecord siblingRecord,
+            string originalTitle,
+            Dictionary<string, string> cdAsmAtStart)
+        {
+            if (siblingRecord == null || string.IsNullOrWhiteSpace(siblingRecord.DrawingPath) || !File.Exists(siblingRecord.DrawingPath))
+                return;
+
+            ModelDoc2 drawingDoc = null;
+            bool openedByCommand = false;
+            try
+            {
+                drawingDoc = OpenDrawingDocumentSilent(siblingRecord.DrawingPath, out openedByCommand);
+                if (drawingDoc == null)
+                    return;
+
+                LogDebug(
+                    $"[SHARED UNIT SIBLING SCAN] sibling=\"{siblingRecord.ComponentName}\" " +
+                    $"drawing=\"{Path.GetFileName(siblingRecord.DrawingPath)}\" openedByCommand={openedByCommand}");
+
+                CheckOneDrawing(drawingDoc, siblingRecord.BomRow, siblingRecord.DrawingPath, siblingRecord.AssemblyPath);
+            }
+            catch (Exception ex)
+            {
+                LogDebug("[SHARED UNIT SIBLING SCAN ERROR] " + ex.Message);
+            }
+            finally
+            {
+                if (openedByCommand && drawingDoc != null)
+                {
+                    try
+                    {
+                        string closeTitle = drawingDoc.GetTitle();
+                        string actualPath = drawingDoc.GetPathName();
+                        if (PathsEqualSafe(actualPath, siblingRecord.DrawingPath))
+                            swApp.QuitDoc(closeTitle);
+                    }
+                    catch
+                    {
+                        try { SafeCloseDocument(drawingDoc.GetTitle()); } catch { }
+                    }
+                }
+                RestoreBatchActiveDocument(originalTitle);
+            }
+        }
+
+        internal static void ApplyCrossDrawingUnitAudits(
+            List<DrawingCheckItemResult> items,
+            UnitAssemblyIndex unitIndex,
+            Dictionary<string, List<UnitDrawingCoverageEntry>> coverageByGoban,
+            HashSet<string> outsideSheetSummaryDrawingPaths = null,
+            HashSet<string> missingSummaryTableDrawingPaths = null,
+            Dictionary<string, List<UnitDrawingCoverageEntry>> outsideSheetCoverageByGoban = null)
+        {
+            if (items == null || items.Count == 0 || unitIndex == null)
+                return;
+
+            // 1) Duplicate coverage across multiple distinct Drawings (e.g., K3 in both K1.SLDDRW and K3.SLDDRW or K2.SLDDRW).
+            if (coverageByGoban != null)
+            {
+                foreach (KeyValuePair<string, List<UnitDrawingCoverageEntry>> kv in coverageByGoban)
+                {
+                    List<UnitDrawingCoverageEntry> list = kv.Value;
+                    if (list == null || list.Count <= 1)
+                        continue;
+
+                    string dupFiles = string.Join(", ", list.Select(c => Path.GetFileName(c.SourceDrawingPath ?? "")));
+                    string displayGoban = list[0]?.Goban ?? kv.Key;
+
+                    foreach (UnitDrawingCoverageEntry entry in list)
+                    {
+                        if (entry == null || string.IsNullOrWhiteSpace(entry.SourceDrawingPath))
+                            continue;
+
+                        foreach (DrawingCheckItemResult item in items)
+                        {
+                            if (item == null || !PathsEqualSafe(item.DrawingPath, entry.SourceDrawingPath))
+                                continue;
+
+                            string dupFieldName = "ASM:共通図・重複 [" + displayGoban + "]";
+                            bool alreadyHas = item.Fields.Any(f =>
+                                f != null &&
+                                (string.Equals(f.FieldName, dupFieldName, StringComparison.OrdinalIgnoreCase) ||
+                                 string.Equals(f.FieldName, "ASM:共通図・重複", StringComparison.OrdinalIgnoreCase)));
+
+                            if (!alreadyHas)
+                            {
+                                item.Fields.Add(new DrawingBomFieldResult
+                                {
+                                    FieldName = dupFieldName,
+                                    BomValue = displayGoban,
+                                    DrawingValue = dupFiles,
+                                    Source = "SHARED_UNIT_DRAWING_AUDIT",
+                                    Status = DrawingBomCheckStatus.NG,
+                                    Message = "合番 '" + displayGoban + "' bị trùng trên nhiều bản vẽ: " + dupFiles
+                                });
+                                FinalizeItemResult(item, "Assembly");
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2) Missing shared-component sibling warning on base drawing (e.g., H4.SLDDRW missing row for H5
+            //    when H5 shares H4's exact ComponentSignature in live Assembly and has no own .SLDDRW).
+            foreach (DrawingCheckItemResult item in items)
+            {
+                if (item == null || string.IsNullOrWhiteSpace(item.DrawingPath))
+                    continue;
+
+                bool isSharedConsumerItem = item.Fields.Any(f =>
+                    f != null && string.Equals(f.FieldName, "ASM:共通図", StringComparison.OrdinalIgnoreCase));
+                if (isSharedConsumerItem)
+                    continue;
+
+                UnitAssemblyRecord baseRec = unitIndex.FindByRowIndex(item.BomRowIndex)
+                    ?? unitIndex.FindByAssemblyPath(item.PartPath);
+                if (baseRec == null || !baseRec.HasComponentSignature)
+                    continue;
+
+                if (string.IsNullOrWhiteSpace(item.Goban) && !string.IsNullOrWhiteSpace(baseRec.Goban))
+                    item.Goban = baseRec.Goban;
+
+                List<UnitAssemblyRecord> siblings = unitIndex.FindSharedComponentSiblings(baseRec);
+                if (siblings.Count == 0)
+                    continue;
+
+                bool changed = false;
+                foreach (UnitAssemblyRecord sib in siblings)
+                {
+                    if (sib == null || string.IsNullOrWhiteSpace(sib.GobanNormalized))
+                        continue;
+
+                    if (string.IsNullOrWhiteSpace(sib.DrawingPath))
+                    {
+                        string normItemDrw = SafeNormalizeFullPath(item.DrawingPath);
+                        if (missingSummaryTableDrawingPaths != null &&
+                            missingSummaryTableDrawingPaths.Contains(normItemDrw))
+                        {
+                            continue;
+                        }
+
+                        bool isOutsideSummaryDrawing =
+                            outsideSheetSummaryDrawingPaths != null &&
+                            outsideSheetSummaryDrawingPaths.Contains(normItemDrw);
+
+                        if (isOutsideSummaryDrawing)
+                        {
+                            if (outsideSheetCoverageByGoban == null)
+                                continue;
+
+                            List<UnitDrawingCoverageEntry> offCovList = null;
+                            bool coveredOnOutsideTable =
+                                outsideSheetCoverageByGoban.TryGetValue(sib.GobanNormalized, out offCovList) &&
+                                offCovList != null &&
+                                offCovList.Any(c => c != null && PathsEqualSafe(c.SourceDrawingPath, item.DrawingPath));
+
+                            if (coveredOnOutsideTable)
+                                continue;
+
+                            string outsideLeakFieldName = "ASM:共通図・漏れ [" + sib.Goban + "]";
+                            if (item.Fields.Any(f => f != null && string.Equals(f.FieldName, outsideLeakFieldName, StringComparison.OrdinalIgnoreCase)))
+                                continue;
+
+                            item.Fields.Add(new DrawingBomFieldResult
+                            {
+                                FieldName = outsideLeakFieldName,
+                                BomValue = sib.Goban + " (" + sib.ComponentName + ")",
+                                DrawingValue = "(Ngoài khung & thiếu dòng trong bảng)",
+                                Source = "SHARED_UNIT_DRAWING_AUDIT",
+                                Status = DrawingBomCheckStatus.NG,
+                                Message =
+                                    $"Assembly '{sib.ComponentName}' ({sib.Goban}) chung Component thực tế với '{baseRec.ComponentName}' ({baseRec.Goban}), nhưng bảng 合番 đang nằm ngoài khung của bản vẽ này VÀ cũng chưa có dòng '{sib.Goban}'."
+                            });
+                            changed = true;
+                            continue;
+                        }
+
+                        List<UnitDrawingCoverageEntry> sibCoverages = null;
+                        bool coveredSomewhere =
+                            coverageByGoban != null &&
+                            coverageByGoban.TryGetValue(sib.GobanNormalized, out sibCoverages) &&
+                            sibCoverages != null &&
+                            sibCoverages.Count > 0;
+
+                        if (coveredSomewhere)
+                            continue;
+
+                        string warnFieldName = "ASM:共通図・漏れ [" + sib.Goban + "]";
+                        if (item.Fields.Any(f => f != null && string.Equals(f.FieldName, warnFieldName, StringComparison.OrdinalIgnoreCase)))
+                            continue;
+
+                        item.Fields.Add(new DrawingBomFieldResult
+                        {
+                            FieldName = warnFieldName,
+                            BomValue = sib.Goban + " (" + sib.ComponentName + ")",
+                            DrawingValue = "(Chưa có trong bảng)",
+                            Source = "SHARED_UNIT_DRAWING_AUDIT",
+                            Status = DrawingBomCheckStatus.Warning,
+                            Message =
+                                $"Assembly '{sib.ComponentName}' ({sib.Goban}) chung Component thực tế với '{baseRec.ComponentName}' ({baseRec.Goban}) và chưa có bản vẽ riêng, nhưng bảng trên Drawing này chưa có dòng '{sib.Goban}'."
+                        });
+                        changed = true;
+                    }
+                    else if (!PathsEqualSafe(sib.DrawingPath, item.DrawingPath) &&
+                             !string.IsNullOrWhiteSpace(baseRec.GobanNormalized) &&
+                             !string.Equals(sib.GobanNormalized, baseRec.GobanNormalized, StringComparison.OrdinalIgnoreCase))
+                    {
+                        string dupField = "ASM:共通図・重複 [" + sib.Goban + "]";
+                        bool hasDuplicate = item.Fields.Any(f =>
+                            f != null &&
+                            (string.Equals(f.FieldName, dupField, StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(f.FieldName, "ASM:共通図・重複", StringComparison.OrdinalIgnoreCase)));
+                        if (hasDuplicate)
+                            continue;
+
+                        List<UnitDrawingCoverageEntry> sibCoverages = null;
+                        bool coveredOnSameDrawing =
+                            coverageByGoban != null &&
+                            coverageByGoban.TryGetValue(sib.GobanNormalized, out sibCoverages) &&
+                            sibCoverages != null &&
+                            sibCoverages.Any(c => c != null && PathsEqualSafe(c.SourceDrawingPath, item.DrawingPath));
+                        if (coveredOnSameDrawing)
+                            continue;
+
+                        string mergeFieldName = "ASM:共通図・統合候補 [" + sib.Goban + "]";
+                        if (item.Fields.Any(f => f != null && string.Equals(f.FieldName, mergeFieldName, StringComparison.OrdinalIgnoreCase)))
+                            continue;
+
+                        item.Fields.Add(new DrawingBomFieldResult
+                        {
+                            FieldName = mergeFieldName,
+                            BomValue = sib.Goban + " (" + sib.ComponentName + ")",
+                            DrawingValue = Path.GetFileName(sib.DrawingPath) + " (tách bản vẽ riêng)",
+                            Source = "SHARED_UNIT_DRAWING_AUDIT",
+                            Status = DrawingBomCheckStatus.Warning,
+                            Message =
+                                $"Assembly '{baseRec.ComponentName}' ({baseRec.Goban}) và '{sib.ComponentName}' ({sib.Goban}) khác 合番 nhưng trùng tên & số lượng chi tiết con, hiện đang tách 2 bản vẽ riêng ({Path.GetFileName(item.DrawingPath)} và {Path.GetFileName(sib.DrawingPath)}). Kiểm tra xem có thể gộp chung bản vẽ (共通図) hay không."
+                        });
+                        changed = true;
+                    }
+                }
+
+                if (changed)
+                    FinalizeItemResult(item, "Assembly");
+            }
+        }
+
+        internal static List<SharedUnitMergeGroup> BuildSharedUnitMergeGroups(
+            List<DrawingCheckItemResult> items,
+            UnitAssemblyIndex unitIndex,
+            Dictionary<string, List<UnitDrawingCoverageEntry>> coverageByGoban,
+            HashSet<string> outsideSheetSummaryDrawingPaths = null,
+            HashSet<string> missingSummaryTableDrawingPaths = null)
+        {
+            var groups = new List<SharedUnitMergeGroup>();
+            if (items == null || unitIndex == null || unitIndex.Records == null || unitIndex.Records.Count < 2)
+                return groups;
+
+            var itemByRecord = new Dictionary<UnitAssemblyRecord, DrawingCheckItemResult>();
+            var matchedRecords = new List<UnitAssemblyRecord>();
+            foreach (DrawingCheckItemResult item in items)
+            {
+                if (item == null) continue;
+                UnitAssemblyRecord rec = unitIndex.FindByRowIndex(item.BomRowIndex)
+                    ?? unitIndex.FindByAssemblyPath(item.PartPath);
+                if (rec == null || !rec.HasComponentSignature || string.IsNullOrWhiteSpace(rec.ComponentSignature))
+                    continue;
+                if (!itemByRecord.ContainsKey(rec))
+                {
+                    itemByRecord[rec] = item;
+                    matchedRecords.Add(rec);
+                }
+            }
+
+            if (matchedRecords.Count < 2)
+                return groups;
+
+            var bySig = new Dictionary<string, List<UnitAssemblyRecord>>(StringComparer.OrdinalIgnoreCase);
+            foreach (UnitAssemblyRecord rec in matchedRecords)
+            {
+                List<UnitAssemblyRecord> list;
+                if (!bySig.TryGetValue(rec.ComponentSignature, out list))
+                {
+                    list = new List<UnitAssemblyRecord>();
+                    bySig[rec.ComponentSignature] = list;
+                }
+                list.Add(rec);
+            }
+
+            int groupSeq = 1;
+            foreach (KeyValuePair<string, List<UnitAssemblyRecord>> kv in bySig)
+            {
+                List<UnitAssemblyRecord> rawMembers = kv.Value;
+                if (rawMembers == null || rawMembers.Count < 2)
+                    continue;
+
+                var ordered = rawMembers
+                    .OrderBy(r =>
+                    {
+                        int n;
+                        return int.TryParse((r.BomItemNumber ?? "").Trim(), out n) ? n : int.MaxValue;
+                    })
+                    .ThenBy(r => r.BomRowIndex)
+                    .ThenBy(r => r.ComponentName, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+
+                var distinctGobans = ordered
+                    .Select(r => NormalizeGobanToken(r.Goban))
+                    .Where(g => !string.IsNullOrWhiteSpace(g))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                if (distinctGobans.Count < 2)
+                    continue;
+
+                var distinctDrawings = ordered
+                    .Where(r => !string.IsNullOrWhiteSpace(r.DrawingPath))
+                    .Select(r => SafeNormalizeFullPath(r.DrawingPath))
+                    .Where(p => !string.IsNullOrWhiteSpace(p))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                if (distinctDrawings.Count == 0)
+                    continue;
+
+                bool isSeparateDrawings = distinctDrawings.Count >= 2;
+                bool needsTableSync = false;
+                if (!isSeparateDrawings)
+                {
+                    string singleDrw = distinctDrawings[0];
+                    if ((outsideSheetSummaryDrawingPaths != null &&
+                         outsideSheetSummaryDrawingPaths.Contains(singleDrw)) ||
+                        (missingSummaryTableDrawingPaths != null &&
+                         missingSummaryTableDrawingPaths.Contains(singleDrw)))
+                    {
+                        continue;
+                    }
+
+                    foreach (UnitAssemblyRecord rec in ordered)
+                    {
+                        List<UnitDrawingCoverageEntry> covList = null;
+                        bool coveredOnSingleDrw =
+                            coverageByGoban != null &&
+                            !string.IsNullOrWhiteSpace(rec.GobanNormalized) &&
+                            coverageByGoban.TryGetValue(rec.GobanNormalized, out covList) &&
+                            covList != null &&
+                            covList.Any(c => c != null && PathsEqualSafe(c.SourceDrawingPath, singleDrw));
+
+                        if (!coveredOnSingleDrw)
+                        {
+                            needsTableSync = true;
+                            break;
+                        }
+
+                        DrawingCheckItemResult item;
+                        if (itemByRecord.TryGetValue(rec, out item) && item != null)
+                        {
+                            string tag = !string.IsNullOrWhiteSpace(rec.Goban) ? rec.Goban.Trim() : rec.GobanNormalized;
+                            bool hasActionableIssue = item.Fields.Any(f =>
+                                f != null &&
+                                (f.Status == DrawingBomCheckStatus.NG || f.Status == DrawingBomCheckStatus.Warning) &&
+                                !string.IsNullOrWhiteSpace(f.FieldName) &&
+                                (f.FieldName.StartsWith("ASM:共通図・漏れ", StringComparison.OrdinalIgnoreCase) ||
+                                 f.FieldName.StartsWith("ASM:共通図・重複", StringComparison.OrdinalIgnoreCase) ||
+                                 string.Equals(f.FieldName, "ASM:共通図", StringComparison.OrdinalIgnoreCase) ||
+                                 string.Equals(f.FieldName, "ASM:数量", StringComparison.OrdinalIgnoreCase) ||
+                                 string.Equals(f.FieldName, "ASM:数量 [" + tag + "]", StringComparison.OrdinalIgnoreCase) ||
+                                 string.Equals(f.FieldName, "ASM:合番", StringComparison.OrdinalIgnoreCase) ||
+                                 string.Equals(f.FieldName, "ASM:合番 [" + tag + "]", StringComparison.OrdinalIgnoreCase)));
+                            if (hasActionableIssue)
+                            {
+                                needsTableSync = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (!isSeparateDrawings && !needsTableSync)
+                    continue;
+
+                UnitAssemblyRecord firstWithDrw = ordered.FirstOrDefault(r => !string.IsNullOrWhiteSpace(r.DrawingPath));
+                var group = new SharedUnitMergeGroup
+                {
+                    GroupId = "G" + (groupSeq++).ToString(CultureInfo.InvariantCulture),
+                    ComponentSignature = kv.Key,
+                    Kind = isSeparateDrawings
+                        ? SharedUnitMergeGroupKind.SeparateDrawings
+                        : SharedUnitMergeGroupKind.MissingOrOutdatedTableRows,
+                    DefaultBaseDrawingPath = firstWithDrw != null ? firstWithDrw.DrawingPath : "",
+                    ReasonSummary = isSeparateDrawings
+                        ? ("Đang tách " + distinctDrawings.Count.ToString(CultureInfo.InvariantCulture) + " bản vẽ riêng dù cùng chi tiết con 3D & số lượng.")
+                        : "Đã có 1 bản vẽ nhưng bảng 合番 / 重量 / 数量 chưa đủ dòng hoặc lệch số lượng."
+                };
+
+                foreach (UnitAssemblyRecord rec in ordered)
+                    group.Members.Add(ToMergeMember(rec));
+
+                UnitAssemblyRecord partSource = ordered.FirstOrDefault(r => r.ChildPartCounts != null && r.ChildPartCounts.Count > 0);
+                if (partSource != null)
+                {
+                    foreach (SharedUnitPartCount pc in partSource.ChildPartCounts)
+                    {
+                        group.SharedParts.Add(new SharedUnitPartCount
+                        {
+                            FileName = pc.FileName,
+                            Configuration = pc.Configuration,
+                            Count = pc.Count
+                        });
+                    }
+                }
+
+                groups.Add(group);
+            }
+
+            return groups;
+        }
+
+        private static SharedUnitMergeMember ToMergeMember(UnitAssemblyRecord rec)
+        {
+            return new SharedUnitMergeMember
+            {
+                BomRowIndex = rec.BomRowIndex,
+                BomItemNumber = rec.BomItemNumber ?? "",
+                ComponentName = rec.ComponentName ?? "",
+                AssemblyPath = rec.AssemblyPath ?? "",
+                DrawingPath = rec.DrawingPath ?? "",
+                Goban = rec.Goban ?? "",
+                Weight = rec.Weight ?? "",
+                BomQuantity = rec.BomQuantity ?? "",
+                PropertyQuantity = rec.PropertyQuantity ?? "",
+                ComponentSignature = rec.ComponentSignature ?? ""
+            };
+        }
+
+        private static List<SharedUnitMergeMember> BuildBomUnitCatalog(UnitAssemblyIndex unitIndex)
+        {
+            var catalog = new List<SharedUnitMergeMember>();
+            if (unitIndex == null || unitIndex.Records == null || unitIndex.Records.Count == 0)
+                return catalog;
+
+            foreach (UnitAssemblyRecord rec in unitIndex.Records
+                .Where(r => r != null)
+                .OrderBy(r =>
+                {
+                    int n;
+                    return int.TryParse((r.BomItemNumber ?? "").Trim(), out n) ? n : int.MaxValue;
+                })
+                .ThenBy(r => r.BomRowIndex)
+                .ThenBy(r => r.ComponentName, StringComparer.OrdinalIgnoreCase))
+            {
+                catalog.Add(ToMergeMember(rec));
+            }
+            return catalog;
         }
 
         private static void ResolveAssemblyTableCells(
@@ -9107,7 +12101,7 @@ namespace ADDIN.Commands
 
             foreach (TableDiagnosticInfo table in tables)
             {
-                if (table == null || table.RowCount < 2)
+                if (table == null || table.RowCount < 1)
                     continue;
 
                 if (FindAssemblySummaryHeaderRow(table) >= 0)
@@ -9477,13 +12471,24 @@ namespace ADDIN.Commands
             return 1;
         }
 
+        private static string StripAssemblyFieldRowSuffix(string logicalName)
+        {
+            string s = (logicalName ?? "").Trim();
+            int bracketIdx = s.IndexOf(" [", StringComparison.Ordinal);
+            if (bracketIdx > 0 && s.EndsWith("]", StringComparison.Ordinal))
+                return s.Substring(0, bracketIdx).Trim();
+            return s;
+        }
+
         private static bool AreAssemblyValuesEquivalent(
             string logicalName,
             string drawingValue,
             string assemblyValue)
         {
-            if (string.Equals(logicalName, "板厚", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(logicalName, "重量", StringComparison.OrdinalIgnoreCase))
+            string baseLogicalName = StripAssemblyFieldRowSuffix(logicalName);
+
+            if (string.Equals(baseLogicalName, "板厚", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(baseLogicalName, "重量", StringComparison.OrdinalIgnoreCase))
             {
                 string d = Regex.Replace(drawingValue ?? "", @"[tTmM\s]", "").Trim();
                 string a = Regex.Replace(assemblyValue ?? "", @"[tTmM\s]", "").Trim();
@@ -9497,7 +12502,7 @@ namespace ADDIN.Commands
                 }
             }
 
-            if (string.Equals(logicalName, "重量", StringComparison.OrdinalIgnoreCase) &&
+            if (string.Equals(baseLogicalName, "重量", StringComparison.OrdinalIgnoreCase) &&
                 AreDisplayedMassValuesEquivalent(drawingValue, assemblyValue))
             {
                 return true;
@@ -9515,7 +12520,8 @@ namespace ADDIN.Commands
         private static void ApplyAssemblyMassLinkAudit(
             DrawingCheckItemResult itemResult,
             ModelDoc2 assemblyModel,
-            string configurationName)
+            string configurationName,
+            string targetFieldName = "ASM:重量")
         {
             if (itemResult == null || assemblyModel == null)
                 return;
@@ -9525,14 +12531,23 @@ namespace ADDIN.Commands
                 configurationName,
                 "重量");
 
-            if (audit == null || !audit.Exists || audit.IsLinked)
+            ApplyAssemblyMassLinkAuditFromAudit(itemResult, audit, targetFieldName);
+        }
+
+        private static void ApplyAssemblyMassLinkAuditFromAudit(
+            DrawingCheckItemResult itemResult,
+            ModelPropertyLinkAudit audit,
+            string targetFieldName = "ASM:重量")
+        {
+            if (itemResult == null || audit == null || !audit.Exists || audit.IsLinked)
                 return;
 
+            string fieldName = string.IsNullOrWhiteSpace(targetFieldName) ? "ASM:重量" : targetFieldName;
             DrawingBomFieldResult massField = null;
             foreach (DrawingBomFieldResult field in itemResult.Fields)
             {
                 if (field != null &&
-                    string.Equals(field.FieldName, "ASM:重量", StringComparison.OrdinalIgnoreCase))
+                    string.Equals(field.FieldName, fieldName, StringComparison.OrdinalIgnoreCase))
                 {
                     massField = field;
                     break;
@@ -9543,7 +12558,7 @@ namespace ADDIN.Commands
             {
                 massField = new DrawingBomFieldResult
                 {
-                    FieldName = "ASM:重量",
+                    FieldName = fieldName,
                     DrawingValue = "(Không đọc được từ Drawing)",
                     BomValue = string.IsNullOrWhiteSpace(audit.ResolvedValue)
                         ? audit.RawExpression
@@ -10816,7 +13831,8 @@ namespace ADDIN.Commands
             DrawingDoc drawing,
             string targetSheetName,
             ModelDoc2 drawingModel,
-            SheetFrameBounds frameBounds)
+            SheetFrameBounds frameBounds,
+            List<TableDiagnosticInfo> outsideSheetTables = null)
         {
             List<TableDiagnosticInfo> result = new List<TableDiagnosticInfo>();
             HashSet<ITableAnnotation> visited = new HashSet<ITableAnnotation>();
@@ -10850,7 +13866,8 @@ namespace ADDIN.Commands
                                             targetSheetName,
                                             tableCounter,
                                             drawingModel,
-                                            frameBounds);
+                                            frameBounds,
+                                            outsideSheetTables);
                                         if (info != null)
                                         {
                                             result.Add(info);
@@ -10957,13 +13974,36 @@ namespace ADDIN.Commands
             Match e = Regex.Match(expected ?? "", pattern, RegexOptions.IgnoreCase);
             if (!d.Success || !e.Success)
                 return false;
+            string dNum = d.Groups["number"].Value.Replace(',', '.');
+            string eNum = e.Groups["number"].Value.Replace(',', '.');
             decimal dv, ev;
             const NumberStyles styles = NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint;
-            if (!decimal.TryParse(d.Groups["number"].Value.Replace(',', '.'), styles, CultureInfo.InvariantCulture, out dv)
-                || !decimal.TryParse(e.Groups["number"].Value.Replace(',', '.'), styles, CultureInfo.InvariantCulture, out ev))
+            if (!decimal.TryParse(dNum, styles, CultureInfo.InvariantCulture, out dv)
+                || !decimal.TryParse(eNum, styles, CultureInfo.InvariantCulture, out ev))
                 return false;
-            // Compare numeric values exactly; formatting and trailing zeros may differ.
-            return dv == ev;
+            // Exact numeric equivalence (formatting and trailing zeros may differ).
+            if (dv == ev)
+                return true;
+            // Allow SOLIDWORKS display rounding when the Drawing displays fewer decimal places
+            // than the underlying Assembly property (e.g., 1.3(kg) vs 1.31, 1.0(kg) vs 0.95, 5.9(kg) vs 5.86).
+            int dDecimals = CountDecimalPlaces(dNum);
+            int eDecimals = CountDecimalPlaces(eNum);
+            if (dDecimals < eDecimals)
+            {
+                decimal roundedAway = Math.Round(ev, dDecimals, MidpointRounding.AwayFromZero);
+                decimal roundedEven = Math.Round(ev, dDecimals, MidpointRounding.ToEven);
+                if (dv == roundedAway || dv == roundedEven)
+                    return true;
+            }
+            return false;
+        }
+
+        private static int CountDecimalPlaces(string normalizedNumber)
+        {
+            if (string.IsNullOrWhiteSpace(normalizedNumber))
+                return 0;
+            int dot = normalizedNumber.IndexOf('.');
+            return dot < 0 ? 0 : Math.Max(0, normalizedNumber.Length - dot - 1);
         }
 
         private static bool ContainsTablePropertyExpression(string text)
@@ -10971,18 +14011,69 @@ namespace ADDIN.Commands
             return Regex.IsMatch(text ?? "", @"\$PRP(?:SHEET|MODEL|VIEW)?\s*:", RegexOptions.IgnoreCase);
         }
 
-        // Only used when a table's anchor is outside the sheet. Compare the
-        // actual table rectangle with sheet bounds rather than dropping it from
-        // an anchor-point test. Dimensions returned by the API are in meters.
-        // On unknown anchors / invalid dimensions, fail closed to avoid using
-        // content outside the sheet as Drawing evidence.
-        private static bool TableFootprintOverlapsSheet(
-            ITableAnnotation table, double x, double y, int rows, int columns,
-            SheetFrameBounds sheet, out string diagnostic)
+        internal static bool TryComputeTableFootprintFromDimensions(
+            double x, double y, double width, double height, int anchorType,
+            out double minX, out double maxX, out double minY, out double maxY,
+            out string diagnostic)
         {
+            minX = 0.0;
+            maxX = 0.0;
+            minY = 0.0;
+            maxY = 0.0;
+
+            if (!(width > 0.0 && height > 0.0) ||
+                double.IsNaN(width) || double.IsNaN(height) ||
+                double.IsInfinity(width) || double.IsInfinity(height) ||
+                double.IsNaN(x) || double.IsNaN(y) ||
+                double.IsInfinity(x) || double.IsInfinity(y))
+            {
+                diagnostic = "geometry=INVALID_DIM";
+                return false;
+            }
+
+            switch ((swBOMConfigurationAnchorType_e)anchorType)
+            {
+                case swBOMConfigurationAnchorType_e.swBOMConfigurationAnchor_TopLeft:
+                    minX = x; maxX = x + width;
+                    minY = y - height; maxY = y;
+                    break;
+                case swBOMConfigurationAnchorType_e.swBOMConfigurationAnchor_TopRight:
+                    minX = x - width; maxX = x;
+                    minY = y - height; maxY = y;
+                    break;
+                case swBOMConfigurationAnchorType_e.swBOMConfigurationAnchor_BottomLeft:
+                    minX = x; maxX = x + width;
+                    minY = y; maxY = y + height;
+                    break;
+                case swBOMConfigurationAnchorType_e.swBOMConfigurationAnchor_BottomRight:
+                    minX = x - width; maxX = x;
+                    minY = y; maxY = y + height;
+                    break;
+                default:
+                    diagnostic = "anchorType=" + anchorType + " unsupported";
+                    return false;
+            }
+
+            diagnostic = "anchorType=" + anchorType +
+                " X=[" + minX.ToString("F6", CultureInfo.InvariantCulture) +
+                "," + maxX.ToString("F6", CultureInfo.InvariantCulture) +
+                "] Y=[" + minY.ToString("F6", CultureInfo.InvariantCulture) +
+                "," + maxY.ToString("F6", CultureInfo.InvariantCulture) + "]";
+            return true;
+        }
+
+        private static bool ComputeTableFootprintRect(
+            ITableAnnotation table, double x, double y, int rows, int columns,
+            out double minX, out double maxX, out double minY, out double maxY,
+            out string diagnostic)
+        {
+            minX = 0.0;
+            maxX = 0.0;
+            minY = 0.0;
+            maxY = 0.0;
             diagnostic = "geometry=UNAVAILABLE";
-            if (table == null || sheet == null || !sheet.IsValid ||
-                rows < 1 || columns < 1 || rows > 500 || columns > 500)
+
+            if (table == null || rows < 1 || columns < 1 || rows > 500 || columns > 500)
                 return false;
 
             try
@@ -10992,54 +14083,263 @@ namespace ADDIN.Commands
                     width += table.GetColumnWidth(c);
                 for (int r = 0; r < rows; r++)
                     height += table.GetRowHeight(r);
-                if (!(width > 0.0 && height > 0.0) ||
-                    double.IsNaN(width) || double.IsNaN(height) ||
-                    double.IsInfinity(width) || double.IsInfinity(height))
-                    return false;
 
-                double minX, maxX, minY, maxY;
                 int anchorType = table.AnchorType;
-                switch ((swBOMConfigurationAnchorType_e)anchorType)
-                {
-                    case swBOMConfigurationAnchorType_e.swBOMConfigurationAnchor_TopLeft:
-                        minX = x; maxX = x + width;
-                        minY = y - height; maxY = y;
-                        break;
-                    case swBOMConfigurationAnchorType_e.swBOMConfigurationAnchor_TopRight:
-                        minX = x - width; maxX = x;
-                        minY = y - height; maxY = y;
-                        break;
-                    case swBOMConfigurationAnchorType_e.swBOMConfigurationAnchor_BottomLeft:
-                        minX = x; maxX = x + width;
-                        minY = y; maxY = y + height;
-                        break;
-                    case swBOMConfigurationAnchorType_e.swBOMConfigurationAnchor_BottomRight:
-                        minX = x - width; maxX = x;
-                        minY = y; maxY = y + height;
-                        break;
-                    default:
-                        diagnostic = "anchorType=" + anchorType + " unsupported";
-                        return false;
-                }
-
-                // Rectangle intersection is not evidence that every cell is
-                // visible. Subsequent parsing still requires the exact 合番
-                // header and the Drawing's own displayed cell value.
-                bool overlaps = maxX >= sheet.MinX - DrawingFrameEpsilon &&
-                    minX <= sheet.MaxX + DrawingFrameEpsilon &&
-                    maxY >= sheet.MinY - DrawingFrameEpsilon &&
-                    minY <= sheet.MaxY + DrawingFrameEpsilon;
-                diagnostic = "anchorType=" + anchorType +
-                    " X=[" + minX.ToString("F6", CultureInfo.InvariantCulture) +
-                    "," + maxX.ToString("F6", CultureInfo.InvariantCulture) +
-                    "] Y=[" + minY.ToString("F6", CultureInfo.InvariantCulture) +
-                    "," + maxY.ToString("F6", CultureInfo.InvariantCulture) + "]";
-                return overlaps;
+                return TryComputeTableFootprintFromDimensions(
+                    x, y, width, height, anchorType,
+                    out minX, out maxX, out minY, out maxY, out diagnostic);
             }
             catch (Exception e)
             {
                 diagnostic = "geometry=ERROR " + e.GetType().Name;
                 return false;
+            }
+        }
+
+        internal static void EvaluateTableRectBoundary(
+            double minX, double maxX, double minY, double maxY,
+            double sheetMinX, double sheetMinY, double sheetMaxX, double sheetMaxY,
+            out bool intersectsSheet, out bool isPartiallyOutside)
+        {
+            intersectsSheet =
+                maxX >= sheetMinX - DrawingFrameEpsilon &&
+                minX <= sheetMaxX + DrawingFrameEpsilon &&
+                maxY >= sheetMinY - DrawingFrameEpsilon &&
+                minY <= sheetMaxY + DrawingFrameEpsilon;
+
+            if (!intersectsSheet)
+            {
+                isPartiallyOutside = false;
+                return;
+            }
+
+            bool fullyInside =
+                minX >= sheetMinX - DrawingFrameEpsilon &&
+                maxX <= sheetMaxX + DrawingFrameEpsilon &&
+                minY >= sheetMinY - DrawingFrameEpsilon &&
+                maxY <= sheetMaxY + DrawingFrameEpsilon;
+
+            isPartiallyOutside = !fullyInside;
+        }
+
+        private static void EvaluateTableSheetBoundary(
+            double minX, double maxX, double minY, double maxY,
+            SheetFrameBounds sheet,
+            out bool intersectsSheet, out bool isPartiallyOutside)
+        {
+            if (sheet == null || !sheet.IsValid)
+            {
+                intersectsSheet = true;
+                isPartiallyOutside = false;
+                return;
+            }
+
+            EvaluateTableRectBoundary(
+                minX, maxX, minY, maxY,
+                sheet.MinX, sheet.MinY, sheet.MaxX, sheet.MaxY,
+                out intersectsSheet, out isPartiallyOutside);
+        }
+
+        internal static bool TablesOverlapSignificantly(
+            double aMinX, double aMinY, double aMaxX, double aMaxY,
+            double bMinX, double bMinY, double bMaxX, double bMaxY,
+            double minOverlapMeters = 0.001)
+        {
+            double overlapW = Math.Min(aMaxX, bMaxX) - Math.Max(aMinX, bMinX);
+            double overlapH = Math.Min(aMaxY, bMaxY) - Math.Max(aMinY, bMinY);
+            return overlapW > minOverlapMeters && overlapH > minOverlapMeters;
+        }
+
+        internal static string DescribeSheetOverflow(
+            double minX, double maxX, double minY, double maxY,
+            double sheetMinX, double sheetMinY, double sheetMaxX, double sheetMaxY)
+        {
+            List<string> edges = new List<string>();
+            if (minX < sheetMinX - DrawingFrameEpsilon)
+                edges.Add("trái " + ((sheetMinX - minX) * 1000.0).ToString("0.0", CultureInfo.InvariantCulture) + "mm");
+            if (maxX > sheetMaxX + DrawingFrameEpsilon)
+                edges.Add("phải " + ((maxX - sheetMaxX) * 1000.0).ToString("0.0", CultureInfo.InvariantCulture) + "mm");
+            if (minY < sheetMinY - DrawingFrameEpsilon)
+                edges.Add("dưới " + ((sheetMinY - minY) * 1000.0).ToString("0.0", CultureInfo.InvariantCulture) + "mm");
+            if (maxY > sheetMaxY + DrawingFrameEpsilon)
+                edges.Add("trên " + ((maxY - sheetMaxY) * 1000.0).ToString("0.0", CultureInfo.InvariantCulture) + "mm");
+            return edges.Count > 0 ? string.Join(", ", edges) : "";
+        }
+
+        private static string GetTableCombinedNormalizedText(TableDiagnosticInfo table)
+        {
+            if (table == null || table.Cells == null)
+                return "";
+
+            StringBuilder sb = new StringBuilder();
+            foreach (TableCellDiagnosticInfo c in table.Cells)
+            {
+                if (c == null)
+                    continue;
+                string txt = CleanTableCellText(c.DisplayedText);
+                if (!string.IsNullOrWhiteSpace(txt))
+                    sb.Append(' ').Append(txt);
+            }
+            return NormalizeText(sb.ToString());
+        }
+
+        private static bool IsStandardDrawingTable(TableDiagnosticInfo table)
+        {
+            string norm = GetTableCombinedNormalizedText(table);
+            if (string.IsNullOrWhiteSpace(norm))
+                return false;
+
+            return norm.Contains("合番") ||
+                   norm.Contains("部品番号") ||
+                   norm.Contains("承認") ||
+                   norm.Contains("検品") ||
+                   ((norm.Contains("重量") || norm.Contains("数量")) && table.RowCount >= 2 && table.ColumnCount >= 2);
+        }
+
+        private static string GetFriendlyTableLabel(TableDiagnosticInfo table)
+        {
+            if (table == null)
+                return "Bảng";
+
+            string norm = GetTableCombinedNormalizedText(table);
+            if (norm.Contains("合番") || (norm.Contains("重量") && norm.Contains("数量")))
+                return "Bảng 合番 / 重量 / 数量";
+            if (norm.Contains("部品番号"))
+                return "Bảng 部品番号 / 数量";
+            if (norm.Contains("承認") || norm.Contains("検品"))
+                return "Bảng 承認者 / 検品者";
+            if (!string.IsNullOrWhiteSpace(table.Name))
+                return "Bảng " + table.Name.Trim();
+            return "Bảng Drawing";
+        }
+
+        private static void AddPartTableBoundaryChecks(
+            DrawingCheckItemResult itemResult,
+            List<TableDiagnosticInfo> insideTables,
+            List<TableDiagnosticInfo> outsideSheetTables,
+            SheetFrameBounds frameBounds)
+        {
+            if (itemResult == null || frameBounds == null || !frameBounds.IsValid)
+                return;
+
+            double sheetW = frameBounds.MaxX - frameBounds.MinX;
+            double sheetH = frameBounds.MaxY - frameBounds.MinY;
+            string sheetSizeText = $"{sheetW * 1000.0:0}×{sheetH * 1000.0:0}mm";
+
+            if (insideTables != null)
+            {
+                foreach (TableDiagnosticInfo t in insideTables)
+                {
+                    if (t == null || !t.IsPartiallyOutsideSheet)
+                        continue;
+
+                    string label = GetFriendlyTableLabel(t);
+                    string overflowDesc = t.HasFootprint
+                        ? DescribeSheetOverflow(t.MinX, t.MaxX, t.MinY, t.MaxY, frameBounds.MinX, frameBounds.MinY, frameBounds.MaxX, frameBounds.MaxY)
+                        : "";
+                    string fieldName = string.IsNullOrWhiteSpace(label) ? "表枠外" : $"表枠外 [{label}]";
+                    itemResult.Fields.Add(new DrawingBomFieldResult
+                    {
+                        FieldName = fieldName,
+                        DrawingValue = $"Tràn khỏi mép khung ({(string.IsNullOrWhiteSpace(overflowDesc) ? "ngoài khổ giấy" : overflowDesc)})",
+                        BomValue = $"Trong khổ giấy {sheetSizeText}",
+                        Source = "DRAWING_TABLE_OUTSIDE_SHEET",
+                        Status = DrawingBomCheckStatus.NG,
+                        HasDrawingLocation = t.HasPosition,
+                        DrawingX = t.X,
+                        DrawingY = t.Y,
+                        DrawingViewName = t.ViewName ?? "",
+                        Message =
+                            $"{label} bị tràn một phần ra ngoài phạm vi khung bản vẽ ({sheetSizeText}): {overflowDesc}. " +
+                            "Cần kéo bảng vào hoàn toàn trong khung bản vẽ."
+                    });
+                }
+            }
+
+            if (outsideSheetTables != null)
+            {
+                foreach (TableDiagnosticInfo t in outsideSheetTables)
+                {
+                    if (t == null || !IsStandardDrawingTable(t))
+                        continue;
+
+                    string label = GetFriendlyTableLabel(t);
+                    string posText = $"X={t.X * 1000.0:0.0}mm, Y={t.Y * 1000.0:0.0}mm";
+                    itemResult.Fields.Add(new DrawingBomFieldResult
+                    {
+                        FieldName = $"表枠外 [{label}]",
+                        DrawingValue = $"Ngoài khung bản vẽ ({posText})",
+                        BomValue = $"Trong khổ giấy {sheetSizeText}",
+                        Source = "DRAWING_TABLE_OUTSIDE_SHEET",
+                        Status = DrawingBomCheckStatus.NG,
+                        HasDrawingLocation = t.HasPosition,
+                        DrawingX = t.X,
+                        DrawingY = t.Y,
+                        DrawingViewName = t.ViewName ?? "",
+                        Message =
+                            $"{label} đang nằm hoàn toàn ngoài khung bản vẽ tại ({posText}; khổ giấy {sheetSizeText}). " +
+                            "Cần đưa bảng vào trong khung bản vẽ."
+                    });
+                }
+            }
+        }
+
+        private static void PopulateTableCells(
+            ITableAnnotation table,
+            TableDiagnosticInfo tableInfo,
+            int rowCount,
+            int colCount,
+            double tableX,
+            double tableY)
+        {
+            for (int r = 0; r < rowCount; r++)
+            {
+                for (int c = 0; c < colCount; c++)
+                {
+                    // Drawing evidence must come from the cell display, independently
+                    // of the model property used for the expected value.
+                    string apiDisplayedText = "";
+                    string apiDisplayedTextWithHidden = "";
+                    string rawText = "";
+                    bool rawReadSucceeded = false;
+                    try { apiDisplayedText = table.get_DisplayedText2(r, c, false) ?? ""; } catch { }
+                    try { apiDisplayedTextWithHidden = table.get_DisplayedText2(r, c, true) ?? ""; } catch { }
+                    try { rawText = table.get_Text(r, c) ?? ""; rawReadSucceeded = true; } catch { }
+
+                    string valueSource;
+                    string displayText = SelectDrawingTableText(
+                        apiDisplayedText, apiDisplayedTextWithHidden, rawText, out valueSource);
+                    if (valueSource == "DRAWING_DISPLAY_UNAVAILABLE")
+                    {
+                        // Older display accessor is a separate drawing-side fallback.
+                        string legacyDisplay = "";
+                        try { legacyDisplay = table.get_DisplayedText(r, c) ?? ""; } catch { }
+                        if (!string.IsNullOrWhiteSpace(legacyDisplay)
+                            && !ContainsTablePropertyExpression(legacyDisplay))
+                        {
+                            displayText = legacyDisplay;
+                            valueSource = "DISPLAYED_TEXT_LEGACY";
+                        }
+                    }
+
+                    // Không suy diễn vị trí cell từ table anchor.
+                    // AnchorType của SolidWorks có thể là TopLeft/TopRight/BottomLeft/BottomRight;
+                    // phép cộng/trừ width/height cũ làm sai tọa độ và loại nhầm toàn bộ table.
+                    // Dùng anchor làm vị trí navigation ổn định cho mọi cell.
+                    tableInfo.Cells.Add(new TableCellDiagnosticInfo
+                    {
+                        Row = r,
+                        Column = c,
+                        DisplayedText = displayText,
+                        ApiDisplayedText = apiDisplayedText,
+                        ApiDisplayedTextWithHidden = apiDisplayedTextWithHidden,
+                        RawText = rawText,
+                        RawTextReadSucceeded = rawReadSucceeded,
+                        ValueSource = valueSource,
+                        X = tableX,
+                        Y = tableY
+                    });
+                }
             }
         }
 
@@ -11049,7 +14349,8 @@ namespace ADDIN.Commands
             string sheetName,
             int index,
             ModelDoc2 drawingModel,
-            SheetFrameBounds frameBounds)
+            SheetFrameBounds frameBounds,
+            List<TableDiagnosticInfo> outsideSheetTables = null)
         {
             if (table == null)
                 return null;
@@ -11081,13 +14382,55 @@ namespace ADDIN.Commands
                 {
                 }
 
+                bool isSplitTable = false;
+                try
+                {
+                    int splitIdx = 0, splitCount = 0, splitStart = 0, splitEnd = 0;
+                    int splitStatus = table.GetSplitInformation(ref splitIdx, ref splitCount, ref splitStart, ref splitEnd);
+                    isSplitTable = splitStatus != (int)swTableSplitDirection_e.swTableSplit_None || splitCount > 1;
+                }
+                catch { }
+
+                int totalRowCount = rowCount;
+                try
+                {
+                    int trc = table.TotalRowCount;
+                    if (trc > totalRowCount)
+                        totalRowCount = trc;
+                }
+                catch { }
+
+                List<int> hiddenRowIndices = new List<int>();
+                if (totalRowCount > 0 && totalRowCount <= 500)
+                {
+                    for (int r = 0; r < totalRowCount; r++)
+                    {
+                        try
+                        {
+                            if (table.get_RowHidden(r))
+                                hiddenRowIndices.Add(r);
+                        }
+                        catch { }
+                    }
+                }
+                int hiddenRowCount = Math.Max(hiddenRowIndices.Count, Math.Max(0, totalRowCount - rowCount));
+
+                double minX = 0.0, maxX = 0.0, minY = 0.0, maxY = 0.0;
+                bool hasFootprint = false;
+                string footprintDetails = "";
+                if (tableHasPosition)
+                {
+                    hasFootprint = ComputeTableFootprintRect(
+                        table, tableX, tableY, rowCount, colCount,
+                        out minX, out maxX, out minY, out maxY, out footprintDetails);
+                }
+
+                bool isPartiallyOutside = false;
+
                 // IMPORTANT — FRAME FILTER FOR TABLES:
                 // Annotation.GetPosition() là ANCHOR của bảng, không bảo đảm là góc trái-trên.
-                // Nếu tự cộng/trừ width/height để suy ra tâm từng cell, bảng neo BottomRight/TopRight
-                // có thể bị tính X/Y ra ngoài Sheet dù bảng đang nằm hoàn toàn trong khung.
-                // Vì vậy phạm vi Sheet của TABLE được quyết định bằng chính anchor của table.
-                // X/Y của từng cell chỉ dùng cho navigation và cũng fallback về anchor,
-                // KHÔNG dùng để quyết định cell có nằm trong khung hay không.
+                // Kiểm tra phạm vi Sheet bằng hình chữ nhật thực tế của bảng (footprint) khi đọc được,
+                // giữ bảng đang cắt một phần vào khung để parser đọc và báo lỗi tràn khung rõ ràng.
                 if (frameBounds != null && frameBounds.IsValid)
                 {
                     if (tableHasPosition)
@@ -11095,31 +14438,59 @@ namespace ADDIN.Commands
                         bool tableAnchorInside =
                             frameBounds.Contains(tableX, tableY);
 
+                        bool intersectsSheet = tableAnchorInside;
+                        if (hasFootprint)
+                        {
+                            EvaluateTableSheetBoundary(
+                                minX, maxX, minY, maxY,
+                                frameBounds,
+                                out intersectsSheet,
+                                out isPartiallyOutside);
+                        }
+
                         LogDebug(
                             $"[TABLE FRAME] table={index} " +
                             $"anchorX={tableX:F6} anchorY={tableY:F6} " +
-                            $"inside={tableAnchorInside} rows={rowCount} cols={colCount}");
+                            $"anchorInside={tableAnchorInside} intersects={intersectsSheet} partial={isPartiallyOutside} " +
+                            $"split={isSplitTable} hiddenRows={hiddenRowCount} totalRows={totalRowCount} rows={rowCount} cols={colCount} {footprintDetails}");
+
+                        if (!intersectsSheet)
+                        {
+                            LogDebug(
+                                $"[TABLE FRAME FILTER] table={index} " +
+                                "SKIP_TABLE reason=FOOTPRINT_OUTSIDE_SHEET");
+                            if (outsideSheetTables != null && rowCount >= 1 && colCount >= 1)
+                            {
+                                var outsideInfo = new TableDiagnosticInfo
+                                {
+                                    Index = index,
+                                    Name = annName,
+                                    ViewName = viewName,
+                                    SheetName = sheetName,
+                                    RowCount = rowCount,
+                                    ColumnCount = colCount,
+                                    HasPosition = tableHasPosition,
+                                    X = tableX,
+                                    Y = tableY,
+                                    HasFootprint = hasFootprint,
+                                    MinX = minX,
+                                    MaxX = maxX,
+                                    MinY = minY,
+                                    MaxY = maxY,
+                                    IsOutsideSheet = true,
+                                    IsPartiallyOutsideSheet = false,
+                                    IsSplitTable = isSplitTable,
+                                    HiddenRowCount = hiddenRowCount
+                                };
+                                outsideInfo.HiddenRowIndices.AddRange(hiddenRowIndices);
+                                PopulateTableCells(table, outsideInfo, rowCount, colCount, tableX, tableY);
+                                outsideSheetTables.Add(outsideInfo);
+                            }
+                            return null;
+                        }
 
                         if (!tableAnchorInside)
                         {
-                            // GetPosition() refers to AnchorType, not necessarily the
-                            // top-left corner. A BottomLeft/BottomRight anchor may be
-                            // a few mm below Y=0 while table cells remain on the sheet.
-                            // Use real row/column dimensions and anchor orientation.
-                            string footprintDetails;
-                            bool footprintOverlaps = TableFootprintOverlapsSheet(
-                                table, tableX, tableY, rowCount, colCount,
-                                frameBounds, out footprintDetails);
-                            LogDebug(
-                                $"[TABLE FRAME FOOTPRINT] table={index} " +
-                                $"intersects={footprintOverlaps} {footprintDetails}");
-                            if (!footprintOverlaps)
-                            {
-                                LogDebug(
-                                    $"[TABLE FRAME FILTER] table={index} " +
-                                    "SKIP_TABLE reason=FOOTPRINT_OUTSIDE_SHEET");
-                                return null;
-                            }
                             LogDebug(
                                 $"[TABLE FRAME RECOVER] table={index} " +
                                 "anchor outside but table footprint intersects sheet");
@@ -11144,61 +14515,20 @@ namespace ADDIN.Commands
                     ColumnCount = colCount,
                     HasPosition = tableHasPosition,
                     X = tableX,
-                    Y = tableY
+                    Y = tableY,
+                    HasFootprint = hasFootprint,
+                    MinX = minX,
+                    MaxX = maxX,
+                    MinY = minY,
+                    MaxY = maxY,
+                    IsOutsideSheet = false,
+                    IsPartiallyOutsideSheet = isPartiallyOutside,
+                    IsSplitTable = isSplitTable,
+                    HiddenRowCount = hiddenRowCount
                 };
+                tableInfo.HiddenRowIndices.AddRange(hiddenRowIndices);
 
-                for (int r = 0; r < rowCount; r++)
-                {
-                    for (int c = 0; c < colCount; c++)
-                    {
-                        // Drawing evidence must come from the cell display, independently
-                        // of the model property used for the expected value.
-                        string apiDisplayedText = "";
-                        string apiDisplayedTextWithHidden = "";
-                        string rawText = "";
-                        bool rawReadSucceeded = false;
-                        try { apiDisplayedText = table.get_DisplayedText2(r, c, false) ?? ""; } catch { }
-                        try { apiDisplayedTextWithHidden = table.get_DisplayedText2(r, c, true) ?? ""; } catch { }
-                        try { rawText = table.get_Text(r, c) ?? ""; rawReadSucceeded = true; } catch { }
-
-                        string valueSource;
-                        string displayText = SelectDrawingTableText(
-                            apiDisplayedText, apiDisplayedTextWithHidden, rawText, out valueSource);
-                        if (valueSource == "DRAWING_DISPLAY_UNAVAILABLE")
-                        {
-                            // Older display accessor is a separate drawing-side fallback.
-                            string legacyDisplay = "";
-                            try { legacyDisplay = table.get_DisplayedText(r, c) ?? ""; } catch { }
-                            if (!string.IsNullOrWhiteSpace(legacyDisplay)
-                                && !ContainsTablePropertyExpression(legacyDisplay))
-                            {
-                                displayText = legacyDisplay;
-                                valueSource = "DISPLAYED_TEXT_LEGACY";
-                            }
-                        }
-
-                        // Không suy diễn vị trí cell từ table anchor.
-                        // AnchorType của SolidWorks có thể là TopLeft/TopRight/BottomLeft/BottomRight;
-                        // phép cộng/trừ width/height cũ làm sai tọa độ và loại nhầm toàn bộ table.
-                        // Dùng anchor làm vị trí navigation ổn định cho mọi cell.
-                        double cellX = tableX;
-                        double cellY = tableY;
-
-                        tableInfo.Cells.Add(new TableCellDiagnosticInfo
-                        {
-                            Row = r,
-                            Column = c,
-                            DisplayedText = displayText,
-                            ApiDisplayedText = apiDisplayedText,
-                            ApiDisplayedTextWithHidden = apiDisplayedTextWithHidden,
-                            RawText = rawText,
-                            RawTextReadSucceeded = rawReadSucceeded,
-                            ValueSource = valueSource,
-                            X = cellX,
-                            Y = cellY
-                        });
-                    }
-                }
+                PopulateTableCells(table, tableInfo, rowCount, colCount, tableX, tableY);
 
                 if (frameBounds != null && frameBounds.IsValid)
                 {
@@ -11812,6 +15142,65 @@ namespace ADDIN.Commands
             }
 
             return sb.ToString();
+        }
+
+        internal SharedUnitMergeExecutionSummary ExecuteSharedUnitMerges(
+            IList<SharedUnitMergeRequest> requests,
+            DrawingBatchCheckResult batchResult)
+        {
+            return SharedUnitDrawingMerger.Execute(swApp, requests, batchResult);
+        }
+
+        internal DrawingAibanTableSnapshot ReadCurrentAibanTableSnapshot(
+            string drawingPath,
+            IList<SharedUnitMergeMember> bomUnitCatalog = null)
+        {
+            SharedUnitDrawingMerger.RefreshMissingOrStaleCatalogProperties(swApp, bomUnitCatalog);
+            return SharedUnitDrawingMerger.ReadCurrentAibanRows(swApp, drawingPath);
+        }
+
+        internal DirectAibanTableEditOutcome ExecuteDirectAibanTableEdit(
+            DirectAibanTableEditRequest request,
+            DrawingBatchCheckResult batchResult)
+        {
+            return SharedUnitDrawingMerger.ExecuteDirectTableEdit(swApp, request, batchResult);
+        }
+
+        internal void OpenModelOrDrawingForInspection(string drawingPath, string assemblyPath)
+        {
+            if (!string.IsNullOrWhiteSpace(drawingPath) && File.Exists(drawingPath))
+            {
+                OpenDrawingForReview(drawingPath).ViewZoomtofit2();
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(assemblyPath) || !File.Exists(assemblyPath))
+                throw new FileNotFoundException("Không tìm thấy file bản vẽ hoặc Assembly để mở xem.");
+
+            string fullAsmPath = Path.GetFullPath(assemblyPath);
+            ModelDoc2 asmDoc = swApp.GetOpenDocumentByName(fullAsmPath) as ModelDoc2;
+            if (asmDoc == null)
+            {
+                int errors = 0, warnings = 0;
+                asmDoc = swApp.OpenDoc6(
+                    fullAsmPath,
+                    (int)swDocumentTypes_e.swDocASSEMBLY,
+                    (int)swOpenDocOptions_e.swOpenDocOptions_Silent,
+                    "",
+                    ref errors,
+                    ref warnings) as ModelDoc2;
+                if (asmDoc == null)
+                    throw new InvalidOperationException("Không mở được Assembly (" + errors + ").");
+            }
+
+            int actErr = 0;
+            swApp.ActivateDoc3(
+                asmDoc.GetTitle(),
+                false,
+                (int)swRebuildOnActivation_e.swDontRebuildActiveDoc,
+                ref actErr);
+            ModelDoc2 active = swApp.ActiveDoc as ModelDoc2;
+            active?.ViewZoomtofit2();
         }
 
         internal ModelDoc2 OpenDrawingForReview(string drawingPath)
@@ -12877,6 +16266,16 @@ namespace ADDIN.Commands
             public bool HasPosition { get; set; }
             public double X { get; set; }
             public double Y { get; set; }
+            public bool HasFootprint { get; set; }
+            public double MinX { get; set; }
+            public double MaxX { get; set; }
+            public double MinY { get; set; }
+            public double MaxY { get; set; }
+            public bool IsOutsideSheet { get; set; }
+            public bool IsPartiallyOutsideSheet { get; set; }
+            public bool IsSplitTable { get; set; }
+            public int HiddenRowCount { get; set; }
+            public List<int> HiddenRowIndices { get; } = new List<int>();
             public List<TableCellDiagnosticInfo> Cells { get; } = new List<TableCellDiagnosticInfo>();
         }
 

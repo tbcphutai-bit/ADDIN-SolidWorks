@@ -60,6 +60,7 @@ namespace ADDIN.UI
 
         private string detailGrooveText = "";
 
+        private string detailSettingLabel = "Table:";
         private string detailTableText = "";
 
         private string detailIssueText = "";
@@ -1120,7 +1121,7 @@ namespace ADDIN.UI
 
                 {
 
-                    string value = row.ValueMm.HasValue ? Format(row.ValueMm) : row.IsGrooveTable || !string.IsNullOrWhiteSpace(row.TableError) ? "?" : "—";
+                    string value = row.IsArc ? "—" : row.ValueMm.HasValue ? Format(row.ValueMm) : row.IsGrooveTable || !string.IsNullOrWhiteSpace(row.TableError) ? "?" : "—";
 
                     int index = gridBends.Rows.Add(gridBends.Rows.Count + 1, FeatureName(row), Clean(row.FeatureType), value, "", ChoiceForKind(row.Kind));
 
@@ -1132,7 +1133,9 @@ namespace ADDIN.UI
 
                     viewRow.Cells[colType.Index].ToolTipText = row.FeatureType;
 
-                    viewRow.Cells[colValue.Index].ToolTipText = "V-Cut (残厚): " + value + " mm\r\n" + row.TableSource + ": " + row.Table;
+                    viewRow.Cells[colValue.Index].ToolTipText = row.IsArc
+                        ? "Cung R · " + row.ArcSetting + " (" + row.TableSource + ")"
+                        : "V-Cut (残厚): " + value + " mm\r\n" + row.TableSource + ": " + row.Table;
 
                     ConfigureAssignmentCell(viewRow);
 
@@ -1280,7 +1283,7 @@ namespace ADDIN.UI
 
             lblSummary.Invalidate();
 
-            string tip = "✓ Saved   ·   … Pending   ·   ✕ NG   ·   — Normal bend";
+            string tip = "✓ OK   ·   … Pending   ·   ✕ NG   ·   — Normal bend";
 
             if (orphanProps.Count > 0)
 
@@ -1636,7 +1639,8 @@ namespace ADDIN.UI
 
             detailGrooveText = row.ValueMm.HasValue ? Format(row.ValueMm) + " mm" : "";
 
-            detailTableText = tableName;
+            detailSettingLabel = row.IsArc ? "Cung R:" : "Table:";
+            detailTableText = row.IsArc ? row.ArcSetting + "   ·   " + row.TableSource : tableName;
 
             detailIssueText = (ng || hasTableError)
 
@@ -1650,11 +1654,12 @@ namespace ADDIN.UI
 
                 "Angle (角度): " + detailAngleText + "   R: " + detailRadiusText + " mm\r\n" +
 
-                "Thickness (板厚): " + Format(row.ModelThicknessMm) + " mm   Table (表): " + Format(row.TableThicknessMm) + " mm\r\n" +
-
-                "Bend table: " + tableName + " (" + Clean(row.TableSource) + ")\r\n" +
-
-                (row.IsGrooveTable ? "V-Cut (残厚): " + Format(row.ValueMm) + " mm   " : "Normal bend   ") +
+                "Thickness (板厚): " + Format(row.ModelThicknessMm) + " mm   " +
+                (row.IsArc
+                    ? "Cung R · " + detailTableText + "\r\nYêu cầu K = 0.5   "
+                    : "Table (表): " + Format(row.TableThicknessMm) + " mm\r\n" +
+                        "Bend table: " + tableName + " (" + Clean(row.TableSource) + ")\r\n" +
+                        (row.IsGrooveTable ? "V-Cut (残厚): " + Format(row.ValueMm) + " mm   " : "Normal bend   ")) +
 
                 "Mark: " + ChoiceForKind(row.Kind) + "\r\n" +
 
@@ -1852,7 +1857,7 @@ namespace ADDIN.UI
 
             int y2 = y1 + rowH + 2;
 
-            DrawKeyValueSegment(g, "Table:", detailTableText, labelFont, valueFont, labelColor, valueColor, 0, y2, rowH, w);
+            DrawKeyValueSegment(g, detailSettingLabel, detailTableText, labelFont, valueFont, labelColor, valueColor, 0, y2, rowH, w);
 
 
 
@@ -1960,10 +1965,13 @@ namespace ADDIN.UI
 
             string status;
 
-            if (issue != VCutBendIssue.None) status = "NG · " + IssueLabel(issue);
+            if (issue != VCutBendIssue.None) status = row.IsArc
+                ? VCutPropertySetupCommand.GetDraftIssueMessage(row, issue)
+                : "NG · " + IssueLabel(issue);
 
             else if (!string.Equals(row.Kind, row.OriginalKind, StringComparison.Ordinal)) status = "Pending save";
 
+            else if (row.IsArc) status = "OK · Cung R · " + row.ArcSetting;
             else if (string.IsNullOrEmpty(row.Kind)) status = "Normal bend";
 
             else

@@ -32,8 +32,17 @@ namespace ADDIN.Commands
         private bool visibilityPending;
         private int visibilityQueries;
         private readonly Stopwatch visibilityClock = new Stopwatch();
+        private ModelView reviewMarkerView;
+        private DModelViewEvents_Event reviewMarkerEvents;
+        private CheckHoleViewportLayer reviewMarkerLayer;
+        private Bitmap reviewMarkerBitmap;
+        private IntPtr reviewViewHandle;
+        private double[] reviewMarkerAnchor;
+        private Point? reviewMarkerScreenPoint;
+        private bool reviewMarkerPosted;
 
         public bool ShowTransientMarkers { get; set; } = true;
+        private bool UseReviewMarker => AutoCreateMarkers || HasNativeSketchReport;
 
         private sealed class ViewBookmark
         {
@@ -50,25 +59,16 @@ namespace ADDIN.Commands
         private void SetProductionPreviewVisible(bool visible)
         {
             ShowTransientMarkers = visible;
-            if (HasNativeSketchReport)
+            if (!visible) HideReviewMarker();
+            try
             {
-                try
-                {
-                    if (visible && reviewDrawnPointId != reviewPoint?.Id)
-                    {
-                        ValidateReportView();
-                        bool wasRunning = running;
-                        running = true;
-                        try { SyncReviewSketch(reviewPoint); }
-                        finally { running = wasRunning; FlushReportInvalidation(); }
-                    }
-                    else SetNativeSketchVisibility(visible);
-                }
-                catch (Exception ex)
-                {
-                    SetProductionStatus("Chưa đổi được hiển thị sketch: " + ex.Message);
-                    return;
-                }
+                if (HasNativeSketchReport) SetNativeSketchVisibility(visible);
+                if (visible && focusedReviewRow != null) RefreshReviewMarker();
+            }
+            catch (Exception ex)
+            {
+                SetProductionStatus("Chưa đổi được hiển thị dấu 3D: " + ex.Message);
+                return;
             }
             RefreshProductionPreview(visible ? "ToggleOn" : "ToggleOff");
         }
@@ -76,8 +76,167 @@ namespace ADDIN.Commands
         private void PreviewReportRow(CheckHoleReportRow row)
         {
             if (running) return;
+            if (row?.IsReview != true)
+            {
+                focusedReviewRow = null;
+                HideReviewMarker();
+            }
             previewFocus = row;
             RefreshProductionPreview("Selection");
+        }
+
+        private void RefreshReviewMarker()
+        {
+            var row = focusedReviewRow;
+            if (!ShowTransientMarkers || !UseReviewMarker || row?.IsReview != true || !IsPoint(row.ActualCenter))
+            {
+                HideReviewMarker();
+                return;
+            }
+
+            ValidateReportView();
+            var view = reportModel.IActiveView;
+            var handle = view == null ? IntPtr.Zero : new IntPtr(view.GetViewHWndx64());
+            if (handle == IntPtr.Zero) throw new InvalidOperationException("Không lấy được khung nhìn để đánh dấu Cần xem.");
+            if (reviewViewHandle != handle)
+            {
+                ClearReviewMarker();
+                reviewMarkerView = view;
+                reviewViewHandle = handle;
+                reviewMarkerEvents = view as DModelViewEvents_Event;
+                if (reviewMarkerEvents != null)
+                {
+                    reviewMarkerEvents.ViewChangeNotify += ReviewMarkerViewChanged;
+                    reviewMarkerEvents.RepaintPostNotify += PostReviewMarker;
+                }
+            }
+            reviewMarkerAnchor = row.MissingIntent?.Evidence.LocalInterferenceMm3 == null &&
+                reviewAnchors.TryGetValue(row.Id, out CheckHoleDirectMark mark) && IsPoint(mark.Entry)
+                ? mark.Entry : row.ActualCenter;
+            try { DrawReviewMarker(); }
+            catch
+            {
+                HideReviewMarker();
+                throw;
+            }
+            Debug.WriteLine("[CH_REVIEW] marker row=" + row.Id + " screen=" + reviewMarkerScreenPoint);
+        }
+
+        private int ReviewMarkerViewChanged(object view) => PostReviewMarker();
+
+        private int PostReviewMarker()
+        {
+            if (reviewMarkerPosted || reviewMarkerAnchor == null || reportInvalidated || resultsForm == null
+                || !resultsForm.IsHandleCreated || resultsForm.IsDisposed || resultsForm.Disposing) return 0;
+            var postedView = reviewMarkerView;
+            reviewMarkerPosted = true;
+            // Read the view transform after SOLIDWORKS has returned from its drawing event.
+            try
+            {
+                resultsForm.BeginInvoke((System.Windows.Forms.MethodInvoker)(() =>
+                {
+                    reviewMarkerPosted = false;
+                    if (!ReferenceEquals(reviewMarkerView, postedView) || running || reportInvalidated || reportDestroyed ||
+                        (checkHoleFrame != IntPtr.Zero && !IsCheckHoleFrameEnabled(checkHoleFrame)))
+                        return;
+                    try { DrawReviewMarker(); }
+                    catch (Exception ex)
+                    {
+                        HideReviewMarker();
+                        Debug.WriteLine("[CH_REVIEW] marker redraw: " + ex.Message);
+                    }
+                }));
+            }
+            catch (InvalidOperationException) { reviewMarkerPosted = false; }
+            return 0;
+        }
+
+        private void DrawReviewMarker()
+        {
+            if (reviewMarkerAnchor == null || reviewMarkerView == null || reportInvalidated || reportDestroyed) return;
+            if (!CheckHoleViewportLayer.GetViewport(reviewViewHandle, out Rectangle client, out Point origin))
+            {
+                HideReviewMarkerLayer();
+                return;
+            }
+            double[] transform = ToDoubleArray(reviewMarkerView.Transform?.ArrayData);
+            if (transform.Length < 13 || transform.Take(13).Any(x => !MissingHolePoint.Finite(x)))
+            {
+                HideReviewMarkerLayer();
+                return;
+            }
+            CheckHolePerspective perspective = null;
+            if (reviewMarkerView.HasPerspective())
+            {
+                double[] eye = ToDoubleArray(reviewMarkerView.GetEyePoint());
+                double distance = reviewMarkerView.GetIsoPlaneDistance();
+                if (!IsPoint(eye) || !MissingHolePoint.Finite(distance) || distance <= 0 || transform[12] <= 0)
+                {
+                    HideReviewMarkerLayer();
+                    return;
+                }
+                perspective = new CheckHolePerspective(eye, distance, transform);
+            }
+            PointF mapped = CheckHoleMarkPainter.Project(reviewMarkerAnchor, transform, Point.Empty, perspective);
+            const int half = 13;
+            if (!MissingHolePoint.Finite(mapped.X) || !MissingHolePoint.Finite(mapped.Y)
+                || mapped.X < half || mapped.X >= client.Width - half || mapped.Y < half || mapped.Y >= client.Height - half)
+            {
+                HideReviewMarkerLayer();
+                return;
+            }
+            Point pixel = Point.Round(mapped);
+            var screen = new Point(origin.X + pixel.X, origin.Y + pixel.Y);
+            if (reviewMarkerScreenPoint == screen) return;
+            IntPtr owner = CheckHoleViewportLayer.Root(reviewViewHandle);
+            if (owner == IntPtr.Zero) return;
+            if (reviewMarkerLayer == null) reviewMarkerLayer = new CheckHoleViewportLayer(owner);
+            if (reviewMarkerBitmap == null)
+            {
+                reviewMarkerBitmap = new Bitmap(2 * half + 1, 2 * half + 1, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+                using (var graphics = Graphics.FromImage(reviewMarkerBitmap))
+                using (var outline = new Pen(Color.FromArgb(240, 23, 27, 34), 5f))
+                using (var stroke = new Pen(Color.White, 2.6f))
+                {
+                    graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                    foreach (Pen pen in new[] { outline, stroke })
+                    {
+                        graphics.DrawLine(pen, half - 8, half - 8, half + 8, half + 8);
+                        graphics.DrawLine(pen, half - 8, half + 8, half + 8, half - 8);
+                    }
+                }
+            }
+            reviewMarkerLayer.Present(reviewMarkerBitmap, new Point(screen.X - half, screen.Y - half));
+            reviewMarkerScreenPoint = screen;
+        }
+
+        private void HideReviewMarkerLayer()
+        {
+            reviewMarkerLayer?.Hide();
+            reviewMarkerScreenPoint = null;
+        }
+
+        private void HideReviewMarker()
+        {
+            reviewMarkerAnchor = null;
+            HideReviewMarkerLayer();
+        }
+
+        private void ClearReviewMarker()
+        {
+            HideReviewMarker();
+            if (!reportDestroyed && reviewMarkerEvents != null)
+            {
+                try { reviewMarkerEvents.ViewChangeNotify -= ReviewMarkerViewChanged; } catch { }
+                try { reviewMarkerEvents.RepaintPostNotify -= PostReviewMarker; } catch { }
+            }
+            reviewMarkerEvents = null;
+            reviewMarkerView = null;
+            reviewViewHandle = IntPtr.Zero;
+            reviewMarkerLayer?.Dispose();
+            reviewMarkerLayer = null;
+            reviewMarkerBitmap?.Dispose();
+            reviewMarkerBitmap = null;
         }
 
         private void RefreshProductionPreview(string reason = "Snapshot", bool resolveSelectedVisibility = false)
@@ -145,7 +304,7 @@ namespace ADDIN.Commands
                 bool selected = ReferenceEquals(row, previewFocus);
                 CheckHoleUiVerdict verdict = CheckHoleUiPolicy.Verdict(row);
                 if (verdict != CheckHoleUiVerdict.Ng && verdict != CheckHoleUiVerdict.Review
-                    && verdict != CheckHoleUiVerdict.Unverified && !(selected && verdict == CheckHoleUiVerdict.OneSidedOk)) continue;
+                    && !(selected && verdict == CheckHoleUiVerdict.OneSidedOk)) continue;
                 if (nativeSketch && verdict != CheckHoleUiVerdict.Ng && verdict != CheckHoleUiVerdict.Review) continue;
                 requested++;
                 var mark = new CheckHoleDirectMark { Number = row.MarkNumber.Value, Verdict = verdict, Selected = selected,
@@ -163,8 +322,7 @@ namespace ADDIN.Commands
                     }
                     mark.Evidence = evidence.Coverage;
                     mark.Label = verdict == CheckHoleUiVerdict.Ng ? "THIẾU LỖ"
-                        : verdict == CheckHoleUiVerdict.Review ? "CẦN KIỂM TRA"
-                        : verdict == CheckHoleUiVerdict.OneSidedOk ? "MỘT PHÍA OK" : "CHƯA XÁC MINH";
+                        : verdict == CheckHoleUiVerdict.Review ? "CẦN KIỂM TRA" : "MỘT PHÍA OK";
                 }
                 else
                 {
@@ -216,6 +374,7 @@ namespace ADDIN.Commands
         private void ProductionTimerTick(object sender, EventArgs args)
         {
             if (running || reportInvalidated || reportDestroyed || productionPreparingGeometry || productionUpdating) return;
+            if (checkHoleFrame != IntPtr.Zero && !IsCheckHoleFrameEnabled(checkHoleFrame)) return;
             productionUpdating = true;
             try { UpdateProductionLayer(); }
             catch (Exception ex)

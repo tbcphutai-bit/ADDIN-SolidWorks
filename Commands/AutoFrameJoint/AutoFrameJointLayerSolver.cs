@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -116,8 +116,7 @@ namespace ADDIN.Commands.AutoFrameJoint
             /// </summary>
             internal static double ComputeInteriorAngleDegrees(double[] outA, double[] outB)
             {
-                double cos = Clamp(Dot(Unit(outA), Unit(outB)), -1.0, 1.0);
-                return Math.Acos(cos) * (180.0 / Math.PI);
+                return Math.Atan2(Norm(Cross(outA, outB)), Dot(outA, outB)) * (180.0 / Math.PI);
             }
 
             internal static string ClassifyInteriorAngle(double interiorDegrees)
@@ -693,6 +692,215 @@ namespace ADDIN.Commands.AutoFrameJoint
 
                 return merged;
             }
+
+            internal sealed class UncontactedRunStripInput
+            {
+                internal int PrevIndex;
+                internal int NextIndex;
+                internal bool IsUncontacted;
+                internal double High;
+                internal double OuterStation;
+                internal double? AnchorAtLowV;
+                internal bool AnchorAtLowVHasSlice;
+                internal double? AnchorAtHighV;
+                internal bool AnchorAtHighVHasSlice;
+            }
+
+            internal sealed class UncontactedRunTrimPlan
+            {
+                internal int StripIndex;
+                internal double Station;
+                internal double OuterCap;
+                internal bool GovernedByAnchor;
+                internal int AnchorStripIndex;
+                internal bool AnchorAtHighV;
+                internal int SecondaryAnchorStripIndex;
+                internal bool SecondaryAnchorAtHighV;
+                internal int HopDistance;
+                internal bool IsBridge;
+                internal int[] RunStripIndices;
+            }
+
+            internal sealed class UncontactedRunSolveResult
+            {
+                internal List<UncontactedRunTrimPlan> Plans;
+                internal int[] MissingAnchorRun;
+            }
+
+            internal static double ComputeStripOuterEnvelopeStation(
+                double[] worldBase, double[] worldAxis, double[] worldU, double[] worldNormal,
+                double minV, double maxV, double thickness, double[] d, double limit)
+            {
+                double denom = Dot(worldAxis, d);
+                if (!Finite(denom) || denom <= 1e-6) return double.PositiveInfinity;
+
+                double stripExitMinV = double.PositiveInfinity;
+                foreach (double v in new[] { minV, maxV })
+                {
+                    double maxOverThickness = double.NegativeInfinity;
+                    foreach (double h in new[] { 0.0, thickness })
+                    {
+                        double[] pt = Add(worldBase, Add(Mul(worldU, v), Mul(worldNormal, h)));
+                        double xExit = (limit - Dot(pt, d)) / denom;
+                        if (xExit > maxOverThickness) maxOverThickness = xExit;
+                    }
+                    if (maxOverThickness < stripExitMinV) stripExitMinV = maxOverThickness;
+                }
+                return stripExitMinV;
+            }
+
+            internal static UncontactedRunSolveResult PlanUncontactedRuns(
+                UncontactedRunStripInput[] nodes, double fitGap, double eps)
+            {
+                var result = new UncontactedRunSolveResult
+                {
+                    Plans = new List<UncontactedRunTrimPlan>(),
+                    MissingAnchorRun = null
+                };
+                if (nodes == null || nodes.Length == 0) return result;
+
+                var visited = new bool[nodes.Length];
+                for (int i = 0; i < nodes.Length; i++)
+                {
+                    if (nodes[i] == null || !nodes[i].IsUncontacted || visited[i]) continue;
+
+                    int start = i;
+                    var seenBack = new HashSet<int> { start };
+                    while (true)
+                    {
+                        int prev = nodes[start].PrevIndex;
+                        if (prev < 0 || prev >= nodes.Length) break;
+                        if (nodes[prev] == null || !nodes[prev].IsUncontacted ||
+                            nodes[prev].NextIndex != start || visited[prev])
+                        {
+                            break;
+                        }
+                        if (!seenBack.Add(prev))
+                        {
+                            start = i;
+                            break;
+                        }
+                        start = prev;
+                    }
+
+                    var run = new List<int>();
+                    int cur = start;
+                    while (cur >= 0 && cur < nodes.Length && nodes[cur] != null &&
+                           nodes[cur].IsUncontacted && !visited[cur])
+                    {
+                        run.Add(cur);
+                        visited[cur] = true;
+                        int next = nodes[cur].NextIndex;
+                        if (next < 0 || next >= nodes.Length || nodes[next] == null ||
+                            !nodes[next].IsUncontacted || nodes[next].PrevIndex != cur)
+                        {
+                            break;
+                        }
+                        cur = next;
+                    }
+
+                    int first = run[0];
+                    int last = run[run.Count - 1];
+                    int afterLast = nodes[last].NextIndex;
+                    bool isCycle = afterLast == first && nodes[first].PrevIndex == last;
+
+                    int leftIdx = -1;
+                    int rightIdx = -1;
+                    if (!isCycle)
+                    {
+                        int candLeft = nodes[first].PrevIndex;
+                        if (candLeft >= 0 && candLeft < nodes.Length && nodes[candLeft] != null &&
+                            nodes[candLeft].NextIndex == first && !nodes[candLeft].IsUncontacted)
+                        {
+                            leftIdx = candLeft;
+                        }
+                        int candRight = nodes[last].NextIndex;
+                        if (candRight >= 0 && candRight < nodes.Length && nodes[candRight] != null &&
+                            nodes[candRight].PrevIndex == last && !nodes[candRight].IsUncontacted)
+                        {
+                            rightIdx = candRight;
+                        }
+                    }
+
+                    bool runOverhangs = run.Any(idx =>
+                        Finite(nodes[idx].OuterStation) && nodes[idx].High > nodes[idx].OuterStation + fitGap);
+                    if (!runOverhangs) continue;
+
+                    double? leftStation = leftIdx >= 0 ? nodes[leftIdx].AnchorAtHighV : null;
+                    bool leftHasSlice = leftIdx >= 0 && nodes[leftIdx].AnchorAtHighVHasSlice;
+                    double? rightStation = rightIdx >= 0 ? nodes[rightIdx].AnchorAtLowV : null;
+                    bool rightHasSlice = rightIdx >= 0 && nodes[rightIdx].AnchorAtLowVHasSlice;
+
+                    if (!leftStation.HasValue && !rightStation.HasValue)
+                    {
+                        result.MissingAnchorRun = run.ToArray();
+                        return result;
+                    }
+
+                    bool isBridge = leftStation.HasValue && rightStation.HasValue;
+                    bool useLeft;
+                    if (isBridge)
+                    {
+                        useLeft = leftStation.Value < rightStation.Value - eps
+                            ? true
+                            : (rightStation.Value < leftStation.Value - eps
+                                ? false
+                                : (leftHasSlice || !rightHasSlice));
+                    }
+                    else
+                    {
+                        useLeft = leftStation.HasValue;
+                    }
+
+                    double anchorStation = useLeft ? leftStation.Value : rightStation.Value;
+                    bool anchorHasSlice = useLeft ? leftHasSlice : rightHasSlice;
+                    int primaryStrip = useLeft ? leftIdx : rightIdx;
+                    bool primaryAtHighV = useLeft;
+
+                    int secondaryStrip = -1;
+                    bool secondaryAtHighV = false;
+                    if (isBridge)
+                    {
+                        int secIdx = useLeft ? rightIdx : leftIdx;
+                        bool secHasSlice = useLeft ? rightHasSlice : leftHasSlice;
+                        if (secHasSlice)
+                        {
+                            secondaryStrip = secIdx;
+                            secondaryAtHighV = !useLeft;
+                        }
+                    }
+
+                    int[] runArray = run.ToArray();
+                    int count = run.Count;
+                    for (int step = 0; step < count; step++)
+                    {
+                        int k = useLeft ? step : (count - 1 - step);
+                        int hop = step + 1;
+                        int idx = run[k];
+                        double stripOuter = nodes[idx].OuterStation;
+                        double station = Math.Min(stripOuter, anchorStation);
+                        if (nodes[idx].High <= station + 1e-6) continue;
+
+                        bool governedByAnchor = anchorHasSlice && anchorStation <= stripOuter + eps;
+                        result.Plans.Add(new UncontactedRunTrimPlan
+                        {
+                            StripIndex = idx,
+                            Station = station,
+                            OuterCap = stripOuter,
+                            GovernedByAnchor = governedByAnchor,
+                            AnchorStripIndex = governedByAnchor ? primaryStrip : -1,
+                            AnchorAtHighV = primaryAtHighV,
+                            SecondaryAnchorStripIndex = governedByAnchor ? secondaryStrip : -1,
+                            SecondaryAnchorAtHighV = secondaryAtHighV,
+                            HopDistance = governedByAnchor ? hop : 0,
+                            IsBridge = isBridge,
+                            RunStripIndices = runArray
+                        });
+                    }
+                }
+
+                return result;
+            }
         }
 
         #endregion
@@ -760,6 +968,18 @@ namespace ADDIN.Commands.AutoFrameJoint
             internal string FrameLabel; // "A" or "B"
             internal int StripIndex;
             internal bool IsMiter;
+            internal bool SharesStepStation;
+            internal Component2 CornerSupport;
+            internal bool FollowsStepBlockingFace;
+            internal bool LowAtFlatMidpoint;
+            internal bool HighAtFlatMidpoint;
+            internal bool PropagatedFromAnchor;
+            internal int PropagatedAnchorStripIndex = -1;
+            internal double PropagatedAnchorEdgeV = double.NaN;
+            internal int PropagatedSecondaryAnchorStripIndex = -1;
+            internal double PropagatedSecondaryAnchorEdgeV = double.NaN;
+            internal double PropagatedOuterCap = double.PositiveInfinity;
+            internal int PropagatedHopDistance;
             internal bool UseInnerSkin; // false => sketch on Outer (w=0), Direction = +Normal; true => sketch on Inner (w=t), Direction = -Normal
             internal double LowV;
             internal double HighV;
@@ -780,6 +1000,18 @@ namespace ADDIN.Commands.AutoFrameJoint
                     FrameLabel = FrameLabel,
                     StripIndex = StripIndex,
                     IsMiter = IsMiter,
+                    SharesStepStation = SharesStepStation,
+                    CornerSupport = CornerSupport,
+                    FollowsStepBlockingFace = FollowsStepBlockingFace,
+                    LowAtFlatMidpoint = LowAtFlatMidpoint,
+                    HighAtFlatMidpoint = HighAtFlatMidpoint,
+                    PropagatedFromAnchor = PropagatedFromAnchor,
+                    PropagatedAnchorStripIndex = PropagatedAnchorStripIndex,
+                    PropagatedAnchorEdgeV = PropagatedAnchorEdgeV,
+                    PropagatedSecondaryAnchorStripIndex = PropagatedSecondaryAnchorStripIndex,
+                    PropagatedSecondaryAnchorEdgeV = PropagatedSecondaryAnchorEdgeV,
+                    PropagatedOuterCap = PropagatedOuterCap,
+                    PropagatedHopDistance = PropagatedHopDistance,
                     UseInnerSkin = UseInnerSkin,
                     LowV = LowV,
                     HighV = HighV,
@@ -858,22 +1090,6 @@ namespace ADDIN.Commands.AutoFrameJoint
             double[] nativeAxis = ExtractNativeAxisAndSheetParams(part, body, out unusedT, out unusedR);
             double[] m = transform.ArrayData as double[];
             return TransformVector(nativeAxis, m);
-        }
-
-        internal static bool ShouldRouteDirectly(ModelDoc2 pa, ModelDoc2 pb, Body2 a, Body2 b, MathTransform ta, MathTransform tb)
-        {
-            try
-            {
-                double[] axisA = ExtractWorldAxis(pa, a, ta);
-                double[] axisB = ExtractWorldAxis(pb, b, tb);
-                double absDot = Math.Abs(LayerMath.Dot(axisA, axisB));
-                // Non-orthogonal (acute < 90 or obtuse > 90) routes directly to LayerSolver so Rules A1 + A2 + A3 hold!
-                return absDot > 1e-5;
-            }
-            catch
-            {
-                return false;
-            }
         }
 
         private static double[] ExtractNativeAxisAndSheetParams(ModelDoc2 part, Body2 body, out double thickness, out double radius)
@@ -1771,14 +1987,14 @@ namespace ADDIN.Commands.AutoFrameJoint
                 jointAnchorWorld = LayerMath.Mul(LayerMath.Add(qa.Take(3).ToArray(), qb.Take(3).ToArray()), 0.5);
             }
 
-            outAWorld = SelectEndTowardAnchor(sw, assembly, ca, cb, bodyA, worldA, ta, rawAxisAWorld, jointAnchorWorld, "A");
-            outBWorld = SelectEndTowardAnchor(sw, assembly, cb, ca, bodyB, worldB, tb, rawAxisBWorld, jointAnchorWorld, "B");
+            outAWorld = SelectEndTowardAnchor(sw, assembly, ca, cb, bodyA, worldA, ta, rawAxisAWorld, jointAnchorWorld, overlapPieces, "A");
+            outBWorld = SelectEndTowardAnchor(sw, assembly, cb, ca, bodyB, worldB, tb, rawAxisBWorld, jointAnchorWorld, overlapPieces, "B");
         }
 
         private static double[] SelectEndTowardAnchor(
             ISldWorks sw, ModelDoc2 assembly, Component2 selfComp, Component2 peerComp,
             Body2 nativeBody, Body2 worldBody, MathTransform transform,
-            double[] axisWorld, double[] anchorWorld, string label)
+            double[] axisWorld, double[] anchorWorld, List<Body2> jointPieces, string label)
         {
             double[] e = LayerMath.Unit(axisWorld);
             double lo = -AfjJointSolver.Projection(worldBody, LayerMath.Mul(e, -1.0));
@@ -1791,7 +2007,14 @@ namespace ADDIN.Commands.AutoFrameJoint
             DetectWorkedEnds(nativeBody, transform, e, lo, hi, sAnchor, out negWorked, out posWorked);
 
             int negPeers, posPeers;
-            CountConnectedPeersPerSide(sw, assembly, selfComp, peerComp, worldBody, e, lo, hi, sAnchor, out negPeers, out posPeers);
+            double jointLo = sAnchor, jointHi = sAnchor;
+            double[] back = LayerMath.Mul(e, -1.0);
+            foreach (Body2 hit in jointPieces)
+            {
+                jointLo = Math.Min(jointLo, -AfjJointSolver.Projection(hit, back));
+                jointHi = Math.Max(jointHi, AfjJointSolver.Projection(hit, e));
+            }
+            CountConnectedPeersPerSide(sw, assembly, selfComp, peerComp, worldBody, e, jointLo, jointHi, out negPeers, out posPeers);
 
             int sign = ChooseOutgoingDirectionSign(lo, hi, sAnchor, negWorked, posWorked, negPeers, posPeers, label);
             Trace.WriteLine("[AFJ-LAYER] END_SELECT frame=" + label +
@@ -1840,7 +2063,8 @@ namespace ADDIN.Commands.AutoFrameJoint
             if (negPeers > 0 && posPeers == 0 && lenNeg > 0.015)
                 return +1;
 
-            // 3. Fallback geometric end proximity (standard 2-part corner or symmetric assembly):
+
+            // 3. Fallback to end proximity when contacts do not distinguish the sides.
             Need(Math.Abs(sAnchor - mid) > 0.10 * span,
                 "Frame " + label + " contacts near mid-span (T-joint), not at a member end");
             return sAnchor >= mid ? +1 : -1;
@@ -1914,7 +2138,7 @@ namespace ADDIN.Commands.AutoFrameJoint
 
         private static void CountConnectedPeersPerSide(
             ISldWorks sw, ModelDoc2 assembly, Component2 selfComp, Component2 peerComp,
-            Body2 worldBody, double[] axisWorld, double lo, double hi, double sAnchor,
+            Body2 worldBody, double[] axisWorld, double jointLo, double jointHi,
             out int negPeers, out int posPeers)
         {
             negPeers = 0;
@@ -1926,8 +2150,8 @@ namespace ADDIN.Commands.AutoFrameJoint
             if (selfBox == null || selfBox.Length < 6) return;
 
             const double tol = 0.005; // 5 mm proximity envelope
-            double span = hi - lo;
-            double guard = Math.Max(0.020, 0.03 * span);
+            double guard = AfjManufacturingConventions.AssemblyFitGap + 1e-6;
+            var opposite = LayerMath.Mul(axisWorld, -1.0);
 
             Array comps = asm.GetComponents(true) as Array;
             if (comps == null) return;
@@ -1951,27 +2175,47 @@ namespace ADDIN.Commands.AutoFrameJoint
                         continue;
                     }
 
-                    double cLo = double.PositiveInfinity, cHi = double.NegativeInfinity;
-                    for (int mask = 0; mask < 8; mask++)
+                    // A box only rejects distant occurrences. A support must be a real
+                    // contact lying entirely outside the selected pair's own corner.
+                    var tr = c.GetTotalTransform(false);
+                    if (tr == null) continue;
+                    bool neg = false, pos = false;
+                    foreach (Body2 body in ArrayOf(((PartDoc)cDoc).GetBodies2((int)swBodyType_e.swSolidBody, false)).OfType<Body2>())
                     {
-                        double[] corner =
+                        var peer = AfjJointSolver.World(new[] { body }, tr)[0];
+                        object p, q;
+                        double gap = assembly.ClosestDistance(worldBody, peer, out p, out q);
+                        if (AfjTemporaryBoolean.Finite(gap) && gap > guard) continue;
+                        int code;
+                        var hits = AfjTemporaryBoolean.Boolean(worldBody, peer, (int)swBodyOperationType_e.SWBODYINTERSECT, out code, "END_SUPPORT");
+                        double near, far;
+                        if (hits.Count != 0)
                         {
-                            box[(mask & 1) == 0 ? 0 : 3],
-                            box[(mask & 2) == 0 ? 1 : 4],
-                            box[(mask & 4) == 0 ? 2 : 5]
-                        };
-                        double s = LayerMath.Dot(corner, axisWorld);
-                        if (s < cLo) cLo = s;
-                        if (s > cHi) cHi = s;
+                            near = hits.Min(h => -AfjJointSolver.Projection(h, opposite));
+                            far = hits.Max(h => AfjJointSolver.Projection(h, axisWorld));
+                        }
+                        else
+                        {
+                            if (!AfjTemporaryBoolean.Finite(gap) || gap < 0 || !(p is double[]) || !(q is double[])) continue;
+                            near = -AfjJointSolver.Projection(peer, opposite);
+                            far = AfjJointSolver.Projection(peer, axisWorld);
+                        }
+                        int side = far < jointLo - guard ? -1 : near > jointHi + guard ? 1 : 0;
+                        neg |= side < 0;
+                        pos |= side > 0;
+                        Trace.WriteLine("[AFJ-LAYER] END_SUPPORT side=" + side +
+                            " contact_mm=" + (near * 1000).ToString("F3", CultureInfo.InvariantCulture) + ".." +
+                            (far * 1000).ToString("F3", CultureInfo.InvariantCulture) +
+                            " joint_mm=" + (jointLo * 1000).ToString("F3", CultureInfo.InvariantCulture) + ".." +
+                            (jointHi * 1000).ToString("F3", CultureInfo.InvariantCulture));
                     }
-
-                    double cMid = 0.5 * (cLo + cHi);
-                    if (cMid < sAnchor - guard) negPeers++;
-                    else if (cMid > sAnchor + guard) posPeers++;
+                    if (neg) negPeers++;
+                    if (pos) posPeers++;
                 }
-                catch
+                catch (Exception ex)
                 {
-                    // Ignore unresolved lightweight/envelope occurrences.
+                    Trace.WriteLine("[AFJ-LAYER] END_SUPPORT_UNRESOLVED " + ex.Message);
+                    // An unrelated, unmeasurable body provides no directional evidence.
                 }
             }
         }
@@ -2011,7 +2255,8 @@ namespace ADDIN.Commands.AutoFrameJoint
                 double flatHi = Math.Min(vHigh, flatMax);
                 double vMid;
                 double seamOverlap = 0.0;
-                if (flatHi - flatLo > 4e-4)
+                bool splitUsesFlatMidpoint = flatHi - flatLo > 4e-4;
+                if (splitUsesFlatMidpoint)
                 {
                     vMid = 0.5 * (flatLo + flatHi);
                     // Lossless overlap strictly inside the flat face: both slices share the exact same
@@ -2028,9 +2273,15 @@ namespace ADDIN.Commands.AutoFrameJoint
                 {
                     double lowEnd = Math.Min(vHigh - 1e-4, vMid + seamOverlap);
                     foreach (var s1 in EmitSingleSlice(strip, frameLabel, roleTag + "_LOW", isMiter, vLow, lowEnd, intercept, slope, lowUsesInner))
+                    {
+                        s1.HighAtFlatMidpoint = splitUsesFlatMidpoint;
                         yield return s1;
+                    }
                     foreach (var s2 in EmitSingleSlice(strip, frameLabel, roleTag + "_HIGH", isMiter, vMid, vHigh, intercept, slope, highUsesInner))
+                    {
+                        s2.LowAtFlatMidpoint = splitUsesFlatMidpoint;
                         yield return s2;
+                    }
                     yield break;
                 }
             }
@@ -2122,6 +2373,7 @@ namespace ADDIN.Commands.AutoFrameJoint
             internal LayerStrip LoserStrip;
             internal double InterceptW, SlopeW;
             internal double InterceptL, SlopeL;
+            internal bool ProjectedSeam;
             internal bool HasButtClosureW, FarAtHighW;
             internal double SplitVW, ButtInterceptW, ButtSlopeW;
             internal bool HasButtClosureL, FarAtHighL;
@@ -2130,22 +2382,193 @@ namespace ADDIN.Commands.AutoFrameJoint
             internal double[] NearWorld, FarWorld;
         }
 
+        // A pair of matching pitched folds can share a seam even though the two
+        // sheet normals differ. Compare both end elevations in the frame plane.
+        // Intersect their projected longitudinal boundaries, then account for
+        // both Normal Cut skins when offsetting the non-covering sheet.
+        private static bool TryPitchedSeam(LayerStrip w, LayerStrip l, double gap, out CoplanarMiterPair pair)
+        {
+            pair = null;
+            var n = LayerMath.Unit(LayerMath.Cross(w.WorldAxis, l.WorldAxis));
+            double nw = LayerMath.Dot(n, w.WorldNormal), nl = LayerMath.Dot(n, l.WorldNormal);
+            // Require a shallow pair of matching shelves. A wall with a different
+            // rise, or a shelf of unequal width, remains on the existing path.
+            if (Math.Abs(nw) < 0.9 || Math.Abs(nl) < 0.9 ||
+                Math.Abs(w.PhysicalWidth - l.PhysicalWidth) > gap) return false;
+            var uw = LayerMath.Sub(w.WorldU, LayerMath.Mul(n, LayerMath.Dot(w.WorldU, n)));
+            var ul = LayerMath.Sub(l.WorldU, LayerMath.Mul(n, LayerMath.Dot(l.WorldU, n)));
+            bool highW = LayerMath.Dot(uw, l.WorldAxis) > 0;
+            bool highL = LayerMath.Dot(ul, w.WorldAxis) > 0;
+            foreach (bool far in new[] { false, true })
+            {
+                var pw = StripWorldPoint(w, 0, far == highW ? w.PhysicalMaxV : w.PhysicalMinV, w.Thickness * .5);
+                var pl = StripWorldPoint(l, 0, far == highL ? l.PhysicalMaxV : l.PhysicalMinV, l.Thickness * .5);
+                if (Math.Abs(LayerMath.Dot(n, LayerMath.Sub(pw, pl))) > gap) return false;
+            }
+            var bw = StripWorldPoint(w, 0, w.PhysicalMinV, 0);
+            var bl = StripWorldPoint(l, 0, l.PhysicalMinV, 0);
+            double aw, sw, al, sl;
+            double[] near, farPoint;
+            if (!LayerMath.SolveCoplanarMiter(bw,w.WorldAxis,uw,w.PhysicalWidth,
+                bl,l.WorldAxis,ul,l.PhysicalWidth,n,gap,out aw,out sw,out al,out sl,out near,out farPoint)) return false;
+            var m = LayerMath.Unit(LayerMath.Cross(LayerMath.Sub(farPoint, near), n));
+            if (LayerMath.Dot(m,l.WorldAxis)<0) m = LayerMath.Mul(m,-1);
+            double extra = Math.Max(0, LayerMath.Dot(m,l.WorldNormal)*l.Thickness)
+                         - Math.Min(0, LayerMath.Dot(m,w.WorldNormal)*w.Thickness);
+            al -= extra / LayerMath.Dot(m,l.WorldAxis);
+            double ew = aw + sw * w.PhysicalWidth, el = al + sl * l.PhysicalWidth;
+            if (Math.Min(aw,ew)<=w.ProtectedAxialBound || Math.Min(al,el)<=l.ProtectedAxialBound ||
+                Math.Max(aw,ew)>w.High+gap || Math.Max(al,el)>l.High+gap) return false;
+            pair=new CoplanarMiterPair {
+                ProjectedSeam=true, WinnerStrip=w, LoserStrip=l, InterceptW=aw-sw*w.PhysicalMinV, SlopeW=sw,
+                InterceptL=al-sl*l.PhysicalMinV, SlopeL=sl, FarAtHighW=highW, FarAtHighL=highL,
+                XWinnerAtPhysicalMin=aw, XWinnerAtPhysicalMax=ew, NearWorld=near, FarWorld=farPoint
+            };
+            Trace.WriteLine("[AFJ-LAYER] PITCHED_SEAM W="+w.Index+" L="+l.Index+" extra_mm="+extra*1000);
+            return true;
+        }
+
+        private static bool IsMatchingReturn(LayerStrip w, LayerStrip l, List<CoplanarMiterPair> pairs, double gap)
+        {
+            var parentW = w.Previous == null ? w.Next.Next : w.Previous.Previous;
+            var parentL = l.Previous == null ? l.Next.Next : l.Previous.Previous;
+            if (!pairs.Any(p => p.WinnerStrip == parentW && p.LoserStrip == parentL) ||
+                Math.Abs(w.PhysicalWidth - l.PhysicalWidth) > gap ||
+                Math.Abs(LayerMath.Dot(w.WorldNormal,l.WorldNormal)) < 0.99995) return false;
+            var dw = w.Previous == null ? LayerMath.Mul(w.WorldU,-1) : w.WorldU;
+            var dl = l.Previous == null ? LayerMath.Mul(l.WorldU,-1) : l.WorldU;
+            // A continuation turns back vertically, then resumes the same inward
+            // direction. Ordinary return lips doubling back still finish square.
+            return LayerMath.Dot(dw,l.WorldAxis) < -1e-5 && LayerMath.Dot(dl,w.WorldAxis) < -1e-5 &&
+                LayerMath.Dot(dw,parentW.WorldU)*(w.Previous==null?-1:1) > 0.99995 &&
+                LayerMath.Dot(dl,parentL.WorldU)*(l.Previous==null?-1:1) > 0.99995;
+        }
+
+        // At a three-member corner an upright can occupy the entire end of
+        // both narrow shelves. Keep their outer webs on the normal miter path.
+        private static bool TrySupportStops(ISldWorks app, Body2 post, Face2[] faces,
+            LayerStrip shelf, double miterLow, double miterHigh, double gap,
+            out Dictionary<int,double> stops)
+        {
+            stops = new Dictionary<int,double>();
+            var lip = shelf.Previous != null && shelf.Previous.IsTerminalOneBend ? shelf.Previous : shelf.Next;
+            if (lip == null || !lip.IsTerminalOneBend || shelf.FlatWidth < 2*shelf.Thickness) return false;
+            foreach (var s in new[]{shelf,lip})
+            {
+                var raw = CollectLoserStripObstacles(app,s,post,faces,gap);
+                Trace.WriteLine("[AFJ-LAYER] SUPPORT_CONTACT S"+s.Index+" "+String.Join(",",raw.Select(DescribeInterval)));
+                var flat = raw.Where(i=>i.SourceTag=="WINNER_PLANE" && Math.Abs(i.Slope)<1e-7 &&
+                    i.Low <= s.FlatMinV+gap && i.High >= s.FlatMaxV-gap)
+                    .OrderBy(i=>i.Intercept).FirstOrDefault();
+                if (flat==null || flat.Intercept<=s.ProtectedAxialBound ||
+                    flat.Intercept>=Math.Min(miterLow,miterHigh)-gap) return false;
+                stops.Add(s.Index,flat.Intercept);
+            }
+            return stops[lip.Index] < stops[shelf.Index] - gap;
+        }
+
+        private sealed class CornerSeat
+        {
+            internal Component2 Component;
+            internal Body2 World;
+            internal Dictionary<int,double> Cover, Recess;
+        }
+
+        private static CornerSeat FindCornerSeat(ISldWorks app, ModelDoc2 assembly,
+            Component2 a, Component2 b, List<CoplanarMiterPair> pairs, double gap)
+        {
+            if (pairs.Count < 2) return null;
+            CornerSeat seat=null;
+            foreach(var pair in pairs.Where(p=> !p.ProjectedSeam && !p.HasButtClosureW && !p.HasButtClosureL &&
+                p.WinnerStrip.IsInternalTwoBend && p.LoserStrip.IsInternalTwoBend &&
+                (p.WinnerStrip.Previous.IsTerminalOneBend || p.WinnerStrip.Next.IsTerminalOneBend) &&
+                (p.LoserStrip.Previous.IsTerminalOneBend || p.LoserStrip.Next.IsTerminalOneBend)))
+            {
+                var s=pair.WinnerStrip;
+                var other=pair.LoserStrip;
+                var n=LayerMath.Unit(LayerMath.Cross(s.WorldAxis,other.WorldAxis));
+                double[] center=LayerMath.Mul(LayerMath.Add(pair.NearWorld,pair.FarWorld),.5);
+                foreach(var c in ArrayOf(((AssemblyDoc)assembly).GetComponents(true)).OfType<Component2>())
+                {
+                    if(c.IsSuppressed() || c.IsHidden(false) ||
+                        app.IsSame(a,c)==(int)swObjectEquality.swObjectSame ||
+                        app.IsSame(b,c)==(int)swObjectEquality.swObjectSame) continue;
+                    var part=c.GetModelDoc2() as PartDoc;
+                    if(part==null) continue;
+                    var box=c.GetBox(false,false) as double[];
+                    double reach=Math.Max(s.PhysicalWidth,other.PhysicalWidth);
+                    if(box==null || box.Length<6 || Enumerable.Range(0,3).Any(i=>
+                        box[i]>center[i]+reach || box[i+3]<center[i]-reach)) continue;
+                    var bodies=ArrayOf(part.GetBodies2((int)swBodyType_e.swSolidBody,false)).OfType<Body2>().ToArray();
+                    if(bodies.Length!=1) continue;
+                    var pose=c.GetTotalTransform(false);
+                    if(pose==null) continue;
+                    var body=(Body2)bodies[0].Copy();
+                    if(body==null || !body.IsTemporaryBody() || !body.ApplyTransform(pose)) continue;
+                    double lo=-AfjJointSolver.Projection(body,LayerMath.Mul(n,-1));
+                    double hi=AfjJointSolver.Projection(body,n);
+                    double level=LayerMath.Dot(center,n);
+                    if(hi-lo<=Math.Max(AfjJointSolver.Length(body,s.WorldAxis),AfjJointSolver.Length(body,other.WorldAxis)) ||
+                        Math.Min(Math.Abs(hi-level),Math.Abs(lo-level))>Math.Max(s.Thickness,other.Thickness)+gap)
+                        continue;
+                    var faces=ArrayOf(body.GetFaces()).OfType<Face2>().ToArray();
+                    Dictionary<int,double> w,l;
+                    if(!TrySupportStops(app,body,faces,s,pair.XWinnerAtPhysicalMin,pair.XWinnerAtPhysicalMax,gap,out w) ||
+                        !TrySupportStops(app,body,faces,other,pair.InterceptL+pair.SlopeL*other.PhysicalMinV,
+                            pair.InterceptL+pair.SlopeL*other.PhysicalMaxV,gap,out l)) continue;
+                    Need(seat==null,"ambiguous corner supports");
+                    seat=new CornerSeat { Component=c,World=body,Cover=w,Recess=l };
+                }
+            }
+            return seat;
+        }
+
+        private static void ReplaceWithSeatCuts(LayerStrip[] strips, List<LayerSliceSpec> cuts,
+            Dictionary<int,double> stops, Component2 component, string label)
+        {
+            cuts.RemoveAll(s=>stops.ContainsKey(s.StripIndex));
+            foreach(var entry in stops)
+            {
+                var strip=strips[entry.Key];
+                foreach(var slice in EmitSkinAwareSlices(strip,label,"SUPPORT_END",false,
+                    strip.PhysicalMinV,strip.PhysicalMaxV,entry.Value,0))
+                {
+                    slice.CornerSupport=component;
+                    cuts.Add(slice);
+                }
+            }
+            Trace.WriteLine("[AFJ-LAYER] SUPPORT_END "+label+" stops="+stops.Count);
+        }
+
         private static List<CoplanarMiterPair> FindInternalCoplanarMiterPairs(
             LayerStrip[] winnerStrips, LayerStrip[] loserStrips, double fitGap)
         {
             var pairs = new List<CoplanarMiterPair>();
             var usedL = new HashSet<int>();
 
-            foreach (var w in winnerStrips)
+            // Pair internal sheets first. A terminal return may continue a seam only
+            // across the same pair of matching webs and toward the retained material.
+            foreach (var w in winnerStrips.OrderBy(s => s.IsTerminalOneBend))
             {
-                // Rule A1 + A2: Only internal 2-bend strips miter; 1-bend terminal flanges/lips stay 90 deg straight on Winner!
-                if (!w.IsInternalTwoBend) continue;
+                if (!w.IsInternalTwoBend && !w.IsTerminalOneBend) continue;
 
                 foreach (var l in loserStrips)
                 {
-                    if (!l.IsInternalTwoBend || usedL.Contains(l.Index)) continue;
+                    if (usedL.Contains(l.Index)) continue;
+                    if (w.IsTerminalOneBend)
+                    {
+                        if (!l.IsTerminalOneBend || !IsMatchingReturn(w, l, pairs, fitGap)) continue;
+                    }
+                    else if (!l.IsInternalTwoBend) continue;
                     double align = Math.Abs(LayerMath.Dot(w.WorldNormal, l.WorldNormal));
-                    if (align < 0.99995) continue;
+                    if (align < 0.99995)
+                    {
+                        CoplanarMiterPair pitched;
+                        if (!TryPitchedSeam(w, l, fitGap, out pitched)) continue;
+                        usedL.Add(l.Index);
+                        pairs.Add(pitched);
+                        break;
+                    }
 
                     // Verify [0, t] thickness bands actually overlap in world normal coordinate!
                     double w0 = LayerMath.Dot(w.WorldPlanePoint, w.WorldNormal);
@@ -2273,6 +2696,97 @@ namespace ADDIN.Commands.AutoFrameJoint
                 }
             }
             return caps;
+        }
+
+        private sealed class SecondStepButt
+        {
+            internal CoplanarMiterPair ShelfPair;
+            internal LayerStrip ReturnWall, EndWall, OpposingEndWall;
+            internal LayerInterval ReturnCut, EndCut;
+            internal double SplitV, ReturnWallStation, EndWallStation;
+        }
+
+        private static SecondStepButt FindSecondStepButt(List<CoplanarMiterPair> pairs, double fitGap)
+        {
+            if (pairs.Count != 2)
+                return null;
+            if (pairs.Any(pair => pair.HasButtClosureW || pair.HasButtClosureL ||
+                Math.Abs(pair.WinnerStrip.PhysicalWidth - pair.LoserStrip.PhysicalWidth) > fitGap))
+                return null;
+
+            var primary = pairs.OrderByDescending(pair => pair.WinnerStrip.PhysicalWidth).First();
+            var secondary = pairs.Single(pair => pair != primary);
+            var shelf = secondary.WinnerStrip;
+            var opposingShelf = secondary.LoserStrip;
+            if (primary.WinnerStrip.PhysicalWidth <= shelf.PhysicalWidth + 2 * shelf.Thickness ||
+                primary.LoserStrip.PhysicalWidth <= opposingShelf.PhysicalWidth + 2 * opposingShelf.Thickness ||
+                Math.Abs(LayerMath.Dot(primary.WinnerStrip.WorldNormal, shelf.WorldNormal)) < 0.99995 ||
+                Math.Abs(LayerMath.Dot(LayerMath.Sub(primary.WinnerStrip.WorldPlanePoint, shelf.WorldPlanePoint),
+                    shelf.WorldNormal)) <= shelf.Thickness + fitGap)
+                return null;
+
+            bool nearAtLow = shelf.Previous?.Previous == primary.WinnerStrip;
+            var nearWinner = nearAtLow ? shelf.Previous : shelf.Next;
+            var farWinner = nearAtLow ? shelf.Next : shelf.Previous;
+            if (nearWinner == null || farWinner == null ||
+                (!nearAtLow && nearWinner.Next != primary.WinnerStrip) ||
+                Math.Abs(LayerMath.Dot(nearWinner.WorldNormal, shelf.WorldU)) < 0.99995 ||
+                Math.Abs(LayerMath.Dot(farWinner.WorldNormal, shelf.WorldU)) < 0.99995)
+                return null;
+
+            bool opposingNearAtLow = opposingShelf.Previous?.Previous == primary.LoserStrip;
+            var nearOpposing = opposingNearAtLow ? opposingShelf.Previous : opposingShelf.Next;
+            var farOpposing = opposingNearAtLow ? opposingShelf.Next : opposingShelf.Previous;
+            if (nearOpposing == null || farOpposing == null ||
+                (!opposingNearAtLow && nearOpposing.Next != primary.LoserStrip) ||
+                Math.Abs(LayerMath.Dot(nearOpposing.WorldNormal, opposingShelf.WorldU)) < 0.99995 ||
+                Math.Abs(LayerMath.Dot(farOpposing.WorldNormal, opposingShelf.WorldU)) < 0.99995)
+                return null;
+
+            double firstSkin = LayerMath.Dot(LayerMath.Sub(nearWinner.WorldPlanePoint, shelf.WorldBase), shelf.WorldU);
+            double secondSkin = firstSkin + nearWinner.Thickness * LayerMath.Dot(nearWinner.WorldNormal, shelf.WorldU);
+            double wallV = nearAtLow ? Math.Max(firstSkin, secondSkin) : Math.Min(firstSkin, secondSkin);
+            double splitV = nearAtLow ? wallV + fitGap : wallV - fitGap;
+            if (splitV <= shelf.PhysicalMinV + Eps || splitV >= shelf.PhysicalMaxV - Eps)
+                return null;
+
+            var returnCut = ProjectOuterWallToShelf(shelf, nearOpposing,
+                nearAtLow ? shelf.PhysicalMinV : splitV, nearAtLow ? splitV : shelf.PhysicalMaxV);
+            var endCut = ProjectOuterWallToShelf(shelf, farOpposing,
+                nearAtLow ? splitV : shelf.PhysicalMinV, nearAtLow ? shelf.PhysicalMaxV : splitV);
+            if (returnCut == null || endCut == null || endCut.At(splitV) - returnCut.At(splitV) <= shelf.Thickness + fitGap)
+                return null;
+
+            return new SecondStepButt
+            {
+                ShelfPair = secondary,
+                ReturnWall = nearWinner,
+                EndWall = farWinner,
+                OpposingEndWall = farOpposing,
+                ReturnCut = returnCut,
+                EndCut = endCut,
+                SplitV = splitV,
+                ReturnWallStation = returnCut.At(wallV),
+                EndWallStation = endCut.At(nearAtLow ? shelf.PhysicalMaxV : shelf.PhysicalMinV)
+            };
+        }
+
+        private static LayerInterval ProjectOuterWallToShelf(LayerStrip shelf, LayerStrip wall, double lowV, double highV)
+        {
+            // Intersect the selected 3D wall skin with the shelf: x(v) = intercept + slope * v.
+            // The farther skin is the cover's limit. The joint's gap is cut in the opposing part.
+            double along = LayerMath.Dot(wall.WorldNormal, shelf.WorldAxis);
+            if (Math.Abs(along) <= Eps) return null;
+            double intercept = LayerMath.Dot(wall.WorldNormal, LayerMath.Sub(wall.WorldPlanePoint, shelf.WorldBase)) / along
+                + Math.Max(0.0, wall.Thickness / along);
+            double slope = -LayerMath.Dot(wall.WorldNormal, shelf.WorldU) / along;
+            if (Math.Abs(slope) <= Eps) slope = 0.0;
+            double a = intercept + slope * lowV;
+            double b = intercept + slope * highV;
+            if (!LayerMath.Finite(a) || !LayerMath.Finite(b) ||
+                Math.Min(a, b) <= shelf.ProtectedAxialBound || Math.Max(a, b) >= shelf.High - Eps)
+                return null;
+            return new LayerInterval { Low = lowV, High = highV, Intercept = intercept, Slope = slope };
         }
 
         /// <summary>
@@ -2571,8 +3085,8 @@ namespace ADDIN.Commands.AutoFrameJoint
                 foreach (var cell in mergedCells)
                 {
                     double span = cell.HighA - cell.LowA;
-                    // Guard against sub-5-micron arc slivers (prevents CreatePrism len < 1e-10 and degenerate NURBS patches).
-                    if (span <= 1e-4 || bend.OuterRadius * span < 5e-6) continue;
+                    // The sector builder checks the actual contour edges. A fixed arc window
+                    // can discard an otherwise valid cut at the flat-to-bend tangency.
 
                     if (Math.Abs(sl.Slope) < 1e-8)
                     {
@@ -2589,7 +3103,6 @@ namespace ADDIN.Commands.AutoFrameJoint
                         {
                             double subLo = cell.LowA + span * sIdx / subSteps;
                             double subHi = cell.LowA + span * (sIdx + 1) / subSteps;
-                            if (subHi - subLo <= 1e-4 || bend.OuterRadius * (subHi - subLo) < 5e-6) continue;
                             AfjToolDefinition ruled = BuildExactRadialNurbsRemoval(
                                 modeler, math, bend, baseCenter, own, rStart, rPerp,
                                 cell.A, cell.B, cell.C, subLo, subHi, maxCapX);
@@ -2713,8 +3226,7 @@ namespace ADDIN.Commands.AutoFrameJoint
             double loAngle, double hiAngle, double xStart, double xEnd)
         {
             double span = hiAngle - loAngle;
-            if (span <= 1e-4 || xEnd - xStart <= 1e-6 || bend.OuterRadius <= 1e-6) return null;
-            if (bend.OuterRadius * span < 5e-6) return null;
+            if (span <= 0 || xEnd - xStart <= 1e-6 || bend.OuterRadius <= 1e-6) return null;
 
             double[] c = LayerMath.Add(baseCenter, LayerMath.Mul(axis, xStart));
             double[] a = LayerMath.Add(LayerMath.Mul(rStart, Math.Cos(loAngle)), LayerMath.Mul(rPerp, Math.Sin(loAngle)));
@@ -2806,11 +3318,11 @@ namespace ADDIN.Commands.AutoFrameJoint
             double len = maxCapX - minZ;
             if (len <= 1e-5) return null;
 
+            var dummySector = BuildBendAnnulusSubWedge(bend, baseCenter, own.Axis, rStart, rPerp, loAngle, hiAngle, minZ, maxCapX);
+            if (dummySector == null) return null;
             Body2 solid = modeler.CreateExtrudedBody(patch, math.CreateVector(own.Axis) as MathVector, len);
             AfjTemporaryBoolean.Validate(solid);
 
-            var dummySector = BuildBendAnnulusSubWedge(bend, baseCenter, own.Axis, rStart, rPerp, loAngle, hiAngle, minZ, maxCapX);
-            if (dummySector == null) return null;
             dummySector.ExactTemporaryNormalBendBody = solid;
             return dummySector;
         }
@@ -2857,10 +3369,12 @@ namespace ADDIN.Commands.AutoFrameJoint
         private static List<LayerSliceSpec> PlanLoserLayersAgainstWinner(
             ISldWorks app, ModelDoc2 assembly, LayerStrip[] loserStrips, string loserFrameLabel,
             Body2 loserSourceBody, MathTransform loserTransform,
-            Body2 winnerKeptWorld, List<CoplanarMiterPair> miterPairs, double fitGap)
+            Body2 winnerKeptWorld, List<CoplanarMiterPair> miterPairs, double fitGap,
+            out HashSet<int> uncontactedStripIndices)
         {
             var result = new List<LayerSliceSpec>();
             var miterByLoserIndex = miterPairs.ToDictionary(p => p.LoserStrip.Index, p => p);
+            uncontactedStripIndices = new HashSet<int>();
 
             // Extract all planar and cylindrical obstacle faces of W_kept_world once.
             var winnerFaces = ArrayOf(winnerKeptWorld.GetFaces()).OfType<Face2>().ToArray();
@@ -2896,7 +3410,11 @@ namespace ADDIN.Commands.AutoFrameJoint
                 // against W_kept_world!
                 var rawIntervals = CollectLoserStripObstacles(app, sL, winnerKeptWorld, winnerFaces, fitGap);
 
-                if (rawIntervals.Count == 0) continue;
+                if (rawIntervals.Count == 0)
+                {
+                    uncontactedStripIndices.Add(sL.Index);
+                    continue;
+                }
 
                 // A terminal fold that meets its peer only within one bend's
                 // edge band ends square. Use the nearest collision-free
@@ -2946,6 +3464,33 @@ namespace ADDIN.Commands.AutoFrameJoint
                 Trace.WriteLine("[AFJ-LAYER] CONTACT_RANGES frame=" + loserFrameLabel + " strip=" + sL.Index +
                     " measured=" + String.Join(",", rawIntervals.Select(DescribeInterval)) +
                     " planned=" + String.Join(",", simplified.Select(DescribeInterval)));
+
+                // On the wall beside a matching seam the tiny tangent intervals belong to
+                // the bend, not a new wall step. Stop once across the full bend band.
+                bool foldedWall = simplified.Count > 1 && miterPairs.Any(p => p.ProjectedSeam &&
+                    (sL.Previous == p.LoserStrip || sL.Next == p.LoserStrip));
+                // A bend-only obstacle can put the envelope one inner radius behind
+                // the flat. When both sides of the wall have a matched seam, use
+                // the actual opposing wall across the flat, then check the B-rep.
+                bool bendEnvelope = simplified.Count == 1 && sL.IsInternalTwoBend &&
+                    simplified[0].SourceTag.EndsWith("+BEND_FLAT", StringComparison.Ordinal) &&
+                    miterByLoserIndex.ContainsKey(sL.Previous.Index) &&
+                    miterByLoserIndex.ContainsKey(sL.Next.Index);
+                if (foldedWall || bendEnvelope)
+                {
+                    var dominant = rawIntervals.Where(i => i.SourceTag == "WINNER_PLANE" &&
+                        i.Low <= sL.FlatMinV + fitGap && i.High >= sL.FlatMaxV - fitGap &&
+                        Math.Abs(i.Slope) < 1e-8).OrderBy(i => i.Intercept).FirstOrDefault();
+                    if (dominant != null && simplified.All(i =>
+                        Math.Abs(i.At(i.Low)-dominant.Intercept) <= sL.DefaultRadius + fitGap &&
+                        Math.Abs(i.At(i.High)-dominant.Intercept) <= sL.DefaultRadius + fitGap))
+                    {
+                        Trace.WriteLine("[AFJ-LAYER] SHARED_WALL "+sL.Index+" "+DescribeInterval(dominant));
+                        result.AddRange(EmitSkinAwareSlices(sL,loserFrameLabel,"LAYER_0",false,
+                            sL.PhysicalMinV,sL.PhysicalMaxV,dominant.Intercept,0));
+                        continue;
+                    }
+                }
 
                 // Non-orthogonal peer-aligned sloped continuation (eliminates STRAIGHT_CONTACT_CONTINUATION kinks
                 // on Loser horizontal/oblique flanges while leaving 90-degree joints untouched).
@@ -3018,6 +3563,181 @@ namespace ADDIN.Commands.AutoFrameJoint
             }
 
             return result;
+        }
+
+        private static double? FindSliceStationAtEdge(List<LayerSliceSpec> slices, int stripIndex, double edgeV)
+        {
+            if (slices == null || !LayerMath.Finite(edgeV)) return null;
+            double best = double.PositiveInfinity;
+            bool found = false;
+            foreach (var c in slices)
+            {
+                if (c != null && c.StripIndex == stripIndex &&
+                    c.LowV <= edgeV + Eps && c.HighV >= edgeV - Eps)
+                {
+                    double val = c.Intercept + c.Slope * edgeV;
+                    if (!found || val < best)
+                    {
+                        best = val;
+                        found = true;
+                    }
+                }
+            }
+            return found ? (double?)best : null;
+        }
+
+        private static void MarkAnchorSlicesSharedStation(
+            List<LayerSliceSpec> slices, int stripIndex, double edgeV, double station)
+        {
+            if (slices == null || !LayerMath.Finite(edgeV) || !LayerMath.Finite(station)) return;
+            foreach (var c in slices)
+            {
+                if (c != null && c.StripIndex == stripIndex &&
+                    c.LowV <= edgeV + Eps && c.HighV >= edgeV - Eps &&
+                    Math.Abs((c.Intercept + c.Slope * edgeV) - station) <= Eps)
+                {
+                    c.SharesStepStation = true;
+                }
+            }
+        }
+
+        private static void CloseUncontactedLoserRuns(
+            LayerStrip[] loserStrips, string loserFrameLabel, Body2 winnerKeptWorld,
+            List<CoplanarMiterPair> miterPairs, HashSet<int> uncontactedStripIndices,
+            List<LayerSliceSpec> loserSlices, double fitGap)
+        {
+            if (loserStrips == null || loserStrips.Length == 0 ||
+                miterPairs == null || miterPairs.Count == 0 ||
+                uncontactedStripIndices == null || uncontactedStripIndices.Count == 0)
+            {
+                return;
+            }
+
+            var otherAxis = miterPairs[0].WinnerStrip.WorldAxis;
+            var baseAxis = loserStrips[0].WorldAxis;
+            var basePerp = LayerMath.Sub(baseAxis, LayerMath.Mul(otherAxis, LayerMath.Dot(baseAxis, otherAxis)));
+            if (LayerMath.Norm(basePerp) <= 1e-6) return;
+            var baseD = LayerMath.Unit(basePerp);
+            double baseLimit = AfjJointSolver.Projection(winnerKeptWorld, baseD);
+
+            var nodes = new LayerMath.UncontactedRunStripInput[loserStrips.Length];
+            for (int i = 0; i < loserStrips.Length; i++)
+            {
+                var s = loserStrips[i];
+                bool hasAnySlice = loserSlices.Any(c => c.StripIndex == i);
+                bool isUncontacted = uncontactedStripIndices.Contains(i) && !hasAnySlice;
+
+                double[] d = baseD;
+                double limit = baseLimit;
+                bool validDir = true;
+                if (1.0 - LayerMath.Dot(s.WorldAxis, baseAxis) > 1e-9)
+                {
+                    var perp = LayerMath.Sub(s.WorldAxis, LayerMath.Mul(otherAxis, LayerMath.Dot(s.WorldAxis, otherAxis)));
+                    if (LayerMath.Norm(perp) <= 1e-6)
+                    {
+                        validDir = false;
+                    }
+                    else
+                    {
+                        d = LayerMath.Unit(perp);
+                        limit = AfjJointSolver.Projection(winnerKeptWorld, d);
+                    }
+                }
+
+                double outer = validDir
+                    ? LayerMath.ComputeStripOuterEnvelopeStation(
+                        s.WorldBase, s.WorldAxis, s.WorldU, s.WorldNormal,
+                        s.PhysicalMinV, s.PhysicalMaxV, s.Thickness, d, limit)
+                    : double.PositiveInfinity;
+
+                double? atLow = null;
+                bool atLowHasSlice = false;
+                double? atHigh = null;
+                bool atHighHasSlice = false;
+                if (!isUncontacted)
+                {
+                    if (hasAnySlice)
+                    {
+                        atLow = FindSliceStationAtEdge(loserSlices, i, s.PhysicalMinV);
+                        atLowHasSlice = atLow.HasValue;
+                        atHigh = FindSliceStationAtEdge(loserSlices, i, s.PhysicalMaxV);
+                        atHighHasSlice = atHigh.HasValue;
+                    }
+                    else
+                    {
+                        atLow = s.High;
+                        atHigh = s.High;
+                    }
+                }
+
+                nodes[i] = new LayerMath.UncontactedRunStripInput
+                {
+                    PrevIndex = s.Previous != null ? s.Previous.Index : -1,
+                    NextIndex = s.Next != null ? s.Next.Index : -1,
+                    IsUncontacted = isUncontacted,
+                    High = s.High,
+                    OuterStation = outer,
+                    AnchorAtLowV = atLow,
+                    AnchorAtLowVHasSlice = atLowHasSlice,
+                    AnchorAtHighV = atHigh,
+                    AnchorAtHighVHasSlice = atHighHasSlice
+                };
+            }
+
+            var solved = LayerMath.PlanUncontactedRuns(nodes, fitGap, Eps);
+            if (solved.MissingAnchorRun != null)
+            {
+                Need(false, "cannot establish free lip boundary from adjacent bend (strips=" +
+                    String.Join(",", solved.MissingAnchorRun) + ")");
+            }
+
+            var loggedRuns = new HashSet<string>();
+            foreach (var plan in solved.Plans)
+            {
+                var strip = loserStrips[plan.StripIndex];
+                Need(LayerMath.Finite(plan.Station) && plan.Station > strip.ProtectedAxialBound,
+                    "uncontacted strip station outside joint end (strip=" + strip.Index + ")");
+
+                if (loggedRuns.Add(String.Join(",", plan.RunStripIndices)))
+                {
+                    Trace.WriteLine(String.Format(
+                        CultureInfo.InvariantCulture,
+                        "[AFJ-LAYER] UNCONTACTED_RUN_CLOSE frame={0} run={1} anchor={2} station_mm={3:F3} outer_mm={4:F3} kind={5} governed={6}",
+                        loserFrameLabel,
+                        String.Join("-", plan.RunStripIndices.Select(x => "S" + x)),
+                        plan.AnchorStripIndex,
+                        plan.Station * 1000.0,
+                        plan.OuterCap * 1000.0,
+                        plan.IsBridge ? "BRIDGE" : "TAIL",
+                        plan.GovernedByAnchor ? "ANCHOR" : "OUTER"));
+                }
+
+                foreach (var emitted in EmitSkinAwareSlices(
+                    strip, loserFrameLabel, "STRAIGHT_END_TRIM", false,
+                    strip.PhysicalMinV, strip.PhysicalMaxV, plan.Station, 0.0))
+                {
+                    if (plan.GovernedByAnchor && plan.AnchorStripIndex >= 0)
+                    {
+                        double primaryEdge = plan.AnchorAtHighV
+                            ? loserStrips[plan.AnchorStripIndex].PhysicalMaxV
+                            : loserStrips[plan.AnchorStripIndex].PhysicalMinV;
+                        emitted.PropagatedFromAnchor = true;
+                        emitted.PropagatedAnchorStripIndex = plan.AnchorStripIndex;
+                        emitted.PropagatedAnchorEdgeV = primaryEdge;
+                        emitted.PropagatedOuterCap = plan.OuterCap;
+                        emitted.PropagatedHopDistance = plan.HopDistance;
+                        if (plan.SecondaryAnchorStripIndex >= 0)
+                        {
+                            emitted.PropagatedSecondaryAnchorStripIndex = plan.SecondaryAnchorStripIndex;
+                            emitted.PropagatedSecondaryAnchorEdgeV = plan.SecondaryAnchorAtHighV
+                                ? loserStrips[plan.SecondaryAnchorStripIndex].PhysicalMaxV
+                                : loserStrips[plan.SecondaryAnchorStripIndex].PhysicalMinV;
+                        }
+                        MarkAnchorSlicesSharedStation(loserSlices, plan.AnchorStripIndex, primaryEdge, plan.Station);
+                    }
+                    loserSlices.Add(emitted);
+                }
+            }
         }
 
         private static string DescribeInterval(LayerInterval interval)
@@ -3383,8 +4103,8 @@ namespace ADDIN.Commands.AutoFrameJoint
 
             double interiorDeg = LayerMath.ComputeInteriorAngleDegrees(outAWorld, outBWorld);
             string angleClass = LayerMath.ClassifyInteriorAngle(interiorDeg);
-            Need(interiorDeg >= 5.0 && interiorDeg <= 175.0,
-                "joint angle " + interiorDeg.ToString("0.##", CultureInfo.InvariantCulture) + " deg is nearly parallel/collinear");
+            Need(LayerMath.Norm(LayerMath.Cross(outAWorld, outBWorld)) > 1e-5,
+                "the frame axes are too close to parallel to locate a stable corner seam");
 
             LayerStrip[] stripsA = ExtractLayerGraph(pa, bodyA, ta, outAWorld, jointAnchorWorld);
             LayerStrip[] stripsB = ExtractLayerGraph(pb, bodyB, tb, outBWorld, jointAnchorWorld);
@@ -3405,8 +4125,16 @@ namespace ADDIN.Commands.AutoFrameJoint
             var miterWinnerIndices = new HashSet<int>(miterPairs.Select(p => p.WinnerStrip.Index));
             var miterBranchCaps = ComputeMiterBranchCaps(winnerStrips, miterPairs, miterWinnerIndices);
             var winnerSlices = new List<LayerSliceSpec>();
+            var secondStep = FindSecondStepButt(miterPairs, fitGap);
+            var joiningMiters = miterPairs;
+            if (secondStep != null)
+            {
+                miterBranchCaps[secondStep.ReturnWall.Index] = secondStep.ReturnWallStation;
+                miterBranchCaps[secondStep.EndWall.Index] = secondStep.EndWallStation;
+                joiningMiters = miterPairs.Where(pair => pair != secondStep.ShelfPair).ToList();
+            }
 
-            foreach (var mp in miterPairs)
+            foreach (var mp in joiningMiters)
             {
                 if (mp.HasButtClosureW)
                 {
@@ -3427,6 +4155,25 @@ namespace ADDIN.Commands.AutoFrameJoint
                         mp.WinnerStrip, winnerLabel, "MITER_WEB", true,
                         mp.WinnerStrip.PhysicalMinV, mp.WinnerStrip.PhysicalMaxV, mp.InterceptW, mp.SlopeW));
                 }
+            }
+
+            if (secondStep != null)
+            {
+                var shelf = secondStep.ShelfPair.WinnerStrip;
+                var returnCut = secondStep.ReturnCut;
+                var endCut = secondStep.EndCut;
+                var stepSlices = EmitSkinAwareSlices(shelf, winnerLabel, "SECOND_STEP_RETURN", false,
+                    returnCut.Low, returnCut.High, returnCut.Intercept, returnCut.Slope)
+                    .Concat(EmitSkinAwareSlices(shelf, winnerLabel, "SECOND_STEP_END", false,
+                        endCut.Low, endCut.High, endCut.Intercept, endCut.Slope));
+                foreach (var slice in stepSlices)
+                {
+                    slice.SharesStepStation = true;
+                    winnerSlices.Add(slice);
+                }
+                Trace.WriteLine("[AFJ-LAYER] SECOND_STEP_BUTT " + winnerLabel + ":S" + shelf.Index +
+                    " return=" + DescribeInterval(returnCut) + " end=" + DescribeInterval(endCut) +
+                    " split_v_mm=" + (secondStep.SplitV * 1000).ToString("F3", CultureInfo.InvariantCulture));
             }
 
             foreach (var ws in winnerStrips)
@@ -3450,6 +4197,8 @@ namespace ADDIN.Commands.AutoFrameJoint
                 }
             }
 
+            var seat = FindCornerSeat(sw, assembly, ca, cb, joiningMiters, fitGap);
+            if (seat != null) ReplaceWithSeatCuts(winnerStrips,winnerSlices,seat.Cover,seat.Component,winnerLabel);
             AfjCutPlan planWinner;
             List<Body2> winnerPrefixBodies;
             List<List<Body2>> winnerStepRemoved;
@@ -3468,14 +4217,24 @@ namespace ADDIN.Commands.AutoFrameJoint
             Trace.WriteLine("[AFJ-LAYER] PASS1_WINNER frame=" + winnerLabel +
                 " angle_deg=" + interiorDeg.ToString("0.###", CultureInfo.InvariantCulture) +
                 " class=" + angleClass +
-                " miter_pairs=" + miterPairs.Count +
+                " miter_pairs=" + joiningMiters.Count +
                 " slices=" + String.Join(",", winnerSlices.Select(s => s.EvidenceId + "[" + (s.LowV * 1000.0).ToString("0.##", CultureInfo.InvariantCulture) + ".." + (s.HighV * 1000.0).ToString("0.##", CultureInfo.InvariantCulture) + "]")));
 
             // PASS 2: Plan Loser ("Thanh Bi Che") cuts layer-by-layer against Winner's kept 3D solid (Rules A2 & A3).
+            HashSet<int> uncontactedLoserStrips;
             List<LayerSliceSpec> loserSlices = PlanLoserLayersAgainstWinner(
                 sw, assembly, loserStrips, loserLabel, loserBody, loserTransform,
-                winnerKeptWorld, miterPairs, fitGap);
+                winnerKeptWorld, joiningMiters, fitGap, out uncontactedLoserStrips);
+            if (secondStep != null)
+            {
+                var wall = secondStep.OpposingEndWall;
+                foreach (var slice in loserSlices.Where(slice => slice.StripIndex == wall.Index &&
+                    slice.HighV - slice.LowV >= 3 * wall.Thickness))
+                    slice.FollowsStepBlockingFace = true;
+            }
 
+            if (seat != null) ReplaceWithSeatCuts(loserStrips,loserSlices,seat.Recess,seat.Component,loserLabel);
+            CloseUncontactedLoserRuns(loserStrips, loserLabel, winnerKeptWorld, joiningMiters, uncontactedLoserStrips, loserSlices, fitGap);
             AfjCutPlan planLoser;
             List<Body2> loserPrefixBodies;
             List<List<Body2>> loserStepRemoved;
@@ -3521,6 +4280,16 @@ namespace ADDIN.Commands.AutoFrameJoint
             Need(overlap <= 1e-12, "remaining solids interfere (overlap_m3=" + overlap.ToString("R", CultureInfo.InvariantCulture) + ")");
             Need(Math.Abs(gap - fitGap) <= 1e-6,
                 "exact minimum assembly clearance is " + (gap * 1000.0).ToString("0.####", CultureInfo.InvariantCulture) + " mm (expected 0.1000 mm)");
+            if (seat != null)
+            {
+                foreach (var member in new[] {winnerKeptWorld,AfjJointSolver.World(resLoser.Kept,loserTransform)[0]})
+                {
+                    double clash=AfjJointSolver.Overlap(new[]{member},new[]{seat.World});
+                    double clearance=AfjJointSolver.Gap(assembly,new[]{member},new[]{seat.World});
+                    Trace.WriteLine("[AFJ-LAYER] SUPPORT_RESULT overlap_mm3="+clash*1e9+" gap_mm="+clearance*1000);
+                    Need(clash<=1e-12 && clearance>1e-6,"interference with corner support");
+                }
+            }
             AssertSlicesMatchPlan(winnerSlices, planWinner, "WINNER_" + winnerLabel);
             AssertSlicesMatchPlan(loserSlices, planLoser, "LOSER_" + loserLabel);
 
@@ -3632,6 +4401,76 @@ namespace ADDIN.Commands.AutoFrameJoint
             }
         }
 
+        internal static void SyncPropagatedLoserSlices(
+            LayerStrip[] loserStrips, List<LayerSliceSpec> loserSlices,
+            Dictionary<LayerSliceSpec, double> overlapBefore = null,
+            LayerSliceSpec skipSingleSlice = null)
+        {
+            if (loserStrips == null || loserSlices == null) return;
+            foreach (var sl in loserSlices)
+            {
+                if (sl == null || !sl.PropagatedFromAnchor || sl.PropagatedAnchorStripIndex < 0) continue;
+                if (skipSingleSlice != null && ReferenceEquals(sl, skipSingleSlice))
+                {
+                    sl.PropagatedFromAnchor = false;
+                    continue;
+                }
+
+                double? pVal = FindSliceStationAtEdge(loserSlices, sl.PropagatedAnchorStripIndex, sl.PropagatedAnchorEdgeV);
+                double? sVal = sl.PropagatedSecondaryAnchorStripIndex >= 0
+                    ? FindSliceStationAtEdge(loserSlices, sl.PropagatedSecondaryAnchorStripIndex, sl.PropagatedSecondaryAnchorEdgeV)
+                    : null;
+
+                if (!pVal.HasValue && !sVal.HasValue)
+                {
+                    sl.PropagatedFromAnchor = false;
+                    continue;
+                }
+
+                if (sVal.HasValue && (!pVal.HasValue || sVal.Value < pVal.Value - Eps))
+                {
+                    int oldIdx = sl.PropagatedAnchorStripIndex;
+                    double oldEdge = sl.PropagatedAnchorEdgeV;
+                    sl.PropagatedAnchorStripIndex = sl.PropagatedSecondaryAnchorStripIndex;
+                    sl.PropagatedAnchorEdgeV = sl.PropagatedSecondaryAnchorEdgeV;
+                    if (pVal.HasValue)
+                    {
+                        sl.PropagatedSecondaryAnchorStripIndex = oldIdx;
+                        sl.PropagatedSecondaryAnchorEdgeV = oldEdge;
+                    }
+                    else
+                    {
+                        sl.PropagatedSecondaryAnchorStripIndex = -1;
+                        sl.PropagatedSecondaryAnchorEdgeV = double.NaN;
+                    }
+                    pVal = sVal;
+                    MarkAnchorSlicesSharedStation(loserSlices, sl.PropagatedAnchorStripIndex, sl.PropagatedAnchorEdgeV, pVal.Value);
+                }
+
+                double targetAnchor = pVal.Value;
+                double target = Math.Min(sl.PropagatedOuterCap, targetAnchor);
+                if (!LayerMath.Finite(target))
+                {
+                    sl.PropagatedFromAnchor = false;
+                    continue;
+                }
+
+                double beforeX;
+                if (overlapBefore != null && overlapBefore.TryGetValue(sl, out beforeX) &&
+                    sl.Intercept < beforeX - Eps && sl.Intercept < target - Eps)
+                {
+                    sl.PropagatedFromAnchor = false;
+                    continue;
+                }
+
+                if (Math.Abs(target - sl.Intercept) > Eps)
+                    ShiftSliceIntercept(loserStrips[sl.StripIndex], sl, target - sl.Intercept);
+
+                if (Math.Abs(sl.Intercept - targetAnchor) > Eps)
+                    sl.PropagatedFromAnchor = false;
+            }
+        }
+
         private static void CalibrateLoserClearanceIfNeeded(
             ISldWorks sw, ModelDoc2 assembly, LayerStrip[] loserStrips, ref List<LayerSliceSpec> loserSlices,
             Body2 loserBody, MathTransform loserTransform, Body2 winnerKeptWorld, double fitGap,
@@ -3651,7 +4490,14 @@ namespace ADDIN.Commands.AutoFrameJoint
                     int code;
                     var frags = AfjTemporaryBoolean.Boolean(
                         worldLoser[0], winnerKeptWorld, (int)swBodyOperationType_e.SWBODYINTERSECT, out code, "LAYER_CALIBRATE_OVERLAP");
+                    var overlapBefore = new Dictionary<LayerSliceSpec, double>();
+                    foreach (var s in loserSlices)
+                    {
+                        if (s != null && s.PropagatedFromAnchor)
+                            overlapBefore[s] = s.Intercept;
+                    }
                     ApplyTargetedOverlapShift(loserStrips, loserSlices, frags, fitGap);
+                    SyncPropagatedLoserSlices(loserStrips, loserSlices, overlapBefore, null);
                 }
                 else
                 {
@@ -3675,6 +4521,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                     if (cosAxis < 0.2) cosAxis = 1.0;
                     double deltaX = (gap - fitGap) / cosAxis;
                     ShiftSliceIntercept(loserStrips[targetSlice.StripIndex], targetSlice, deltaX);
+                    SyncPropagatedLoserSlices(loserStrips, loserSlices, null, targetSlice.PropagatedFromAnchor ? targetSlice : null);
                 }
 
                 resLoser = ExecuteAndFilterActiveSlices(
@@ -4318,6 +5165,31 @@ namespace ADDIN.Commands.AutoFrameJoint
             return true;
         }
 
+        // After removal of a redundant bend-only cut, its neighbour can
+        // terminate just beyond a tangent. Do not feed a microscopic strip to
+        // Normal Cut. Extend on the same skin, subject to the full shape and
+        // assembly gap comparison in StabilizeMultiSliceAnchoringAndSeams.
+        private static bool TryCoverTangentSliver(LayerStrip strip, LayerSliceSpec slice)
+        {
+            if (slice.IsMiter || slice.SharesStepStation || slice.FollowsStepBlockingFace ||
+                slice.LowAtFlatMidpoint || slice.HighAtFlatMidpoint ||
+                strip.FlatWidth <= 1e-5 || Math.Abs(slice.Slope) > 1e-8 ||
+                FlatOverlap(strip, slice) < strip.FlatWidth - 1e-7) return false;
+            const double touch = 1e-5; // Same tangency band as EmitSkinAwareSlices, in m.
+            bool low = strip.BendToPrevious != null && strip.PhysicalMinV < slice.LowV - touch &&
+                slice.LowV < strip.FlatMinV && strip.FlatMinV - slice.LowV < touch &&
+                slice.UseInnerSkin != BendIsOuterOnZeroSkin(strip, strip.BendToPrevious);
+            bool high = strip.BendToNext != null && strip.PhysicalMaxV > slice.HighV + touch &&
+                slice.HighV > strip.FlatMaxV && slice.HighV - strip.FlatMaxV < touch &&
+                slice.UseInnerSkin != BendIsOuterOnZeroSkin(strip, strip.BendToNext);
+            if (!low && !high) return false;
+            if (low) slice.LowV = strip.PhysicalMinV;
+            if (high) slice.HighV = strip.PhysicalMaxV;
+            RebuildSlicePolygon(strip, slice);
+            Trace.WriteLine("[AFJ-LAYER] CHECK_TANGENT_COVER " + slice.EvidenceId);
+            return true;
+        }
+
         private static void StabilizeMultiSliceAnchoringAndSeams(
             ISldWorks sw, Body2 sourceBody, LayerStrip[] strips,
             ref List<LayerSliceSpec> slices, ref AfjCutPlan plan, ref AfjBooleanResult result,
@@ -4336,7 +5208,7 @@ namespace ADDIN.Commands.AutoFrameJoint
             ModelDoc2 assembly, MathTransform partTransform, Body2 winnerKeptWorld, double fitGap,
             ref double overlap, ref double gap)
         {
-            if (slices == null || slices.Count < 2 || result == null || result.Kept.Count != 1) return;
+            if (slices == null || slices.Count == 0 || result == null || result.Kept.Count != 1) return;
 
             var candidate = slices.Select(s => s.Clone()).ToList();
             bool anyStripChanged = false;
@@ -4344,9 +5216,13 @@ namespace ADDIN.Commands.AutoFrameJoint
             foreach (var group in candidate
                 .Select((sl, idx) => new { Slice = sl, GlobalIdx = idx })
                 .GroupBy(x => x.Slice.StripIndex)
-                .Where(g => g.Count() >= 2)
                 .ToList())
             {
+                if (group.Count() == 1)
+                {
+                    anyStripChanged |= TryCoverTangentSliver(strips[group.Key], group.Single().Slice);
+                    continue;
+                }
                 var positions = group.Select(x => x.GlobalIdx).ToList();
                 var stripSlices = group.Select(x => x.Slice).ToList();
                 List<LayerSliceSpec> stabilizedStrip;
@@ -4891,8 +5767,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                         report, masterMut: null, masterWorldMat: null, slaveBaseCache: slaveBaseCache);
                     ApplyPartSlicesInAssemblyContext(
                         app, assembly, asm, mutB, ctx.StripsB, ctx.SlicesB, result.Plan.B, result.B.Kept.Single(),
-                        report, masterMut: mutA, masterWorldMat: result.TransformA.ArrayData as double[],
-                        allowBlockingFaceLink: ctx.AngleClass != "RIGHT_90");
+                        report, masterMut: mutA, masterWorldMat: result.TransformA.ArrayData as double[]);
                 }
                 else
                 {
@@ -4903,8 +5778,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                         report, masterMut: null, masterWorldMat: null, slaveBaseCache: slaveBaseCache);
                     ApplyPartSlicesInAssemblyContext(
                         app, assembly, asm, mutA, ctx.StripsA, ctx.SlicesA, result.Plan.A, result.A.Kept.Single(),
-                        report, masterMut: mutB, masterWorldMat: result.TransformB.ArrayData as double[],
-                        allowBlockingFaceLink: ctx.AngleClass != "RIGHT_90");
+                        report, masterMut: mutB, masterWorldMat: result.TransformB.ArrayData as double[]);
                 }
 
                 // Restore Assembly context and verify placement, sheet-metal bodies, non-interference, and 0.10 mm gap.
@@ -5053,25 +5927,35 @@ namespace ADDIN.Commands.AutoFrameJoint
             return diff;
         }
 
+        internal static List<LayerSliceSpec> OrderLoserSlicesForApply(List<LayerSliceSpec> slices)
+        {
+            if (slices == null) return new List<LayerSliceSpec>();
+            return slices
+                .OrderBy(s => s.PropagatedFromAnchor ? 1 : 0)
+                .ThenBy(s => s.PropagatedHopDistance)
+                .ToList();
+        }
+
         private static void ApplyPartSlicesInAssemblyContext(
             ISldWorks app, ModelDoc2 assembly, AssemblyDoc asm, OwnedPartMutation mut,
             LayerStrip[] strips, List<LayerSliceSpec> slices, AfjCutPlan activePlan, Body2 expectedFinalBody,
             AfjNativeApplyReport report, OwnedPartMutation masterMut = null, double[] masterWorldMat = null,
-            ImmutableBaseEdgeCache slaveBaseCache = null, bool allowBlockingFaceLink = false)
+            ImmutableBaseEdgeCache slaveBaseCache = null)
         {
             if (slices == null || slices.Count == 0) return;
 
             bool isMasterStage = (masterMut == null && slaveBaseCache != null);
             List<LayerSliceSpec> activeSlices = isMasterStage
                 ? OrderMasterSlicesForExactSkinFirst(strips, slices, slaveBaseCache)
-                : slices;
+                : OrderLoserSlicesForApply(slices);
             var sharedMiters = isMasterStage
                 ? CreateSharedMiterSeams(app, assembly, asm, mut, strips, activeSlices, slaveBaseCache)
                 : null;
 
             int stepIndex = 0;
             int linkedCount = 0;
-            var ownSeamPoints = isMasterStage ? new List<OwnSeamSketchPointRecord>() : null;
+            StockEndGuide stockEndGuide = null;
+            var ownSeamPoints = new List<OwnSeamSketchPointRecord>();
             for (int sliceIdx = 0; sliceIdx < activeSlices.Count; sliceIdx++)
             {
                 LayerSliceSpec sl = activeSlices[sliceIdx];
@@ -5120,23 +6004,30 @@ namespace ADDIN.Commands.AutoFrameJoint
 
                 // Reacquire the support face and longitudinal base-flange edge before EditPart2.
                 Face2 nativeFace = ReacquireLiveSupportFace(mut.Part, strip, sl.UseInnerSkin, mut.OriginalFeatureIds);
-                Edge refLongEdge;
-                double vRefOnStrip;
-                FindImmutableLongitudinalEdgeOnFace(nativeFace, strip, sl, out refLongEdge, out vRefOnStrip);
+                var width = ResolveSliceWidthReferences(app, mut, strip, sl);
+                if (width.End == null)
+                    width.End = ResolveStockEndFromGuide(mut, strip, stockEndGuide);
 
                 Face2 ctxFace = (mut.Component.GetCorrespondingEntity(nativeFace) ?? mut.Component.GetCorresponding(nativeFace)) as Face2;
-                Edge ctxRefEdge = (mut.Component.GetCorrespondingEntity(refLongEdge) ?? mut.Component.GetCorresponding(refLongEdge)) as Edge;
-                if (ctxFace == null || ctxRefEdge == null ||
+                if (ctxFace == null ||
                     app.IsSame(((IEntity)ctxFace).GetComponent(), mut.Component) != (int)swObjectEquality.swObjectSame)
                 {
-                    throw new InvalidOperationException("APPLY: không ánh xạ được mặt và cạnh gốc sang ngữ cảnh Component");
+                    throw new InvalidOperationException("APPLY: không ánh xạ được mặt gốc sang ngữ cảnh Component");
                 }
 
                 // Resolve two-tier feature-level link candidates BEFORE EditPart2:
                 // - Stage 1 (Master): Slave's immutable SMBaseFlange longitudinal edges (or own-part exact sibling edge).
                 // - Stage 2 (Slave): Master's already-committed finished solid edges.
                 List<ResolvedPeerEdgeLink> peerLinks = new List<ResolvedPeerEdgeLink>();
-                if (isMasterStage)
+                if (sl.CornerSupport != null)
+                {
+                    var support=sl.CornerSupport;
+                    var reference=new OwnedPartMutation {Component=support,Part=support.GetModelDoc2() as ModelDoc2};
+                    peerLinks=ResolveOneWayPeerLinksForLoserSlice(app,reference,
+                        (double[])support.GetTotalTransform(false).ArrayData,strip,sl,AfjManufacturingConventions.AssemblyFitGap);
+                    Need(peerLinks.Count>0,"cannot bind support stop to a live edge");
+                }
+                else if (isMasterStage)
                 {
                     if (sharedMiters.TryGetValue(sl, out SharedMiterSeam shared))
                         peerLinks.Add(ResolveSharedMiterLine(mut, shared));
@@ -5145,14 +6036,35 @@ namespace ADDIN.Commands.AutoFrameJoint
                 }
                 else if (masterMut != null)
                 {
-                    ResolvedPeerEdgeLink slaveLink = TryResolveOneWayPeerLinkForLoserSlice(
-                        app, masterMut, masterWorldMat, strip, sl, AfjManufacturingConventions.AssemblyFitGap);
-                    if (allowBlockingFaceLink)
+                    if (sl.PropagatedFromAnchor)
                     {
-                        var faceLink = TryResolveBlockingFaceLink(app, masterMut, masterWorldMat, strip, sl, slaveLink);
-                        if (faceLink != null) peerLinks.Add(faceLink);
+                        bool straightCut = Math.Abs((sl.Intercept + sl.Slope * sl.HighV) - (sl.Intercept + sl.Slope * sl.LowV)) <= 1e-7;
+                        if (straightCut)
+                        {
+                            var ownSkPtLink = TryResolveOwnSketchPointLink(mut, strip, sl, ownSeamPoints);
+                            if (ownSkPtLink != null && ownSkPtLink.Plan.Kind == PeerLinkKind.OwnSketchPointCoincident)
+                                peerLinks.Add(ownSkPtLink);
+
+                            if (mut.CreatedFeatureIds.Count > 0 && sl.PolygonNative != null && sl.PolygonNative.Length >= 4)
+                            {
+                                double normalOff = sl.UseInnerSkin ? strip.Thickness : 0.0;
+                                double[] skOriginWorld = TransformPoint(StripNativePoint(strip, sl.CapX, sl.LowV, normalOff), strip.WorldMatrix);
+                                double[] q0World = TransformPoint(sl.PolygonNative[1], strip.WorldMatrix);
+                                double[] q1World = TransformPoint(sl.PolygonNative[2], strip.WorldMatrix);
+                                var ownEdgeLink = TryResolveOwnPartExactCutLink(app, mut, strip, skOriginWorld, q0World, q1World);
+                                if (ownEdgeLink != null)
+                                    peerLinks.Add(ownEdgeLink);
+                            }
+                        }
                     }
-                    if (slaveLink != null) peerLinks.Add(slaveLink);
+
+                    var slaveLinks = ResolveOneWayPeerLinksForLoserSlice(
+                        app, masterMut, masterWorldMat, strip, sl, AfjManufacturingConventions.AssemblyFitGap);
+                    var faceLink = TryResolveBlockingFaceLink(app, masterMut, masterWorldMat, strip, sl, slaveLinks.FirstOrDefault());
+                    if (faceLink != null) peerLinks.Add(faceLink);
+                    peerLinks.AddRange(slaveLinks);
+                    if (sl.FollowsStepBlockingFace)
+                        Need(peerLinks.Count > 0, "APPLY: không tìm được cạnh ổn định trên mặt chặn của vách bậc 2 " + sl.EvidenceId);
                 }
 
                 // Enter in-context Part edit inside Assembly (crash-free R60 pattern).
@@ -5168,8 +6080,9 @@ namespace ADDIN.Commands.AutoFrameJoint
                 // 1. Create and fully constrain 2D Sketch on existing ctxFace (0 new Reference Planes!).
                 CreateFullyConstrainedLayerSketch(
                     app, assembly, mut, strip, sl,
-                    vRefOnStrip, ctxFace, ctxRefEdge, peerLinks, linkStageTag,
-                    out sketchFeatId, out sketchStatus, out relCount, out refType, out reverseDir, out linkedExternally);
+                    ctxFace, width, peerLinks, linkStageTag,
+                    out sketchFeatId, out sketchStatus, out relCount, out refType, out reverseDir, out linkedExternally,
+                    out string stockGuideSegment);
                 if (linkedExternally) linkedCount++;
 
                 // Close EditPart FIRST before renaming or reading Part-side Feature metadata (exact R59/R60 NameOwned pattern).
@@ -5180,9 +6093,13 @@ namespace ADDIN.Commands.AutoFrameJoint
                 if (skFeatClosed == null)
                     throw new InvalidOperationException("APPLY: không tìm thấy Sketch vừa đóng trong cây thiết kế Part");
                 skFeatClosed.Name = sketchName;
-                if (isMasterStage)
+                if (stockEndGuide == null && stockGuideSegment != null)
+                    stockEndGuide = new StockEndGuide { SketchId = sketchFeatId, SegmentId = stockGuideSegment };
+                if (isMasterStage || sl.SharesStepStation)
                 {
-                    double[] auxPt = peerLinks == null ? null : peerLinks.Select(l => l.AuxSetbackPointNative).FirstOrDefault(p => p != null);
+                    double[] auxPt = isMasterStage && peerLinks != null
+                        ? peerLinks.Select(l => l.AuxSetbackPointNative).FirstOrDefault(p => p != null)
+                        : null;
                     RecordMasterSeamSketchPoints(ownSeamPoints, strip, sl, sketchFeatId, auxPt);
                 }
 
@@ -5368,12 +6285,13 @@ namespace ADDIN.Commands.AutoFrameJoint
 
         private static string CreateFullyConstrainedLayerSketch(
             ISldWorks app, ModelDoc2 assembly, OwnedPartMutation mut, LayerStrip strip, LayerSliceSpec sl,
-            double vRefOnStrip, Face2 ctxFace, Edge ctxRefEdge,
+            Face2 ctxFace, SliceWidthReferences width,
             List<ResolvedPeerEdgeLink> peerLinks, string linkStageTag,
             out int sketchFeatId, out int sketchStatus, out int relCount, out int refType,
-            out bool reverseCutDir, out bool linkedExternally, bool constructionOnly = false)
+            out bool reverseCutDir, out bool linkedExternally, out string stockGuideSegment, bool constructionOnly = false)
         {
             linkedExternally = false;
+            stockGuideSegment = null;
             assembly.ClearSelection2(true);
             if (!((IEntity)ctxFace).Select4(false, null))
                 throw new InvalidOperationException("APPLY: không chọn được Face2 để mở Sketch");
@@ -5415,10 +6333,12 @@ namespace ADDIN.Commands.AutoFrameJoint
             double x0 = sl.Intercept + sl.Slope * sl.LowV;
             double x1 = sl.Intercept + sl.Slope * sl.HighV;
             double normalOff = sl.UseInnerSkin ? strip.Thickness : 0.0;
-            // The closure stays on the scrap side of the moving seam. Its reach
-            // covers the measured end zone even when the seam moves inward.
+            // Follow the original stock end, including after an earlier slice trims away its closing edge.
+            SketchSegment gCap = TryAnchorClosureToStockEnd(assembly, sketch, strip, sl, width.End, partToSkMat,
+                out double[] capGuideStart, out double[] capGuideEnd);
+            bool stockAnchored = gCap != null;
             double endReach = strip.High - strip.ProtectedAxialBound + strip.Thickness + strip.DefaultRadius;
-            double capX = Math.Max(sl.CapX, Math.Max(x0, x1) + endReach);
+            double capX = stockAnchored ? sl.CapX : Math.Max(sl.CapX, Math.Max(x0, x1) + endReach);
             double[][] q = new[]
             {
                 StripNativePoint(strip, capX, sl.LowV, normalOff), sl.PolygonNative[1],
@@ -5427,23 +6347,20 @@ namespace ADDIN.Commands.AutoFrameJoint
             if (q.Any(pt => Math.Abs(pt[2]) > 1e-6))
                 throw new InvalidOperationException("APPLY: biên dạng cắt không nằm trên mặt phẳng Face2");
 
-            bool lowCollinearRef = Math.Abs(sl.LowV - vRefOnStrip) <= 2e-6;
-            bool highCollinearRef = !lowCollinearRef && Math.Abs(sl.HighV - vRefOnStrip) <= 2e-6;
-            bool needGV0 = !lowCollinearRef && !highCollinearRef;
             bool straightCut = Math.Abs((sl.Intercept + sl.Slope * sl.HighV) - (sl.Intercept + sl.Slope * sl.LowV)) <= 1e-7;
 
             double[] seamMiddle = LayerMath.Mul(LayerMath.Add(q[1], q[2]), 0.5);
             double[] capMiddle = LayerMath.Mul(LayerMath.Add(q[0], q[3]), 0.5);
             // Seed off the seam midpoint so a later mating guide at that exact
             // point does not merge with this construction line's endpoint.
-            double[] capSeedShift = LayerMath.Mul(LayerMath.Unit(LayerMath.Sub(capMiddle, seamMiddle)), 0.003);
-            double[] capGuideStart = LayerMath.Add(seamMiddle, capSeedShift);
-            double[] capGuideEnd = LayerMath.Add(capMiddle, capSeedShift);
-            double[] footOnRefEdgeSk = TransformPoint(StripNativePoint(strip, capX, vRefOnStrip, normalOff), partToSkMat);
-            footOnRefEdgeSk[2] = 0.0;
+            if (!stockAnchored)
+            {
+                double[] capSeedShift = LayerMath.Mul(LayerMath.Unit(LayerMath.Sub(capMiddle, seamMiddle)), 0.003);
+                capGuideStart = LayerMath.Add(seamMiddle, capSeedShift);
+                capGuideEnd = LayerMath.Add(capMiddle, capSeedShift);
+            }
 
             SketchSegment l0, l1, l2, l3;
-            SketchSegment gV0 = null, gCap = null;
 
             bool oldAddToDb = assembly.SketchManager.AddToDB;
             try
@@ -5456,16 +6373,12 @@ namespace ADDIN.Commands.AutoFrameJoint
                 if (l0 == null || l1 == null || l2 == null || l3 == null)
                     throw new InvalidOperationException("APPLY: không tạo được đoạn thẳng biên dạng Sketch");
 
-                if (needGV0)
+                if (!stockAnchored)
                 {
-                    gV0 = assembly.SketchManager.CreateLine(footOnRefEdgeSk[0], footOnRefEdgeSk[1], 0, q[0][0], q[0][1], 0);
-                    if (gV0 == null) throw new InvalidOperationException("APPLY: không tạo được đường gióng ngang G_v0");
-                    gV0.ConstructionGeometry = true;
+                    gCap = assembly.SketchManager.CreateLine(capGuideStart[0], capGuideStart[1], 0, capGuideEnd[0], capGuideEnd[1], 0);
+                    if (gCap == null) throw new InvalidOperationException("APPLY: không tạo được đường gióng dọc G_cap");
+                    gCap.ConstructionGeometry = true;
                 }
-
-                gCap = assembly.SketchManager.CreateLine(capGuideStart[0], capGuideStart[1], 0, capGuideEnd[0], capGuideEnd[1], 0);
-                if (gCap == null) throw new InvalidOperationException("APPLY: không tạo được đường gióng dọc G_cap");
-                gCap.ConstructionGeometry = true;
             }
             finally
             {
@@ -5476,11 +6389,10 @@ namespace ADDIN.Commands.AutoFrameJoint
             sketch = assembly.SketchManager.ActiveSketch;
             if (sketch == null || ((Feature)sketch).GetID() != sketchFeatId)
                 throw new InvalidOperationException("APPLY: Sketch đang mở không còn là Sketch vừa tạo");
-            var re = ReacquireSegmentsById(sketch, new[] { l0, l1, l2, l3, gV0, gCap });
-            l0 = re[0]; l1 = re[1]; l2 = re[2]; l3 = re[3]; gV0 = re[4]; gCap = re[5];
+            var re = ReacquireSegmentsById(sketch, new[] { l0, l1, l2, l3, gCap });
+            l0 = re[0]; l1 = re[1]; l2 = re[2]; l3 = re[3]; gCap = re[4];
             Trace.WriteLine("[AFJ-LAYER-SKETCH] CONTEXT_HANDLES_REACQUIRED feature_id=" + sketchFeatId +
-                " anchor=SEAM_MIDPOINT lowRef=" + lowCollinearRef + " highRef=" + highCollinearRef +
-                " gV0=" + needGV0 + " straight=" + straightCut);
+                " anchor=SEAM_MIDPOINT straight=" + straightCut);
 
             // 1. Close the 4-line loop P0-Q0-Q1-P1:
             var loop = new[] { l0, l1, l2, l3 };
@@ -5492,65 +6404,26 @@ namespace ADDIN.Commands.AutoFrameJoint
                     AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, endI, startNext);
             }
 
-            double[] gCapDirSk = LayerMath.Unit(LayerMath.Sub(capMiddle, seamMiddle));
+            double[] gCapDirSk = LayerMath.Unit(LayerMath.Sub(capGuideEnd, capGuideStart));
             double[] capTextSk = LayerMath.Add(
-                LayerMath.Mul(LayerMath.Add(seamMiddle, capMiddle), 0.5),
+                LayerMath.Mul(LayerMath.Add(capGuideStart, capGuideEnd), 0.5),
                 new[] { -gCapDirSk[1] * 0.004, gCapDirSk[0] * 0.004, 0.0 });
             double[] midCapWorld = TransformPoint(TransformPoint(capTextSk, skToPartMat), partToWorldMat);
             double[] midL0World = TransformPoint(TransformPoint(LayerMath.Mul(LayerMath.Add(q[0], q[1]), 0.5), skToPartMat), partToWorldMat);
             double[] midL2World = TransformPoint(TransformPoint(LayerMath.Mul(LayerMath.Add(q[2], q[3]), 0.5), skToPartMat), partToWorldMat);
-            double[] midL3World = TransformPoint(TransformPoint(LayerMath.Mul(LayerMath.Add(q[3], q[0]), 0.5), skToPartMat), partToWorldMat);
-            double width = sl.HighV - sl.LowV;
-
-            // 2A. Anchor transverse strip boundaries (l0, l2) strictly to immutable SMBaseFlange longitudinal edge ctxRefEdge:
-            if (lowCollinearRef)
-            {
-                if (IsRelationAllowed(sketch, (int)swConstraintType_e.swConstraintType_COLINEAR, l0, ctxRefEdge))
-                {
-                    AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COLINEAR, l0, ctxRefEdge);
-                }
-                else
-                {
-                    AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PARALLEL, l0, ctxRefEdge);
-                    AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, SegStart(l0), ctxRefEdge);
-                }
-                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PERPENDICULAR, l3, l0);
-                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PARALLEL, l2, l0);
-                AddSegmentLengthDimension(assembly, l3, midL3World, width);
-            }
-            else if (highCollinearRef)
-            {
-                if (IsRelationAllowed(sketch, (int)swConstraintType_e.swConstraintType_COLINEAR, l2, ctxRefEdge))
-                {
-                    AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COLINEAR, l2, ctxRefEdge);
-                }
-                else
-                {
-                    AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PARALLEL, l2, ctxRefEdge);
-                    AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, SegStart(l3), ctxRefEdge);
-                }
-                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PERPENDICULAR, l3, l2);
-                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PARALLEL, l0, l2);
-                AddSegmentLengthDimension(assembly, l3, midL3World, width);
-            }
+            // The two sides follow the existing 3D section edges. Leave the seam's axial DOFs for the joint links.
+            var longitudinalEdge = width.Low.Near.Edge;
+            var stockEndEdge = width.End?.Entity as Edge;
+            if (stockEndEdge != null && IsRelationAllowed(sketch, (int)swConstraintType_e.swConstraintType_PARALLEL, l3, stockEndEdge))
+                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PARALLEL, l3, stockEndEdge);
             else
-            {
-                // L0 parallel to immutable ctxRefEdge at perpendicular offset |LowV - vRef| via G_v0 anchored at P0:
-                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PARALLEL, l0, ctxRefEdge);
-                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, SegStart(gV0), ctxRefEdge);
-                if (app.IsSame(SegEnd(gV0), SegStart(l0)) != (int)swObjectEquality.swObjectSame)
-                    AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, SegEnd(gV0), SegStart(l0));
-                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PERPENDICULAR, gV0, l0);
-                double[] gV0DirSk = LayerMath.Unit(LayerMath.Sub(new[] { q[0][0], q[0][1], 0.0 }, footOnRefEdgeSk));
-                double[] gv0TextSk = LayerMath.Add(
-                    LayerMath.Mul(LayerMath.Add(footOnRefEdgeSk, new[] { q[0][0], q[0][1], 0.0 }), 0.5),
-                    new[] { -gV0DirSk[1] * 0.004, gV0DirSk[0] * 0.004, 0.0 });
-                double[] midGV0World = TransformPoint(TransformPoint(gv0TextSk, skToPartMat), partToWorldMat);
-                AddAlignedSegmentLengthDimension(assembly, gV0, midGV0World, Math.Abs(sl.LowV - vRefOnStrip));
-                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PERPENDICULAR, l3, l0);
-                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PARALLEL, l2, l0);
-                AddSegmentLengthDimension(assembly, l3, midL3World, width);
-            }
+                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PERPENDICULAR, l3, longitudinalEdge);
+            Func<double, double[]> atCap = v => TransformPoint(StripNativePoint(strip, capX, v, normalOff), partToSkMat);
+            Func<double[], double[]> toWorld = p => TransformPoint(TransformPoint(p, skToPartMat), partToWorldMat);
+            BindWidthBoundary(app, assembly, sketch, width.Low, sl.LowV, l0, SegStart(l0), l3,
+                atCap, toWorld, sl.EvidenceId + ":LOW");
+            BindWidthBoundary(app, assembly, sketch, width.High, sl.HighV, l2, SegEnd(l2), l3,
+                atCap, toWorld, sl.EvidenceId + ":HIGH");
 
             // 3. Remaining 2 axial DOFs (x0 and x1 of cut seam l1):
             //    - Stage 1 (Master): links to Slave's immutable SMBaseFlange longitudinal edges (or own-part sibling edge).
@@ -5562,7 +6435,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                 {
                     if (TryConstrainCutSeamToPeerEdge(
                         app, assembly, sketch, sketchFeatId, strip, sl,
-                        l0, l1, l2, q, partToSkMat, skToPartMat, partToWorldMat, link, linkStageTag))
+                        l0, l1, l2, longitudinalEdge, q, partToSkMat, skToPartMat, partToWorldMat, link, linkStageTag))
                     {
                         linkedExternally = true;
                         break;
@@ -5570,26 +6443,39 @@ namespace ADDIN.Commands.AutoFrameJoint
                 }
             }
 
-            if (linkedExternally)
+            if (stockAnchored || linkedExternally)
             {
-                // The closure follows the same-end seam, including two-point miters.
-                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_ATMIDDLE, SegStart(gCap), l1);
-                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PARALLEL, gCap, l0);
-                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, SegEnd(gCap), l3);
-                AddAlignedSegmentLengthDimension(assembly, gCap, midCapWorld, capX - 0.5 * (x0 + x1));
+                if (!stockAnchored)
+                    AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_ATMIDDLE, SegStart(gCap), l1);
+                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PARALLEL, gCap, longitudinalEdge);
+                bool directEnd = stockAnchored && width.End.Entity is Edge;
+                AddSketchRelation(sketch, directEnd ? (int)swConstraintType_e.swConstraintType_ATMIDDLE :
+                    (int)swConstraintType_e.swConstraintType_COINCIDENT, SegEnd(gCap), l3);
+                double capLength = capX - (stockAnchored ? width.End.Station : 0.5 * (x0 + x1));
+                AddAlignedSegmentLengthDimension(assembly, gCap, midCapWorld, capLength);
+                if (directEnd) stockGuideSegment = SegmentObjectId(gCap);
+                string closureSource = directEnd ? "STOCK_EDGE" : stockAnchored ? "STOCK_GUIDE" : "SEAM_REACH";
+                Trace.WriteLine("[AFJ-CLOSURE] " + closureSource + " " + sl.EvidenceId +
+                    " allowance_mm=" + (capLength * 1000).ToString("F3", CultureInfo.InvariantCulture));
             }
-            else
+
+            if (!linkedExternally)
             {
+                Need(sl.CornerSupport == null, "missing live corner support reference");
+                Need(!sl.FollowsStepBlockingFace, "APPLY: Sketch vách bậc 2 không giữ được liên kết với mặt chặn");
                 Need(!constructionOnly && (peerLinks == null || peerLinks.All(link => link.SharedMiterLine == null)),
                     "APPLY: không tạo được ràng buộc với đường giao chung cho " + sl.EvidenceId);
                 Trace.WriteLine("[AFJ-LAYER-LINK] FALLBACK_LOCAL_DIM slice=" + sl.EvidenceId);
-                var guideEnd = SegEnd(gCap);
-                Need(guideEnd.SetCoords(capMiddle[0], capMiddle[1], 0.0), "APPLY: không thể đặt cạnh đóng biên dạng cắt");
-                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_FIXED, gCap);
-                AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, guideEnd, l3);
+                if (!stockAnchored)
+                {
+                    var guideEnd = SegEnd(gCap);
+                    Need(guideEnd.SetCoords(capMiddle[0], capMiddle[1], 0.0), "APPLY: không thể đặt cạnh đóng biên dạng cắt");
+                    AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_FIXED, gCap);
+                    AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_COINCIDENT, guideEnd, l3);
+                }
                 AddSegmentLengthDimension(assembly, l0, midL0World, Math.Abs(capX - x0));
                 if (straightCut)
-                    AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PERPENDICULAR, l1, l0);
+                    AddSketchRelation(sketch, (int)swConstraintType_e.swConstraintType_PERPENDICULAR, l1, longitudinalEdge);
                 else
                     AddSegmentLengthDimension(assembly, l2, midL2World, Math.Abs(capX - x1));
             }
@@ -5616,6 +6502,23 @@ namespace ADDIN.Commands.AutoFrameJoint
             relCount = sketch.RelationManager.GetRelationsCount((int)swSketchRelationFilterType_e.swAll);
             Trace.WriteLine("[AFJ-LAYER-SKETCH] STATUS feature_id=" + sketchFeatId + " status=" + sketchStatus +
                 " relations=" + relCount + " dangling=" + dangling + " overdefining=" + overDef);
+            if (sketchStatus != (int)swConstrainedStatus_e.swFullyConstrained)
+            {
+                var lines = ArrayOf(sketch.GetSketchSegments()).OfType<SketchSegment>().ToArray();
+                Trace.WriteLine("[AFJ-SKETCH-PROBE] " + sl.EvidenceId + " active_auto_solve=" + sketch.GetAutomaticSolve());
+                foreach (var line in lines)
+                {
+                    var start = SegStart(line);
+                    var end = SegEnd(line);
+                    string relations = String.Join(",", ArrayOf(line.GetRelations()).OfType<SketchRelation>().Select(r => r.GetRelationType()));
+                    Trace.WriteLine(FormattableString.Invariant($"[AFJ-SKETCH-PROBE] line={SegmentObjectId(line)} construction={line.ConstructionGeometry} status={line.Status} start={start.X * 1000:F4},{start.Y * 1000:F4}:{start.Status} end={end.X * 1000:F4},{end.Y * 1000:F4}:{end.Status} relations={relations}"));
+                }
+                foreach (var point in ArrayOf(sketch.GetSketchPoints2()).OfType<SketchPoint>())
+                {
+                    var relations = ArrayOf(point.GetRelations()).OfType<SketchRelation>().Select(r => r.GetRelationType());
+                    Trace.WriteLine(FormattableString.Invariant($"[AFJ-SKETCH-PROBE] point={point.X * 1000:F4},{point.Y * 1000:F4}:{point.Status} relations={String.Join(",", relations)}"));
+                }
+            }
 
             // Close the active Sketch before returning (caller leaves EditPart2 next).
             assembly.SketchManager.InsertSketch(true);
@@ -5639,7 +6542,7 @@ namespace ADDIN.Commands.AutoFrameJoint
             return ((SketchLine)seg).GetEndPoint2() as SketchPoint;
         }
 
-        private static void AddSketchRelation(Sketch sketch, int relationType, params object[] entities)
+        private static SketchRelation AddSketchRelation(Sketch sketch, int relationType, params object[] entities)
         {
             var wrapped = entities.Select(e => new DispatchWrapper(e)).ToArray();
             SketchRelation rel = sketch.RelationManager.AddRelation(wrapped, relationType) as SketchRelation;
@@ -5661,6 +6564,7 @@ namespace ADDIN.Commands.AutoFrameJoint
                 throw new InvalidOperationException(
                     "APPLY: không tạo được ràng buộc hình học loại " + relationType + " (allowed=" + allowed + ")");
             }
+            return rel;
         }
 
         private static Dimension AddSegmentLengthDimension(

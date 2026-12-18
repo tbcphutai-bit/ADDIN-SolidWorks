@@ -14,7 +14,6 @@ namespace ADDIN.Commands
     public sealed partial class CheckAssemblyHole
     {
         // The ray test is deliberately capped; it is NOT a full-assembly validator.
-        private const int Cg2MaxBrepRayChecks = 500;
         private const int Cg2MaxBrepElapsedMs = 60000; // cooperative diagnostic time budget
         private const int Cg2MaxBrepBodiesPerOccurrence = 40;
         private const double Cg2MinMaterialSpanM = 0.00010; // 0.10 mm, diagnostic evidence threshold
@@ -97,21 +96,19 @@ namespace ADDIN.Commands
             // the original hole list, CG1 stack order, or production CSV rows.
             List<CheckHoleCg2ExpectedHoleRow> prioritized =
                 report.ExpectedHoleCandidates
-                    .OrderBy(c => string.IsNullOrEmpty(c.IntentHint) ? 1 : 0)
+                    .OrderBy(c => c.MatingPath != null ? 0 : string.IsNullOrEmpty(c.IntentHint) ? 2 : 1)
                     .ThenBy(c => c.BoxSeparationMm)
                     .ThenBy(c => c.AxisToBoxMm)
                     .ThenBy(c => c.Id)
                     .ToList();
 
+            var sectionWatch = new Stopwatch();
             foreach (CheckHoleCg2ExpectedHoleRow row in prioritized)
             {
                 ThrowIfCanceled();
-                if (report.BrepRayTestedCount >= Cg2MaxBrepRayChecks ||
-                    cg2BrepTimer.ElapsedMilliseconds >= Cg2MaxBrepElapsedMs)
+                if (cg2BrepTimer.ElapsedMilliseconds >= Cg2MaxBrepElapsedMs)
                 {
-                    row.MaterialEvidence =
-                        cg2BrepTimer.ElapsedMilliseconds >= Cg2MaxBrepElapsedMs
-                            ? "NOT_TESTED_TIME_BUDGET" : "NOT_TESTED_BUDGET";
+                    row.MaterialEvidence = "NOT_TESTED_TIME_BUDGET";
                     report.BrepNotTestedCount++;
                     report.IsPartial = true;
                     continue;
@@ -186,6 +183,17 @@ namespace ADDIN.Commands
                     // detects suspicious coordinate mismatch and refuses to claim.
                     evidence = Cg2ReadRayEvidence(context.PartModel, context.Bodies,
                         rayStartLocal, rayDirLocal, maxDistanceM, out spanM, out hitCount, out primaryRawSnapshot);
+                    if (evidence == "UNVERIFIED_AMBIGUOUS_HITS" &&
+                        sectionWatch.ElapsedMilliseconds < 1500)
+                    {
+                        sectionWatch.Start();
+                        try
+                        {
+                            if (TryConfirmMaterialNearEdge(row, context, holes[holeIndex], rayDirLocal, primaryRawSnapshot, hitCount))
+                                evidence = "BREP_LOCAL_CORE_AT_OUTER_EDGE";
+                        }
+                        finally { sectionWatch.Stop(); }
+                    }
                     // Read primary BREP hit details BEFORE any diagnostic probe
                     // replaces SOLIDWORKS' cached ray-intersection point array.
                     try
@@ -222,6 +230,8 @@ namespace ADDIN.Commands
                     report.BrepSolidEvidenceCount++;
                 else if (evidence == "BREP_NO_AXIS_HIT")
                     report.BrepNoAxisHitCount++;
+                else if (evidence == "BREP_LOCAL_CORE_AT_OUTER_EDGE")
+                    report.BrepLocalEdgeCount++;
                 else
                 {
                     report.BrepUnknownCount++;
@@ -428,6 +438,11 @@ namespace ADDIN.Commands
             const double minimumOutsideMarginM = 0.00005;
             double beforeSlack = entryT + Cg2MaxAxisReachM;
             double afterSlack = Cg2MaxAxisReachM - exitT;
+            if (entryT <= Cg2MaxAxisReachM && exitT >= -Cg2MaxAxisReachM)
+            {
+                // Measure from outside the actual bounds. Leave the adjacency test at the mouth.
+                beforeSlack = afterSlack = Cg2BrepStartMarginM;
+            }
             if (beforeSlack < minimumOutsideMarginM ||
                 afterSlack < minimumOutsideMarginM)
                 return false;

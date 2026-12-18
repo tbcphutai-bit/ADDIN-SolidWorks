@@ -44,6 +44,28 @@ namespace ADDIN.UI
         private readonly NumericUpDown countC = Number(1, 100, 4, 0);
         private readonly NumericUpDown startClearance = Number(0, 99999, 50, 1);
         private readonly NumericUpDown endClearance = Number(0, 99999, 50, 1);
+        private readonly RadioButton interlocking = new RadioButton { Text = "Đan xuyên suốt", Checked = true, AutoSize = true, Font = TaiTheme.SmallStrong, ForeColor = TaiTheme.Text, BackColor = Color.Transparent, UseMnemonic = false };
+        private readonly RadioButton independentBraces = new RadioButton { Text = "Gân độc lập", AutoSize = true, Font = TaiTheme.SmallStrong, ForeColor = TaiTheme.Text, BackColor = Color.Transparent, UseMnemonic = false };
+        private readonly NumericUpDown webCount = Number(2, 100, 9, 0);
+        private readonly NumericUpDown braceStart = Number(0, 99999, 12, 1);
+        private readonly NumericUpDown braceEnd = Number(0, 99999, 12, 1);
+        private readonly Label braceSummary = Caption("", true);
+        private readonly Label bracePitch = Caption("Chia pitch theo đường dẫn 3D", true);
+        private Panel bracePitchHost;
+        private Action refreshFeet;
+        private readonly CheckBox secondBrace = new CheckBox { Text = "Gân thứ hai", Checked = true, AutoSize = true, Font = TaiTheme.SmallStrong, ForeColor = TaiTheme.Text, BackColor = Color.Transparent, UseMnemonic = false };
+        private readonly CheckBox flipBraceEdge = new CheckBox { Text = "Đổi mép đo", AutoSize = true, Font = TaiTheme.SmallStrong, ForeColor = TaiTheme.Text, BackColor = Color.Transparent, UseMnemonic = false };
+        private readonly NumericUpDown braceLength = Number(.1m, 9999, 100, 2);
+        private readonly NumericUpDown braceOffset = Number(.1m, 9999, 35, 2);
+        private readonly NumericUpDown braceHeight = Number(.1m, 9999, 200, 2);
+        private readonly NumericUpDown lastBraceHeight = Number(.1m, 9999, 350, 2);
+        private readonly NumericUpDown secondOffset = Number(.1m, 9999, 99.75m, 2);
+        private readonly NumericUpDown secondHeight = Number(.1m, 9999, 90, 2);
+        private readonly NumericUpDown lastSecondHeight = Number(.1m, 9999, 150, 2);
+        private readonly TabPage bracePage = new TabPage("Gân") { BackColor = TaiTheme.Surface, UseVisualStyleBackColor = false, Padding = new Padding(2, 8, 2, 2) };
+        private TabControl parameterTabs;
+        private TabPage holePage, tubePage, fabPage;
+        private Control interlockingInputs, braceInputs;
         private readonly NumericUpDown fixedHeight = Number(.1m, 99999, 170, 1);
         private readonly NumericUpDown jointHeight = Number(.1m, 99999, 100, 1);
         private double longThicknessMm = 1.6, crossThicknessMm = 1.6;
@@ -64,66 +86,76 @@ namespace ADDIN.UI
         private string selectedRib;
         private readonly ComboBox stationMode = new ComboBox
         {
-            DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, AccessibleName = "Chia pitch tấm bám panel"
+            DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, AccessibleName = "Chia pitch tấm bám panel",
+            Font = TaiTheme.Body, ForeColor = TaiTheme.Text, FlatStyle = FlatStyle.Standard, Margin = Padding.Empty
         };
         private readonly ModernButton chooseStations = new ModernButton
         {
-            Dock = DockStyle.Fill, Kind = ModernButtonKind.Standard, Icon = TaiIcon.Cube,
-            Tone = ModernButtonTone.Accent, Margin = new Padding(0, 2, 8, 2)
+            Dock = DockStyle.Fill, Kind = ModernButtonKind.Standard, Icon = TaiIcon.Measure,
+            Tone = ModernButtonTone.Accent, Margin = new Padding(0, 1, 8, 1)
         };
         private Control marginInputs, pointInputs;
+        private Panel stationSummaryHost;
+        private readonly ModernButton chooseGuide = new ModernButton
+        {
+            Text = "Chọn đường…", Dock = DockStyle.Fill, Kind = ModernButtonKind.Standard,
+            Tone = ModernButtonTone.Accent, Icon = TaiIcon.Spline, Margin = new Padding(6, 1, 0, 1)
+        };
+        private readonly ColumnStyle guideColumn = new ColumnStyle(SizeType.Absolute, 0);
         private Label stationSummary;
+        private Panel directionDotHost;
         private readonly ComboBox panelDirection = new ComboBox
         {
             DropDownStyle = ComboBoxStyle.DropDownList,
             Dock = DockStyle.Fill,
             Font = TaiTheme.Body,
             ForeColor = TaiTheme.Text,
-            FlatStyle = FlatStyle.Standard
+            FlatStyle = FlatStyle.Standard,
+            Margin = Padding.Empty
         };
 
         private readonly ModernButton capture = new ModernButton
         {
             Text = "Chọn mặt…",
-            Kind = ModernButtonKind.Standard,
+            Kind = ModernButtonKind.Subtle,
             Icon = TaiIcon.Cube,
             Tone = ModernButtonTone.Accent,
-            Dock = DockStyle.Fill,
-            Height = 32,
-            Margin = new Padding(0, 0, 8, 0)
+            Size = new Size(106, 24),
+            TabStop = true
         };
 
         private readonly ToolTip referenceNames = new ToolTip();
         private readonly Label panelName = FaceLabel();
         private readonly Label baseName = FaceLabel();
-        private readonly Panel panelBadgeHost = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = new Padding(26, 4, 10, 4) };
-        private readonly Panel baseBadgeHost = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = new Padding(26, 4, 10, 4) };
+        private readonly Panel headerBand = new Panel { Dock = DockStyle.Fill, BackColor = TaiTheme.Surface, Margin = Padding.Empty };
+        private readonly Panel panelBadgeHost = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = new Padding(24, 3, 10, 3) };
+        private readonly Panel baseBadgeHost = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = new Padding(24, 2, 10, 2) };
 
         private readonly ModernCard cardSelection = new ModernCard
         {
-            Text = "Tham chiếu",
-            HeaderStyle = ModernCardHeaderStyle.Standard,
+            Text = "1. Tham chiếu",
+            HeaderStyle = ModernCardHeaderStyle.DarkNavy,
             Dock = DockStyle.Fill,
             Margin = new Padding(0, 0, 0, 8),
-            Padding = new Padding(10, 34, 10, 8)
+            Padding = new Padding(10, 40, 10, 8)
         };
 
         private readonly ModernCard cardParams = new ModernCard
         {
-            Text = "Thông số",
-            HeaderStyle = ModernCardHeaderStyle.Standard,
+            Text = "2. Thông số thiết kế",
+            HeaderStyle = ModernCardHeaderStyle.DarkNavy,
             Dock = DockStyle.Fill,
             Margin = new Padding(0, 0, 0, 8),
-            Padding = new Padding(10, 34, 10, 8)
+            Padding = new Padding(10, 36, 10, 8)
         };
 
         private readonly ModernCard cardPreview = new ModernCard
         {
-            Text = "Bố trí 2D",
-            HeaderStyle = ModernCardHeaderStyle.Standard,
+            Text = "3. Bố trí 2D & Trạng thái",
+            HeaderStyle = ModernCardHeaderStyle.DarkNavy,
             Dock = DockStyle.Fill,
             Margin = Padding.Empty,
-            Padding = new Padding(10, 34, 10, 8)
+            Padding = new Padding(10, 40, 10, 8)
         };
 
         private readonly Panel map = new Panel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(248, 250, 252), Margin = new Padding(0, 0, 0, 8) };
@@ -176,8 +208,13 @@ namespace ADDIN.UI
         private KadaiPreviewBackend.SlottedLayout layout;
         private NativeCommandPropertyManagerPage selectionPage;
         private KadaiStationPoints stationPoints;
-        private bool UsesStationPoints => stationMode.SelectedIndex == 1;
-        private bool CanPlace => source != null && baseDatum != null && (!UsesStationPoints || stationPoints != null);
+        private KadaiGuidePath guidePath;
+        private double[][] guideDisplay;
+        private bool UsesStationPoints => !UsesBraces && stationMode.SelectedIndex == 1;
+        private bool UsesGuide => UsesBraces || stationMode.SelectedIndex == 2;
+        private bool UsesBraces => independentBraces.Checked;
+        private bool CanPlace => source != null && baseDatum != null && (!UsesStationPoints || stationPoints != null)
+            && (!UsesGuide || guidePath != null);
         private KadaiRibDirection SelectedPanelDirection => panelDirection.SelectedIndex == 0
             ? KadaiRibDirection.Longitudinal : KadaiRibDirection.Transverse;
         private double PanelThicknessMm => SelectedPanelDirection == KadaiRibDirection.Longitudinal ? longThicknessMm : crossThicknessMm;
@@ -185,6 +222,9 @@ namespace ADDIN.UI
         internal bool IsApplying => applying || updatingPlacement;
         private PartNamesDialog partOptions;
         private StatusTone currentStatusTone = StatusTone.Neutral;
+        private string headerStepBadge = "1/3 · Chọn mặt";
+        private bool orientationUiEnabled = true;
+        private bool fabricationUiActive;
 
         private bool CanApply => layout != null && source?.DocumentTransient is AssemblyDoc && selectionPage == null;
 
@@ -200,15 +240,16 @@ namespace ADDIN.UI
             DoubleBuffered = true;
 
             var workArea = Screen.FromPoint(Cursor.Position).WorkingArea;
-            int targetWidth = 570;
-            int targetHeight = Math.Min(720, Math.Max(610, workArea.Height - 56));
+            int targetWidth = 600;
+            int targetHeight = Math.Min(820, Math.Max(660, workArea.Height - 48));
             ClientSize = new Size(targetWidth, targetHeight);
-            MinimumSize = new Size(510, Math.Min(620, workArea.Height - 40));
+            MinimumSize = new Size(570, Math.Min(660, workArea.Height - 40));
             StartPosition = FormStartPosition.Manual;
             Location = new Point(
                 Math.Max(workArea.Left, workArea.Right - Width - 10),
                 Math.Max(workArea.Top + 12, workArea.Top + (workArea.Height - Height) / 2));
 
+            UIHelper.EnableDoubleBuffer(headerBand);
             UIHelper.EnableDoubleBuffer(map);
             UIHelper.EnableDoubleBuffer(statusBanner);
             UIHelper.EnableDoubleBuffer(panelBadgeHost);
@@ -218,15 +259,22 @@ namespace ADDIN.UI
             {
                 Dock = DockStyle.Fill,
                 ColumnCount = 1,
-                RowCount = 2,
+                RowCount = 3,
                 BackColor = TaiTheme.Page,
                 Padding = Padding.Empty,
                 Margin = Padding.Empty
             };
             root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 56));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 52));
 
+            // 1. Top Brand & Step Header Band
+            headerBand.Paint += PaintFormHeader;
+            headerBand.Resize += (s, e) => headerBand.Invalidate();
+            root.Controls.Add(headerBand, 0, 0);
+
+            // 2. Main Body Container (3 DarkNavy ModernCards)
             var body = new TableLayoutPanel
             {
                 Dock = DockStyle.Fill,
@@ -237,8 +285,8 @@ namespace ADDIN.UI
                 Margin = Padding.Empty
             };
             body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            body.RowStyles.Add(new RowStyle(SizeType.Absolute, 130));
-            body.RowStyles.Add(new RowStyle(SizeType.Absolute, 264));
+            body.RowStyles.Add(new RowStyle(SizeType.Absolute, 136));
+            body.RowStyles.Add(new RowStyle(SizeType.Absolute, 334));
             body.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
             BuildSelectionCard();
@@ -248,7 +296,7 @@ namespace ADDIN.UI
             body.Controls.Add(cardSelection, 0, 0);
             body.Controls.Add(cardParams, 0, 1);
             body.Controls.Add(cardPreview, 0, 2);
-            root.Controls.Add(body, 0, 0);
+            root.Controls.Add(body, 0, 1);
 
             // 3. Bottom Action Footer Bar
             var footer = new Panel
@@ -291,7 +339,7 @@ namespace ADDIN.UI
             footerLayout.Controls.Add(clear, 0, 0);
             footerLayout.Controls.Add(rightActions, 1, 0);
             footer.Controls.Add(footerLayout);
-            root.Controls.Add(footer, 0, 1);
+            root.Controls.Add(footer, 0, 2);
 
             Controls.Add(root);
 
@@ -306,12 +354,32 @@ namespace ADDIN.UI
             };
             placementTimer.Tick += (s, e) => UpdatePlacement();
             map.MouseClick += SelectPreviewRib;
+            map.MouseMove += (s, e) =>
+            {
+                if (placementPlan == null || ribHitLines.Count == 0) { map.Cursor = Cursors.Default; return; }
+                bool hit = false;
+                foreach (var line in ribHitLines)
+                {
+                    float dx = line.B.X - line.A.X, dy = line.B.Y - line.A.Y;
+                    float lenSq = dx * dx + dy * dy;
+                    if (lenSq <= 0) continue;
+                    float t = Math.Max(0, Math.Min(1, ((e.X - line.A.X) * dx + (e.Y - line.A.Y) * dy) / lenSq));
+                    float ex = e.X - line.A.X - t * dx, ey = e.Y - line.A.Y - t * dy;
+                    if (ex * ex + ey * ey < 64) { hit = true; break; }
+                }
+                map.Cursor = hit ? Cursors.Hand : Cursors.Default;
+            };
+            map.MouseLeave += (s, e) => map.Cursor = Cursors.Default;
             map.Paint += DrawLayout;
             map.Resize += (s, e) => map.Invalidate();
 
-            foreach (var input in new[] { countL, countC, startClearance, endClearance, fixedHeight, jointHeight })
+            foreach (var input in new[] { countL, countC, startClearance, endClearance, fixedHeight, jointHeight, webCount, braceStart, braceEnd })
                 WatchNumber(input);
-            panelDirection.SelectedIndexChanged += (s, e) => ResetPreview();
+            panelDirection.SelectedIndexChanged += (s, e) =>
+            {
+                directionDotHost?.Invalidate();
+                ResetPreview();
+            };
 
             status.TextChanged += (s, e) =>
             {
@@ -319,6 +387,7 @@ namespace ADDIN.UI
                 statusBanner.Invalidate();
             };
 
+            UpdateParameterCardBadge();
             UpdateSelectionStatus();
             lifecycle.Tick += (s, e) => CheckSourceLifecycle();
             lifecycle.Start();
@@ -326,18 +395,18 @@ namespace ADDIN.UI
 
         private void BuildSelectionCard()
         {
-            var grid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 2, Margin = Padding.Empty };
-            grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 58));
+            var grid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 2, BackColor = TaiTheme.Surface, Margin = Padding.Empty };
+            grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 54));
             grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            grid.RowStyles.Add(new RowStyle(SizeType.Absolute, 50));
+            grid.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
             grid.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
 
             panelBadgeHost.Controls.Add(panelName);
-            panelBadgeHost.Margin = new Padding(0, 1, 0, 2);
-            panelBadgeHost.Paint += (s, e) => PaintSelectionBadge(e.Graphics, panelBadgeHost, source != null);
+            panelBadgeHost.Margin = new Padding(0, 0, 0, 4);
+            panelBadgeHost.Paint += (s, e) => PaintSelectionBadge(e.Graphics, panelBadgeHost, source != null, source == null ? 0 : source.Faces.Count());
             baseBadgeHost.Controls.Add(baseName);
-            baseBadgeHost.Margin = new Padding(0, 1, 0, 1);
-            baseBadgeHost.Paint += (s, e) => PaintSelectionBadge(e.Graphics, baseBadgeHost, baseDatum != null);
+            baseBadgeHost.Margin = Padding.Empty;
+            baseBadgeHost.Paint += (s, e) => PaintSelectionBadge(e.Graphics, baseBadgeHost, baseDatum != null, 0);
 
             grid.Controls.Add(Caption("Panel", true), 0, 0);
             grid.Controls.Add(panelBadgeHost, 1, 0);
@@ -345,53 +414,235 @@ namespace ADDIN.UI
             grid.Controls.Add(baseBadgeHost, 1, 1);
 
             capture.Dock = DockStyle.None;
-            capture.Top = 5;
-            capture.Size = new Size(124, 27);
-            cardSelection.Resize += (s, e) => capture.Left = cardSelection.ClientSize.Width - capture.Width - 10;
+            capture.Top = TaiTheme.Px(cardSelection, 5);
+            capture.Size = new Size(TaiTheme.Px(cardSelection, 108), TaiTheme.Px(cardSelection, 24));
+            void PositionCapture()
+            {
+                capture.Top = TaiTheme.Px(cardSelection, 5);
+                capture.Left = Math.Max(10, cardSelection.ClientSize.Width - capture.Width - TaiTheme.Px(cardSelection, 10));
+            }
+            cardSelection.Resize += (s, e) => PositionCapture();
+            cardSelection.HandleCreated += (s, e) => PositionCapture();
             cardSelection.Controls.Add(grid);
             cardSelection.Controls.Add(capture);
             capture.BringToFront();
+            PositionCapture();
         }
 
         private void BuildParametersCard()
         {
-            panelDirection.Items.AddRange(new object[] { "Dọc", "Ngang" });
+            panelDirection.Items.AddRange(new object[] { "Dọc (xanh)", "Ngang (cam)" });
             panelDirection.SelectedIndex = 0;
             TaiComboFrame.Attach(panelDirection);
             TaiComboFrame.Attach(stationMode);
 
-            var layoutGrid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5, Margin = Padding.Empty };
+            var layoutGrid = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 3,
+                BackColor = TaiTheme.Surface,
+                Margin = Padding.Empty
+            };
             layoutGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            for (int row = 0; row < layoutGrid.RowCount; row++)
-                layoutGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 20));
+            layoutGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+            layoutGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
+            layoutGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
-            var directionRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
+            // Row 0: Layout mode segmented pill toggle
+            var choice = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, BackColor = TaiTheme.Surface, Margin = new Padding(0, 0, 0, 4) };
+            choice.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 118));
+            choice.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            choice.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            choice.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            choice.Controls.Add(Caption("Kiểu bố trí", true), 0, 0);
+            choice.Controls.Add(CreateModePill(interlocking, true), 1, 0);
+            choice.Controls.Add(CreateModePill(independentBraces, false), 2, 0);
+            referenceNames.SetToolTip(independentBraces, "Gân ngắn tỳ vào từng tấm, chia pitch theo đường dẫn 3D. Gân cuối quay vào trong.");
+            referenceNames.SetToolTip(interlocking, "Hai dãy tấm đan qua nhau bằng rãnh cắt.");
+            bool syncingMode = false;
+            interlocking.CheckedChanged += (s, e) =>
+            {
+                if (syncingMode || !interlocking.Checked) return;
+                syncingMode = true;
+                try { independentBraces.Checked = false; }
+                finally { syncingMode = false; }
+                ResetPreview();
+            };
+            independentBraces.CheckedChanged += (s, e) =>
+            {
+                if (syncingMode || !independentBraces.Checked) return;
+                syncingMode = true;
+                try { interlocking.Checked = false; }
+                finally { syncingMode = false; }
+                ResetPreview();
+            };
+            layoutGrid.Controls.Add(choice, 0, 0);
+
+            // Row 1: Panel rib direction + live color dot + optional 3D guide button
+            var directionRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 4, RowCount = 1, BackColor = TaiTheme.Surface, Margin = new Padding(0, 0, 0, 4) };
             directionRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             directionRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 118));
+            directionRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 20));
             directionRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            directionRow.ColumnStyles.Add(guideColumn);
             directionRow.Controls.Add(Caption("Tấm bám panel", true), 0, 0);
-            directionRow.Controls.Add(panelDirection, 1, 0);
-            layoutGrid.Controls.Add(directionRow, 0, 0);
 
-            Control Pair(Control left, Control right)
+            directionDotHost = new Panel { Dock = DockStyle.Fill, BackColor = TaiTheme.Surface, Margin = Padding.Empty };
+            UIHelper.EnableDoubleBuffer(directionDotHost);
+            directionDotHost.Paint += (s, e) =>
             {
-                var row = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
-                row.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-                row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
-                row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
-                row.Controls.Add(left, 0, 0);
-                row.Controls.Add(right, 1, 0);
-                return row;
+                TaiTheme.Prepare(e.Graphics);
+                e.Graphics.Clear(TaiTheme.Surface);
+                bool isLong = panelDirection.SelectedIndex == 0;
+                using (var b = new SolidBrush(isLong ? LongColor : CrossColor))
+                    e.Graphics.FillEllipse(b, 4, (directionDotHost.Height - 10) / 2, 10, 10);
+            };
+            directionRow.Controls.Add(directionDotHost, 1, 0);
+            var dirWrap = new Panel { Dock = DockStyle.Fill, BackColor = TaiTheme.Surface, Padding = new Padding(0, 1, 0, 1), Margin = Padding.Empty };
+            dirWrap.Controls.Add(panelDirection);
+            directionRow.Controls.Add(dirWrap, 2, 0);
+            directionRow.Controls.Add(chooseGuide, 3, 0);
+            chooseGuide.Click += (s, e) =>
+            {
+                if (source == null || baseDatum == null || !UsesGuide) return;
+                OpenReferenceSelector(() => new KadaiGuideSelectionPage(app, backend, source, baseDatum,
+                    path =>
+                    {
+                        guideDisplay = path.DisplayPoints;
+                        guidePath = path;
+                        source.DocumentTransient.ClearSelection2(true);
+                        ClearPreview();
+                        UpdateSelectionStatus();
+                        SchedulePlacement();
+                    }, SelectionPageClosed));
+            };
+            layoutGrid.Controls.Add(directionRow, 0, 1);
+
+            TableLayoutPanel FourRows()
+            {
+                var grid = new TableLayoutPanel { Dock = DockStyle.Top, Height = 156, ColumnCount = 1, RowCount = 4, BackColor = TaiTheme.Surface, Margin = Padding.Empty };
+                grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+                grid.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+                grid.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+                grid.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+                grid.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+                return grid;
             }
 
-            layoutGrid.Controls.Add(Pair(CreateParamCell("Số tấm dọc", countL, LongColor, true),
-                CreateParamCell("Số tấm ngang", countC, CrossColor, false)), 0, 1);
-            layoutGrid.Controls.Add(BuildStationModeRow(), 0, 2);
-            layoutGrid.Controls.Add(BuildStationInputs(Pair(CreateParamCell("Chừa đầu (mm)", startClearance, Color.Empty, true),
-                CreateParamCell("Chừa cuối (mm)", endClearance, Color.Empty, false))), 0, 3);
-            layoutGrid.Controls.Add(Pair(CreateParamCell("Cao thanh (mm)", fixedHeight, Color.Empty, true),
-                CreateParamCell("Cao rãnh (mm)", jointHeight, Color.Empty, false)), 0, 4);
+            Control PadRow(Control content, int top = 2, int bottom = 2)
+            {
+                var wrap = new Panel { Dock = DockStyle.Fill, BackColor = TaiTheme.Surface, Margin = Padding.Empty, Padding = new Padding(0, top, 0, bottom) };
+                wrap.Controls.Add(content);
+                return wrap;
+            }
+
+            // Interlocking inputs
+            var gridInputs = FourRows();
+            gridInputs.Controls.Add(PadRow(KadaiUi.CreatePair(
+                CreateParamCell("Số tấm dọc", countL, LongColor, true),
+                CreateParamCell("Số tấm ngang", countC, CrossColor, false))), 0, 0);
+            gridInputs.Controls.Add(PadRow(BuildStationModeRow(), 2, 2), 0, 1);
+            gridInputs.Controls.Add(PadRow(BuildStationInputs(KadaiUi.CreatePair(
+                CreateParamCell("Chừa đầu (mm)", startClearance, Color.Empty, true),
+                CreateParamCell("Chừa cuối (mm)", endClearance, Color.Empty, false)))), 0, 2);
+            gridInputs.Controls.Add(PadRow(KadaiUi.CreatePair(
+                CreateParamCell("Cao thanh (mm)", fixedHeight, Color.Empty, true),
+                CreateParamCell("Cao rãnh (mm)", jointHeight, Color.Empty, false))), 0, 3);
+            interlockingInputs = gridInputs;
+
+            // Independent brace inputs
+            var braceSummaryCard = new Panel { Dock = DockStyle.Fill, BackColor = TaiTheme.Surface, Margin = new Padding(4, 0, 0, 0), Padding = new Padding(10, 0, 10, 0) };
+            UIHelper.EnableDoubleBuffer(braceSummaryCard);
+            braceSummary.TextAlign = ContentAlignment.MiddleCenter;
+            braceSummary.ForeColor = TaiTheme.Accent;
+            braceSummary.AutoEllipsis = true;
+            braceSummaryCard.Controls.Add(braceSummary);
+            braceSummaryCard.Paint += (s, e) =>
+            {
+                TaiTheme.Prepare(e.Graphics);
+                e.Graphics.Clear(TaiTheme.Surface);
+                TaiTheme.FillRound(e.Graphics, new Rectangle(0, 0, braceSummaryCard.Width - 1, braceSummaryCard.Height - 1), 6,
+                    TaiTheme.AccentSoft, TaiTheme.AccentBorder);
+            };
+
+            bracePitchHost = new Panel { Dock = DockStyle.Fill, BackColor = TaiTheme.Surface, Margin = Padding.Empty, Padding = new Padding(30, 0, 10, 0) };
+            UIHelper.EnableDoubleBuffer(bracePitchHost);
+            bracePitch.ForeColor = Color.FromArgb(67, 56, 202);
+            bracePitch.AutoEllipsis = true;
+            bracePitchHost.Controls.Add(bracePitch);
+            bracePitchHost.Paint += (s, e) =>
+            {
+                TaiTheme.Prepare(e.Graphics);
+                e.Graphics.Clear(TaiTheme.Surface);
+                TaiTheme.FillRound(e.Graphics, new Rectangle(0, 0, bracePitchHost.Width - 1, bracePitchHost.Height - 1), 6,
+                    Color.FromArgb(238, 242, 255), Color.FromArgb(199, 210, 254));
+                TaiIcons.Draw(e.Graphics, TaiIcon.Spline, new Rectangle(10, (bracePitchHost.Height - 14) / 2, 14, 14), Color.FromArgb(67, 56, 202));
+            };
+
+            var stiffeners = FourRows();
+            stiffeners.Controls.Add(PadRow(KadaiUi.CreatePair(
+                CreateParamCell("Số tấm đứng", webCount, LongColor, true),
+                braceSummaryCard)), 0, 0);
+            stiffeners.Controls.Add(PadRow(bracePitchHost, 2, 2), 0, 1);
+            stiffeners.Controls.Add(PadRow(KadaiUi.CreatePair(
+                CreateParamCell("Chừa đầu (mm)", braceStart, Color.Empty, true),
+                CreateParamCell("Chừa cuối (mm)", braceEnd, Color.Empty, false))), 0, 2);
+            var openBraces = new ModernButton
+            {
+                Text = "Vị trí & chiều cao gân…",
+                Dock = DockStyle.Fill,
+                Kind = ModernButtonKind.Standard,
+                Icon = TaiIcon.Wrench,
+                Tone = ModernButtonTone.Accent,
+                Margin = new Padding(4, 0, 0, 0)
+            };
+            openBraces.Click += (s, e) => parameterTabs.SelectedTab = bracePage;
+            stiffeners.Controls.Add(PadRow(KadaiUi.CreatePair(
+                CreateParamCell("Dài gân (mm)", braceLength, Color.Empty, true),
+                openBraces)), 0, 3);
+            braceInputs = stiffeners;
+
+            var host = new Panel { Dock = DockStyle.Fill, BackColor = TaiTheme.Surface, Margin = Padding.Empty };
+            host.Controls.Add(interlockingInputs);
+            host.Controls.Add(braceInputs);
+            layoutGrid.Controls.Add(host, 0, 2);
             cardParams.Controls.Add(BuildParameterTabs(layoutGrid));
+        }
+
+        private static Panel CreateModePill(RadioButton radio, bool isLeft)
+        {
+            var pill = new Panel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = TaiTheme.Surface,
+                Margin = isLeft ? new Padding(0, 0, 4, 0) : new Padding(4, 0, 0, 0),
+                Padding = new Padding(10, 0, 8, 0),
+                Cursor = Cursors.Hand
+            };
+            UIHelper.EnableDoubleBuffer(pill);
+            radio.Dock = DockStyle.Fill;
+            radio.Cursor = Cursors.Hand;
+            pill.Controls.Add(radio);
+
+            void SyncColors()
+            {
+                radio.ForeColor = radio.Checked ? TaiTheme.Accent : TaiTheme.TextMuted;
+                pill.Invalidate();
+            }
+            pill.Paint += (s, e) =>
+            {
+                TaiTheme.Prepare(e.Graphics);
+                e.Graphics.Clear(TaiTheme.Surface);
+                bool on = radio.Checked;
+                TaiTheme.FillRound(e.Graphics, new Rectangle(0, 0, pill.Width - 1, pill.Height - 1), 6,
+                    on ? TaiTheme.AccentSoft : KadaiUi.FieldBg,
+                    on ? TaiTheme.AccentBorder : TaiTheme.Border);
+            };
+            pill.Click += (s, e) => { if (!radio.Checked) radio.Checked = true; };
+            radio.CheckedChanged += (s, e) => SyncColors();
+            SyncColors();
+            return pill;
         }
 
         private void BuildPreviewCard()
@@ -417,35 +668,80 @@ namespace ADDIN.UI
             cardPreview.Controls.Add(previewGrid);
         }
 
-        private static Control CreateParamCell(string title, NumericUpDown input, Color labelColor, bool isLeftColumn)
+        private static Control CreateParamCell(string title, NumericUpDown input, Color dotColor, bool isLeftColumn) =>
+            KadaiUi.CreateFieldCard(title, input, 74, dotColor, isLeftColumn);
+
+        private void PaintFormHeader(object sender, PaintEventArgs e)
         {
-            var cell = new TableLayoutPanel
+            Graphics g = e.Graphics;
+            TaiTheme.Prepare(g);
+            g.Clear(TaiTheme.Surface);
+
+            using (var topBrush = new SolidBrush(TaiTheme.Accent))
+                g.FillRectangle(topBrush, 0, 0, headerBand.Width, 3);
+
+            Rectangle iconChip = new Rectangle(12, 12, 34, 34);
+            TaiTheme.FillRound(g, iconChip, 8, TaiTheme.AccentSoft, TaiTheme.AccentBorder);
+            TaiIcons.Draw(g, TaiIcon.Cube, new Rectangle(iconChip.X + 7, iconChip.Y + 7, 20, 20), TaiTheme.Accent);
+
+            Color badgeFill, badgeBorder, badgeText;
+            if (layout != null)
             {
-                Dock = DockStyle.Fill,
-                ColumnCount = 2,
-                RowCount = 1,
-                Margin = isLeftColumn ? new Padding(0, 2, 4, 2) : new Padding(4, 2, 0, 2)
-            };
-            cell.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            cell.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 72));
-            cell.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            var label = Caption(title);
-            label.ForeColor = labelColor.IsEmpty ? TaiTheme.Text : labelColor;
-            input.AccessibleName = title;
-            input.Margin = new Padding(0, 2, 0, 0);
-            cell.Controls.Add(label, 0, 0);
-            cell.Controls.Add(input, 1, 0);
-            return cell;
+                badgeFill = TaiTheme.SuccessSoft; badgeBorder = TaiTheme.SuccessBorder; badgeText = TaiTheme.Success;
+            }
+            else if (CanPlace)
+            {
+                badgeFill = TaiTheme.AccentSoft; badgeBorder = TaiTheme.AccentBorder; badgeText = TaiTheme.Accent;
+            }
+            else if (baseDatum != null || source != null)
+            {
+                badgeFill = TaiTheme.WarningSoft; badgeBorder = TaiTheme.WarningBorder; badgeText = TaiTheme.Warning;
+            }
+            else
+            {
+                badgeFill = TaiTheme.Page; badgeBorder = TaiTheme.Border; badgeText = TaiTheme.TextMuted;
+            }
+
+            int pillW = TextRenderer.MeasureText(g, headerStepBadge, TaiTheme.SmallStrong, Size.Empty,
+                TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix).Width + 20;
+            Rectangle pillRect = new Rectangle(Math.Max(260, headerBand.Width - pillW - 12), 16, pillW, 24);
+            TaiTheme.FillRound(g, pillRect, 12, badgeFill, badgeBorder);
+            TextRenderer.DrawText(g, headerStepBadge, TaiTheme.SmallStrong, pillRect, badgeText,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+            int textLeft = iconChip.Right + 10;
+            int textWidth = Math.Max(80, pillRect.Left - textLeft - 8);
+            TextRenderer.DrawText(g, "KADAI — BỐ TRÍ KHUNG ĐẾ (架台)", TaiTheme.Title,
+                new Rectangle(textLeft, 9, textWidth, 21), TaiTheme.Text,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, "Chọn mặt Panel & Đế · Preview 3D · Xuất Part & Bản vẽ", TaiTheme.Small,
+                new Rectangle(textLeft, 30, textWidth, 18), TaiTheme.TextMuted,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+            using (var borderPen = new Pen(TaiTheme.Border, 1f))
+                g.DrawLine(borderPen, 0, headerBand.Height - 1, headerBand.Width, headerBand.Height - 1);
         }
 
-        private static void PaintSelectionBadge(Graphics g, Control host, bool isSelected)
+        private static void PaintSelectionBadge(Graphics g, Control host, bool isSelected, int faceCount)
         {
             TaiTheme.Prepare(g);
             g.Clear(TaiTheme.Surface);
             var rect = new Rectangle(0, 0, host.Width - 1, host.Height - 1);
-            TaiTheme.FillRound(g, rect, 5, TaiTheme.Sunken, TaiTheme.Border);
+            Color fill = isSelected ? TaiTheme.SuccessSoft : KadaiUi.FieldBg;
+            Color border = isSelected ? TaiTheme.SuccessBorder : TaiTheme.Border;
+            TaiTheme.FillRound(g, rect, 6, fill, border);
             using (var brush = new SolidBrush(isSelected ? TaiTheme.Success : TaiTheme.TextDisabled))
-                g.FillEllipse(brush, 11, (host.Height - 7) / 2, 7, 7);
+                g.FillEllipse(brush, 10, (host.Height - 8) / 2, 8, 8);
+            if (faceCount > 1)
+            {
+                string tag = faceCount + " mặt";
+                int pw = TextRenderer.MeasureText(g, tag, TaiTheme.SmallStrong, Size.Empty,
+                    TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix).Width + 12;
+                Rectangle pill = new Rectangle(host.Width - pw - 6, (host.Height - 20) / 2, pw, 20);
+                TaiTheme.FillRound(g, pill, 10, Color.FromArgb(209, 240, 224), TaiTheme.SuccessBorder);
+                TextRenderer.DrawText(g, tag, TaiTheme.SmallStrong, pill, TaiTheme.Success,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            }
         }
 
         private void PaintStatusBanner(object sender, PaintEventArgs e)
@@ -528,7 +824,8 @@ namespace ADDIN.UI
                 currentStatusTone = StatusTone.Success;
                 status.ForeColor = TaiTheme.Success;
             }
-            else if (applying)
+            else if (applying ||
+                     msg.StartsWith("Đang ", StringComparison.OrdinalIgnoreCase))
             {
                 currentStatusTone = StatusTone.Accent;
                 status.ForeColor = TaiTheme.Accent;
@@ -540,16 +837,62 @@ namespace ADDIN.UI
             }
         }
 
+        private void UpdateParameterCardBadge()
+        {
+            if (UsesBraces)
+            {
+                int perWeb = secondBrace.Checked ? 2 : 1;
+                cardParams.BadgeText = $"Gân độc lập · {(int)webCount.Value} tấm · {(int)webCount.Value * perWeb} gân";
+                cardParams.BadgeTone = ModernButtonTone.Warning;
+            }
+            else
+            {
+                int l = (int)countL.Value, c = (int)countC.Value;
+                bool hasTubes = tubeOptions != null && tubeOptions.IsTubeEnabled;
+                cardParams.BadgeText = hasTubes
+                    ? $"Đan · {l}×{c} tấm · + Ống"
+                    : $"Đan · {l}×{c} tấm · {l * c} giao";
+                cardParams.BadgeTone = ModernButtonTone.Accent;
+            }
+            parameterTabs?.Invalidate();
+        }
+
         private void UpdatePreviewCardBadge()
         {
-            cardPreview.BadgeText = layout == null ? "" : layout.JoinedCrossings + "/" + layout.Plan.CrossingCount + " khớp";
-            cardPreview.BadgeTone = layout != null && layout.JoinedCrossings == layout.Plan.CrossingCount
-                ? ModernButtonTone.Success : ModernButtonTone.Warning;
+            if (layout != null)
+            {
+                if (layout.Plan.Settings.Braces != null)
+                {
+                    cardPreview.BadgeText = (layout.Blanks.Count - layout.Plan.Settings.GuideStations.Length) + " gân độc lập · OK";
+                    cardPreview.BadgeTone = ModernButtonTone.Success;
+                }
+                else
+                {
+                    int outside = layout.Plan.CrossingCount - layout.JoinedCrossings;
+                    cardPreview.BadgeText = layout.JoinedCrossings + "/" + layout.Plan.CrossingCount + " khớp";
+                    cardPreview.BadgeTone = outside == 0 ? ModernButtonTone.Success : ModernButtonTone.Warning;
+                }
+            }
+            else if (placementPlan != null)
+            {
+                cardPreview.BadgeText = "Đã bố trí · Chưa kiểm tra";
+                cardPreview.BadgeTone = ModernButtonTone.Accent;
+            }
+            else
+            {
+                cardPreview.BadgeText = "Chưa có bố trí";
+                cardPreview.BadgeTone = ModernButtonTone.Neutral;
+            }
+
+            if (layout != null) headerStepBadge = "3/3 · Sẵn sàng tạo Part";
+            else if (placementPlan != null || CanPlace) headerStepBadge = "2/3 · Đã bố trí";
+            else headerStepBadge = "1/3 · Chọn mặt";
+            headerBand.Invalidate();
         }
 
         private Control BuildStationModeRow()
         {
-            stationMode.Items.AddRange(new object[] { "Theo khoảng chừa base", "Theo 2 điểm trên panel" });
+            stationMode.Items.AddRange(new object[] { "Theo khoảng chừa base", "Theo 2 điểm trên panel", "Theo đường dẫn 3D" });
             stationMode.SelectedIndex = 0;
             stationMode.SelectedIndexChanged += (s, e) =>
             {
@@ -559,26 +902,47 @@ namespace ADDIN.UI
             };
             chooseStations.Click += (s, e) => OpenStationSelection();
 
-            var row = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
+            var row = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, BackColor = TaiTheme.Surface, Margin = Padding.Empty };
             row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 118));
             row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            row.Controls.Add(Caption("Chia pitch"), 0, 0);
-            row.Controls.Add(stationMode, 1, 0);
+            row.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            row.Controls.Add(Caption("Chia pitch", true), 0, 0);
+            var wrap = new Panel { Dock = DockStyle.Fill, BackColor = TaiTheme.Surface, Padding = new Padding(0, 1, 0, 1), Margin = Padding.Empty };
+            wrap.Controls.Add(stationMode);
+            row.Controls.Add(wrap, 1, 0);
             return row;
         }
 
         private Control BuildStationInputs(Control margins)
         {
             marginInputs = margins;
-            var row = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
-            row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 160));
+            var row = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, BackColor = TaiTheme.Surface, Margin = Padding.Empty };
+            row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 168));
             row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            stationSummary = Caption("");
+            row.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+            stationSummaryHost = new Panel { Dock = DockStyle.Fill, BackColor = TaiTheme.Surface, Margin = new Padding(0, 1, 0, 1), Padding = new Padding(12, 0, 10, 0) };
+            UIHelper.EnableDoubleBuffer(stationSummaryHost);
+            stationSummary = Caption("", true);
+            stationSummary.AutoEllipsis = true;
+            stationSummaryHost.Controls.Add(stationSummary);
+            stationSummaryHost.Paint += (s, e) =>
+            {
+                TaiTheme.Prepare(e.Graphics);
+                e.Graphics.Clear(TaiTheme.Surface);
+                string txt = stationSummary.Text ?? "";
+                bool ok = txt.StartsWith("Pitch ", StringComparison.OrdinalIgnoreCase);
+                bool warn = txt.StartsWith("Cần ", StringComparison.OrdinalIgnoreCase) || txt.StartsWith("Chọn lại", StringComparison.OrdinalIgnoreCase);
+                Color fill = ok ? TaiTheme.SuccessSoft : warn ? TaiTheme.WarningSoft : KadaiUi.FieldBg;
+                Color border = ok ? TaiTheme.SuccessBorder : warn ? TaiTheme.WarningBorder : TaiTheme.Border;
+                TaiTheme.FillRound(e.Graphics, new Rectangle(0, 0, stationSummaryHost.Width - 1, stationSummaryHost.Height - 1), 6, fill, border);
+            };
+
             row.Controls.Add(chooseStations, 0, 0);
-            row.Controls.Add(stationSummary, 1, 0);
+            row.Controls.Add(stationSummaryHost, 1, 0);
             pointInputs = row;
 
-            var host = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
+            var host = new Panel { Dock = DockStyle.Fill, BackColor = TaiTheme.Surface, Margin = Padding.Empty };
             host.Controls.Add(marginInputs);
             host.Controls.Add(pointInputs);
             return host;
@@ -604,33 +968,62 @@ namespace ADDIN.UI
 
         private void UpdateStationControls()
         {
+            if (parameterTabs != null)
+            {
+                bool active = UsesBraces;
+                if (active && !parameterTabs.TabPages.Contains(bracePage)) parameterTabs.TabPages.Add(bracePage);
+                if (!active && parameterTabs.TabPages.Contains(bracePage)) parameterTabs.TabPages.Remove(bracePage);
+                interlockingInputs.Visible = !active;
+                braceInputs.Visible = active;
+                tubeOptions.Enabled = !active;
+                refreshFeet?.Invoke();
+                int perWeb = secondBrace.Checked ? 2 : 1;
+                braceSummary.Text = $"{perWeb} gân/tấm · {(int)webCount.Value * perWeb} gân";
+                bracePitch.Text = guidePath == null
+                    ? "Chia pitch theo đường dẫn 3D (chưa chọn)"
+                    : $"Đường dẫn 3D · Dài {guidePath.LengthMm:0.###} mm";
+                UpdateParameterCardBadge();
+            }
+            guideColumn.Width = UsesGuide ? 156 * DeviceDpi / 96f : 0;
+            chooseGuide.Visible = UsesGuide;
+            chooseGuide.Enabled = source != null && baseDatum != null;
+            chooseGuide.Text = guidePath == null ? "Chọn đường…" : "Chọn lại đường…";
+            referenceNames.SetToolTip(chooseGuide, (guidePath == null ? "" : $"Dài {guidePath.LengthMm:0.###} mm. ") +
+                "Chọn chuỗi cạnh panel hoặc Sketch 3D. Tấm xoay quanh phương đứng.");
             marginInputs.Visible = !UsesStationPoints;
             pointInputs.Visible = UsesStationPoints;
             chooseStations.Enabled = source != null && baseDatum != null;
             chooseStations.Text = stationPoints == null ? "Chọn 2 điểm…" : "Chọn lại 2 điểm…";
-            referenceNames.SetToolTip(stationMode, UsesStationPoints
+            referenceNames.SetToolTip(stationMode, UsesBraces ? "Khoảng chừa và pitch đo dọc đường dẫn." : UsesGuide
+                ? "Chừa đầu và cuối tính theo chiều dài đường dẫn cho tấm xoay, theo đế cho dãy thẳng." : UsesStationPoints
                 ? "Phương còn lại dùng các giá trị ở chế độ Theo khoảng chừa base." : null);
             if (!UsesStationPoints) return;
+            void SetStationText(string text, Color color)
+            {
+                stationSummary.Text = text;
+                stationSummary.ForeColor = color;
+                stationSummaryHost?.Invalidate();
+            }
             if (!CanPlace)
             {
-                stationSummary.Text = "Chưa chọn";
+                SetStationText("Chưa chọn 2 điểm", TaiTheme.TextMuted);
                 return;
             }
             int count = SelectedPanelDirection == KadaiRibDirection.Longitudinal ? (int)countL.Value : (int)countC.Value;
             if (count < 2)
             {
-                stationSummary.Text = "Cần ít nhất 2 tấm";
+                SetStationText("Cần ít nhất 2 tấm", TaiTheme.Warning);
                 return;
             }
             try
             {
                 readFabrication();
                 var range = KadaiPreviewBackend.ProjectPanelStations(source, baseDatum, SelectedPanelDirection, stationPoints, PanelThicknessMm);
-                stationSummary.Text = $"Pitch {(Math.Abs(range.Last - range.First) - PanelThicknessMm) / (count - 1):0.###} mm";
+                SetStationText($"Pitch {(Math.Abs(range.Last - range.First) - PanelThicknessMm) / (count - 1):0.###} mm", TaiTheme.Success);
             }
             catch (InvalidOperationException)
             {
-                stationSummary.Text = "Chọn lại điểm";
+                SetStationText("Chọn lại điểm", TaiTheme.Warning);
             }
         }
 
@@ -669,6 +1062,7 @@ namespace ADDIN.UI
             source = panel;
             baseDatum = datum;
             stationPoints = null;
+            guidePath = null;
             panel.DocumentTransient.ClearSelection2(true);
             ClearPreview();
             UpdateSelectionStatus();
@@ -677,22 +1071,45 @@ namespace ADDIN.UI
 
         private void UpdateSelectionStatus()
         {
+            int panelCount = source == null ? 0 : source.Faces.Count();
             panelName.Text = SourceName(source);
             baseName.Text = SourceName(baseDatum?.Source);
             referenceNames.SetToolTip(panelName, source == null ? null : panelName.Text);
             referenceNames.SetToolTip(baseName, baseDatum == null ? null : baseName.Text);
-            panelName.ForeColor = source != null ? TaiTheme.Text : TaiTheme.TextMuted;
-            baseName.ForeColor = baseDatum != null ? TaiTheme.Text : TaiTheme.TextMuted;
+            panelName.ForeColor = source != null ? TaiTheme.Success : TaiTheme.TextMuted;
+            baseName.ForeColor = baseDatum != null ? TaiTheme.Success : TaiTheme.TextMuted;
+            panelName.Font = source != null ? TaiTheme.SmallStrong : TaiTheme.Small;
+            baseName.Font = baseDatum != null ? TaiTheme.SmallStrong : TaiTheme.Small;
+            panelBadgeHost.Padding = new Padding(24, 2, panelCount > 1 ? 66 : 10, 2);
             panelBadgeHost.Invalidate();
             baseBadgeHost.Invalidate();
 
+            if (source != null && baseDatum != null)
+            {
+                cardSelection.BadgeText = panelCount > 1 ? $"{panelCount} mặt · Đủ đế" : "Đã đủ 2/2";
+                cardSelection.BadgeTone = ModernButtonTone.Success;
+            }
+            else if (source != null || baseDatum != null)
+            {
+                cardSelection.BadgeText = "1/2 mặt";
+                cardSelection.BadgeTone = ModernButtonTone.Warning;
+            }
+            else
+            {
+                cardSelection.BadgeText = "0/2 mặt";
+                cardSelection.BadgeTone = ModernButtonTone.Neutral;
+            }
+
             UpdateStationControls();
+            UpdateParameterCardBadge();
             preview.Enabled = CanPlace && selectionPage == null;
             apply.Enabled = CanApply;
 
             if (layout == null)
                 status.Text = baseDatum == null ? "Chọn mặt panel và đế."
+                    : CanPlace && UsesBraces ? "Chỉnh gân ở tab Gân. Gân cuối tự quay vào trong."
                     : CanPlace ? "Bấm Kiểm tra 3D để kiểm tra rãnh và lỗ."
+                    : UsesGuide ? "Chọn cạnh panel hoặc Sketch 3D để chia pitch theo đường dẫn."
                     : "Chọn điểm đầu và cuối trên panel.";
 
             UpdatePreviewCardBadge();
@@ -703,16 +1120,38 @@ namespace ADDIN.UI
             readOrientation();
             readFabrication();
             const double slotClearanceMm = .2;
+            int nLong = (int)countL.Value, nCross = (int)countC.Value;
+            bool along = SelectedPanelDirection == KadaiRibDirection.Longitudinal;
+            if (UsesBraces)
+            {
+                nLong = along ? (int)webCount.Value : 1;
+                nCross = along ? 1 : (int)webCount.Value;
+            }
+            double start = (double)(UsesBraces ? braceStart : startClearance).Value;
+            double end = (double)(UsesBraces ? braceEnd : endClearance).Value;
+            var stations = UsesGuide ? guidePath.Divide(along ? nLong : nCross, start, end,
+                PanelThicknessMm, baseDatum.HeightAxis, SelectedPanelDirection) : null;
+            if (UsesBraces)
+                bracePitch.Text = $"Đường dẫn 3D · Pitch {stations[1].DistanceMm - stations[0].DistanceMm:0.###} mm";
             return new KadaiRequest
             {
-                LongRibCount = (int)countL.Value, CrossRibCount = (int)countC.Value,
-                StartClearanceMm = (double)startClearance.Value, EndClearanceMm = (double)endClearance.Value,
+                LongRibCount = nLong, CrossRibCount = nCross,
+                StartClearanceMm = start, EndClearanceMm = end,
+                Braces = UsesBraces ? new KadaiBraceSettings
+                {
+                    LengthMm = (double)braceLength.Value, FlipEdge = flipBraceEdge.Checked,
+                    OffsetMm = (double)braceOffset.Value, SecondOffsetMm = (double)secondOffset.Value,
+                    HeightMm = (double)braceHeight.Value, LastHeightMm = (double)lastBraceHeight.Value,
+                    Second = secondBrace.Checked, SecondHeightMm = (double)secondHeight.Value,
+                    LastSecondHeightMm = (double)lastSecondHeight.Value
+                } : null,
                 FixedHeightMm = (double)fixedHeight.Value,
                 JointHeightMm = (double)jointHeight.Value,
                 OrientationHole = orientationHoleEnabled ? orientationHole : null,
                 PanelVNotch = panelVNotch,
-                Tubes = includeTubes ? tubeOptions.ReadSettings() : null,
+                Tubes = includeTubes && !UsesBraces ? tubeOptions.ReadSettings() : null,
                 PanelRibDirection = SelectedPanelDirection,
+                GuideStations = stations,
                 PanelStationRangeMm = UsesStationPoints
                     ? KadaiPreviewBackend.ProjectPanelStations(source, baseDatum, SelectedPanelDirection, stationPoints, PanelThicknessMm)
                     : ((double First, double Last)?)null,
@@ -905,35 +1344,253 @@ namespace ADDIN.UI
             internal SolidWorksWindow(IntPtr handle) { Handle = handle; }
         }
 
-        private Control BuildParameterTabs(Control layoutInputs)
+        private sealed class KadaiTabControl : TabControl
         {
-            var tabs = new TabControl { Dock = DockStyle.Fill };
-            void AddTab(string label, Control content)
+            private readonly Func<TabPage, (bool HasDot, bool Disabled, Color DotColor)> indicator;
+            private int hoverIndex = -1;
+
+            internal KadaiTabControl(Func<TabPage, (bool HasDot, bool Disabled, Color DotColor)> indicator)
             {
-                var page = new TabPage(label) { BackColor = SystemColors.Window, Padding = new Padding(8) };
-                page.Controls.Add(content);
-                tabs.TabPages.Add(page);
+                this.indicator = indicator;
+                SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                    ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+                DoubleBuffered = true;
+                SizeMode = TabSizeMode.Fixed;
+                base.ItemSize = new Size(8, 22);
             }
-            tubeOptions = new KadaiTubeOptionsPanel();
-            tubeOptions.OptionsChanged += (s, e) => ResetPreview();
-            AddTab("Bố trí", layoutInputs);
-            AddTab("Lỗ định hướng", BuildOrientationInputs());
-            AddTab("Ống", tubeOptions);
-            AddTab("Tấm / Cánh L", BuildFabricationInputs());
-            return tabs;
+
+            private int HeaderHeight => TaiTheme.Px(this, 32);
+
+            public override Rectangle DisplayRectangle =>
+                new Rectangle(0, HeaderHeight, Math.Max(0, Width), Math.Max(0, Height - HeaderHeight));
+
+            private Rectangle TabBounds(Graphics g, int index)
+            {
+                int x = 0, gap = TaiTheme.Px(this, 4), width = 0;
+                for (int n = 0; n <= index; n++)
+                {
+                    if (n > 0) x += width + gap;
+                    var page = TabPages[n];
+                    var info = indicator(page);
+                    int tw = TextRenderer.MeasureText(g, page.Text, TaiTheme.SmallStrong, Size.Empty,
+                        TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix).Width;
+                    width = tw + TaiTheme.Px(this, info.HasDot ? 24 : 16);
+                }
+                return new Rectangle(x, 0, width, HeaderHeight - 1);
+            }
+
+            private int TabAt(Point point)
+            {
+                if (point.Y < 0 || point.Y >= HeaderHeight || TabCount == 0) return -1;
+                using (Graphics g = CreateGraphics())
+                    for (int n = 0; n < TabCount; n++)
+                        if (TabBounds(g, n).Contains(point)) return n;
+                return -1;
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                const int HitTest = 0x0084, HitClient = 1, LeftButtonDown = 0x0201, LeftButtonDoubleClick = 0x0203;
+                if (m.Msg == HitTest) { m.Result = (IntPtr)HitClient; return; }
+                if (m.Msg == LeftButtonDown || m.Msg == LeftButtonDoubleClick)
+                {
+                    long position = m.LParam.ToInt64();
+                    Point point = new Point(unchecked((short)(position & 0xFFFF)), unchecked((short)(position >> 16)));
+                    if (point.Y < HeaderHeight)
+                    {
+                        int index = TabAt(point);
+                        if (index >= 0 && index != SelectedIndex) SelectedIndex = index;
+                        return;
+                    }
+                }
+                base.WndProc(ref m);
+            }
+
+            protected override void OnMouseMove(MouseEventArgs e)
+            {
+                base.OnMouseMove(e);
+                int index = TabAt(e.Location);
+                Cursor = index >= 0 ? Cursors.Hand : Cursors.Default;
+                if (index == hoverIndex) return;
+                hoverIndex = index;
+                Invalidate(new Rectangle(0, 0, Width, HeaderHeight));
+            }
+
+            protected override void OnMouseLeave(EventArgs e)
+            {
+                base.OnMouseLeave(e);
+                Cursor = Cursors.Default;
+                if (hoverIndex < 0) return;
+                hoverIndex = -1;
+                Invalidate(new Rectangle(0, 0, Width, HeaderHeight));
+            }
+
+            protected override void OnSelectedIndexChanged(EventArgs e) { base.OnSelectedIndexChanged(e); Invalidate(); }
+            protected override void OnControlAdded(ControlEventArgs e) { base.OnControlAdded(e); Invalidate(); }
+            protected override void OnControlRemoved(ControlEventArgs e) { base.OnControlRemoved(e); Invalidate(); }
+            protected override void OnPaintBackground(PaintEventArgs pevent) { }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                Graphics g = e.Graphics;
+                TaiTheme.Prepare(g);
+                g.Clear(TaiTheme.Surface);
+                int baseline = HeaderHeight - 1;
+                using (var pen = new Pen(TaiTheme.Divider, 1f))
+                    g.DrawLine(pen, 0, baseline, Width, baseline);
+
+                const TextFormatFlags flags = TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter |
+                    TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis;
+
+                for (int n = 0; n < TabCount; n++)
+                {
+                    var page = TabPages[n];
+                    Rectangle tab = TabBounds(g, n);
+                    var info = indicator(page);
+                    bool selected = n == SelectedIndex;
+                    bool hovered = n == hoverIndex;
+
+                    if (hovered && !selected)
+                        TaiTheme.FillRound(g, new Rectangle(tab.X + 1, tab.Y + 3, tab.Width - 2, tab.Height - 5), 5, TaiTheme.SurfaceHover, Color.Empty);
+
+                    Color textColor = info.Disabled
+                        ? (selected ? TaiTheme.TextMuted : TaiTheme.TextDisabled)
+                        : selected ? TaiTheme.Accent : hovered ? TaiTheme.Text : TaiTheme.TextMuted;
+
+                    int dotSize = info.HasDot ? TaiTheme.Px(this, 6) : 0;
+                    int dotGap = info.HasDot ? TaiTheme.Px(this, 5) : 0;
+                    int tw = TextRenderer.MeasureText(g, page.Text, TaiTheme.SmallStrong, Size.Empty,
+                        TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix).Width;
+                    int totalW = tw + dotGap + dotSize;
+                    int left = tab.X + Math.Max(4, (tab.Width - totalW) / 2);
+
+                    TextRenderer.DrawText(g, page.Text, TaiTheme.SmallStrong,
+                        new Rectangle(left, tab.Y, tw + 2, tab.Height), textColor, TextFormatFlags.Left | flags);
+
+                    if (info.HasDot)
+                    {
+                        using (var b = new SolidBrush(info.DotColor))
+                            g.FillEllipse(b, left + tw + dotGap, tab.Y + (tab.Height - dotSize) / 2, dotSize, dotSize);
+                    }
+
+                    if (!selected) continue;
+                    int inset = TaiTheme.Px(this, 6), thickness = TaiTheme.Px(this, 2);
+                    using (var brush = new SolidBrush(TaiTheme.Accent))
+                        g.FillRectangle(brush, tab.X + inset, baseline - thickness + 1, Math.Max(1, tab.Width - inset * 2), thickness);
+                }
+            }
         }
 
-        private static TableLayoutPanel OptionsGrid(params float[] widths)
+        private Control BuildParameterTabs(Control layoutInputs)
         {
-            var grid = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true,
-                AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = widths.Length };
-            foreach (float width in widths) grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, width));
-            return grid;
+            var tabs = parameterTabs = new KadaiTabControl(page =>
+            {
+                if (page == holePage) return (orientationUiEnabled, false, TaiTheme.Success);
+                if (page == tubePage) return (!UsesBraces && tubeOptions != null && tubeOptions.IsTubeEnabled, UsesBraces, TaiTheme.Success);
+                if (page == fabPage) return (fabricationUiActive, false, TaiTheme.Success);
+                if (page == bracePage) return (true, false, CrossColor);
+                return (false, false, Color.Empty);
+            }) { Dock = DockStyle.Fill, Margin = Padding.Empty };
+
+            // Build "Gân" tab (comparison matrix matching Tấm / Cánh L)
+            var braceHost = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 1,
+                RowCount = 0,
+                BackColor = TaiTheme.Surface,
+                Margin = Padding.Empty
+            };
+            braceHost.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
+            const int braceHeaderH = 30, braceRowH = 38;
+            var matrixFrame = new Panel { Dock = DockStyle.Top, Height = braceHeaderH + braceRowH * 3 + 2, BackColor = TaiTheme.Surface, Padding = new Padding(1), Margin = Padding.Empty };
+            UIHelper.EnableDoubleBuffer(matrixFrame);
+            matrixFrame.Paint += (s, e) => KadaiUi.PaintMatrixFrame(e.Graphics, matrixFrame, braceHeaderH,
+                new[] { braceHeaderH + braceRowH, braceHeaderH + braceRowH * 2 });
+            matrixFrame.Resize += (s, e) => matrixFrame.Invalidate();
+
+            var matrix = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 4, BackColor = Color.Transparent, Margin = Padding.Empty };
+            matrix.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 42));
+            matrix.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 29));
+            matrix.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 29));
+            matrix.RowStyles.Add(new RowStyle(SizeType.Absolute, braceHeaderH));
+            for (int r = 0; r < 3; r++) matrix.RowStyles.Add(new RowStyle(SizeType.Absolute, braceRowH));
+
+            var hdrLabel = Caption("Thông số gân", true);
+            hdrLabel.ForeColor = TaiTheme.TextMuted;
+            hdrLabel.Padding = new Padding(10, 0, 0, 0);
+            matrix.Controls.Add(hdrLabel, 0, 0);
+            matrix.Controls.Add(KadaiUi.CreateMatrixHeaderPill("Gân 1", TaiTheme.Accent, TaiTheme.AccentSoft, TaiTheme.AccentBorder, TaiTheme.Accent), 1, 0);
+            matrix.Controls.Add(KadaiUi.CreateCenteredControl(secondBrace, 140), 2, 0);
+
+            void BraceRow(int row, string label, NumericUpDown first, NumericUpDown second)
+            {
+                first.AccessibleName = label + " (Gân 1)";
+                second.AccessibleName = label + " (Gân 2)";
+                var lbl = Caption(label, true);
+                lbl.Padding = new Padding(10, 0, 0, 0);
+                matrix.Controls.Add(lbl, 0, row);
+                matrix.Controls.Add(KadaiUi.CreateCenteredControl(first, 96), 1, row);
+                matrix.Controls.Add(KadaiUi.CreateCenteredControl(second, 96), 2, row);
+                WatchNumber(first);
+                WatchNumber(second);
+            }
+            BraceRow(1, "Mép đến tâm (mm)", braceOffset, secondOffset);
+            BraceRow(2, "Cao gân (mm)", braceHeight, secondHeight);
+            BraceRow(3, "Cao ở tấm cuối (mm)", lastBraceHeight, lastSecondHeight);
+            WatchNumber(braceLength);
+            secondBrace.CheckedChanged += (s, e) =>
+            {
+                secondOffset.Enabled = secondHeight.Enabled = lastSecondHeight.Enabled = secondBrace.Checked;
+                ResetPreview();
+            };
+            flipBraceEdge.CheckedChanged += (s, e) => ResetPreview();
+            matrixFrame.Controls.Add(matrix);
+
+            braceHost.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            braceHost.Controls.Add(matrixFrame, 0, braceHost.RowCount++);
+
+            var flipWrap = new Panel { Dock = DockStyle.Top, Height = 40, BackColor = TaiTheme.Surface, Padding = new Padding(0, 6, 0, 0), Margin = Padding.Empty };
+            flipWrap.Controls.Add(KadaiUi.CreateToggleBanner(
+                flipBraceEdge,
+                () => flipBraceEdge.Checked ? "Đang đảo mép" : "Mép mặc định",
+                () => flipBraceEdge.Checked,
+                34));
+            braceHost.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            braceHost.Controls.Add(flipWrap, 0, braceHost.RowCount++);
+
+            var note = KadaiUi.CreateInfoStrip(
+                "Gân cuối quay vào trong · Chỉnh bề dày gân ở tab Tấm / Cánh L.",
+                TaiIcon.Info, KadaiUi.FieldBg, TaiTheme.Border, TaiTheme.TextMuted, 32,
+                new Padding(0, 6, 0, 0));
+            braceHost.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            braceHost.Controls.Add(note, 0, braceHost.RowCount++);
+
+            bracePage.Controls.Add(ScrollOptions(braceHost));
+            Disposed += (s, e) => { if (!bracePage.IsDisposed) bracePage.Dispose(); };
+
+            TabPage AddTab(string label, Control content)
+            {
+                var page = new TabPage(label) { BackColor = TaiTheme.Surface, UseVisualStyleBackColor = false, Padding = new Padding(2, 8, 2, 2) };
+                page.Controls.Add(content);
+                tabs.TabPages.Add(page);
+                return page;
+            }
+            tubeOptions = new KadaiTubeOptionsPanel();
+            tubeOptions.OptionsChanged += (s, e) => { UpdateParameterCardBadge(); ResetPreview(); };
+            AddTab("Bố trí", layoutInputs);
+            holePage = AddTab("Lỗ định hướng", BuildOrientationInputs());
+            tubePage = AddTab("Ống", tubeOptions);
+            fabPage = AddTab("Tấm / Cánh L", BuildFabricationInputs());
+            return tabs;
         }
 
         private static Control ScrollOptions(Control fields)
         {
-            var host = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
+            var host = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = TaiTheme.Surface, Margin = Padding.Empty };
             host.Controls.Add(fields);
             return host;
         }
@@ -946,89 +1603,196 @@ namespace ADDIN.UI
 
         private Control BuildFabricationInputs()
         {
-            var fields = OptionsGrid(40, 30, 30);
+            var stack = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 1,
+                RowCount = 0,
+                BackColor = TaiTheme.Surface,
+                Margin = Padding.Empty
+            };
+            stack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
             var longThick = Number(.1m, 50m, (decimal)longThicknessMm, 2);
             var crossThick = Number(.1m, 50m, (decimal)crossThicknessMm, 2);
-            var useLong = new CheckBox { Checked = longFootMm > 0, Text = "Bật", AutoSize = true };
-            var useCross = new CheckBox { Checked = crossFootMm > 0, Text = "Bật", AutoSize = true };
+            var useLong = new CheckBox { Checked = longFootMm > 0, Text = "Bật", AutoSize = true, Font = TaiTheme.SmallStrong, ForeColor = TaiTheme.Text, BackColor = Color.Transparent, UseMnemonic = false };
+            var useCross = new CheckBox { Checked = crossFootMm > 0, Text = "Bật", AutoSize = true, Font = TaiTheme.SmallStrong, ForeColor = TaiTheme.Text, BackColor = Color.Transparent, UseMnemonic = false };
             var longFoot = Number(1, 500, (decimal)(longFootMm > 0 ? longFootMm : 20), 1);
             var crossFoot = Number(1, 500, (decimal)(crossFootMm > 0 ? crossFootMm : 20), 1);
-            var longReverse = new CheckBox { Checked = reverseLongFoot, Text = "Đảo hướng", AutoSize = true };
-            var crossReverse = new CheckBox { Checked = reverseCrossFoot, Text = "Đảo hướng", AutoSize = true };
-            fields.Controls.Add(new Label { Text = "Dọc (xanh)", AutoSize = true }, 1, 0);
-            fields.Controls.Add(new Label { Text = "Ngang (cam)", AutoSize = true }, 2, 0);
+            var longReverse = new CheckBox { Checked = reverseLongFoot, Text = "Đảo hướng", AutoSize = true, Font = TaiTheme.Small, ForeColor = TaiTheme.Text, BackColor = Color.Transparent, UseMnemonic = false };
+            var crossReverse = new CheckBox { Checked = reverseCrossFoot, Text = "Đảo hướng", AutoSize = true, Font = TaiTheme.Small, ForeColor = TaiTheme.Text, BackColor = Color.Transparent, UseMnemonic = false };
+
+            const int headerH = 30;
+            int[] rowHeights = { 36, 30, 36, 30 };
+            int totalH = headerH + rowHeights.Sum() + 2;
+            var matrixFrame = new Panel { Dock = DockStyle.Top, Height = totalH, BackColor = TaiTheme.Surface, Padding = new Padding(1), Margin = Padding.Empty };
+            UIHelper.EnableDoubleBuffer(matrixFrame);
+            matrixFrame.Paint += (s, e) => KadaiUi.PaintMatrixFrame(e.Graphics, matrixFrame, headerH,
+                new[] { headerH + rowHeights[0], headerH + rowHeights[0] + rowHeights[1], headerH + rowHeights[0] + rowHeights[1] + rowHeights[2] });
+            matrixFrame.Resize += (s, e) => matrixFrame.Invalidate();
+
+            var fields = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 5, BackColor = Color.Transparent, Margin = Padding.Empty };
+            fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 40));
+            fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 30));
+            fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 30));
+            fields.RowStyles.Add(new RowStyle(SizeType.Absolute, headerH));
+            foreach (int h in rowHeights) fields.RowStyles.Add(new RowStyle(SizeType.Absolute, h));
+
+            var hdr = Caption("Thông số", true);
+            hdr.ForeColor = TaiTheme.TextMuted;
+            hdr.Padding = new Padding(10, 0, 0, 0);
+            fields.Controls.Add(hdr, 0, 0);
+            fields.Controls.Add(KadaiUi.CreateMatrixHeaderPill("Dọc (L)", LongColor, LongSoft, LongBorder, LongColor), 1, 0);
+            fields.Controls.Add(KadaiUi.CreateMatrixHeaderPill("Ngang (C)", CrossColor, CrossSoft, CrossBorder, CrossColor), 2, 0);
+
             void Row(int row, string label, Control longitudinal, Control transverse)
             {
-                fields.Controls.Add(new Label { Text = label, AutoSize = true, Anchor = AnchorStyles.Left }, 0, row);
-                fields.Controls.Add(longitudinal, 1, row);
-                fields.Controls.Add(transverse, 2, row);
+                if (longitudinal is NumericUpDown) longitudinal.AccessibleName = label + " (Dọc)";
+                if (transverse is NumericUpDown) transverse.AccessibleName = label + " (Ngang)";
+                var lbl = Caption(label, true);
+                lbl.Padding = new Padding(10, 0, 0, 0);
+                fields.Controls.Add(lbl, 0, row);
+                fields.Controls.Add(KadaiUi.CreateCenteredControl(longitudinal, 92), 1, row);
+                fields.Controls.Add(KadaiUi.CreateCenteredControl(transverse, 92), 2, row);
             }
             Row(1, "Bề dày (mm)", longThick, crossThick);
             Row(2, "Bẻ L tỳ base", useLong, useCross);
             Row(3, "Rộng cánh (mm)", longFoot, crossFoot);
             Row(4, "Hướng bẻ", longReverse, crossReverse);
-            var vNotch = new CheckBox { Text = "Rãnh V tại mép panel", Checked = panelVNotch, AutoSize = true };
-            fields.Controls.Add(vNotch, 0, 5);
-            fields.SetColumnSpan(vNotch, 3);
+            matrixFrame.Controls.Add(fields);
+
+            stack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            stack.Controls.Add(matrixFrame, 0, stack.RowCount++);
+
+            var vNotch = new CheckBox { Text = "Rãnh V tại mép panel", Checked = panelVNotch, AutoSize = true, Font = TaiTheme.SmallStrong, ForeColor = TaiTheme.Text, BackColor = Color.Transparent, UseMnemonic = false };
             referenceNames.SetToolTip(vNotch, "Rộng 3 mm về phía ngoài panel, sâu 5 mm từ điểm giao.");
-            vNotch.CheckedChanged += (s, e) => ResetPreview();
+            var vNotchWrap = new Panel { Dock = DockStyle.Top, Height = 40, BackColor = TaiTheme.Surface, Padding = new Padding(0, 6, 0, 0), Margin = Padding.Empty };
+            var vNotchBanner = KadaiUi.CreateToggleBanner(vNotch, () => vNotch.Checked ? "Bật · 3 × 5 mm" : "3 × 5 mm · Tắt", () => vNotch.Checked, 34);
+            vNotchWrap.Controls.Add(vNotchBanner);
+            stack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            stack.Controls.Add(vNotchWrap, 0, stack.RowCount++);
+
+            var braceFootNote = KadaiUi.CreateInfoStrip(
+                "Bẻ L tỳ base tự động tắt khi chọn kiểu bố trí Gân độc lập.",
+                TaiIcon.Info, TaiTheme.WarningSoft, TaiTheme.WarningBorder, TaiTheme.Warning, 28,
+                new Padding(0, 4, 0, 0));
+            braceFootNote.Visible = false;
+            stack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            stack.Controls.Add(braceFootNote, 0, stack.RowCount++);
+
             void RefreshInputs()
             {
-                longFoot.Enabled = longReverse.Enabled = useLong.Checked;
-                crossFoot.Enabled = crossReverse.Enabled = useCross.Checked;
+                useLong.Enabled = useCross.Enabled = !UsesBraces;
+                longFoot.Enabled = longReverse.Enabled = !UsesBraces && useLong.Checked;
+                crossFoot.Enabled = crossReverse.Enabled = !UsesBraces && useCross.Checked;
+                braceFootNote.Visible = UsesBraces;
+                fabricationUiActive = (!UsesBraces && (useLong.Checked || useCross.Checked)) || vNotch.Checked;
+                vNotchBanner.Invalidate();
+                parameterTabs?.Invalidate();
             }
+            vNotch.CheckedChanged += (s, e) => { RefreshInputs(); ResetPreview(); };
             foreach (var input in new[] { longThick, crossThick, longFoot, crossFoot }) WatchNumber(input);
             foreach (var input in new[] { useLong, useCross, longReverse, crossReverse })
                 input.CheckedChanged += (s, e) => { RefreshInputs(); ResetPreview(); };
+            refreshFeet = RefreshInputs;
             RefreshInputs();
             readFabrication = () =>
             {
                 longThicknessMm = (double)longThick.Value;
                 crossThicknessMm = (double)crossThick.Value;
-                longFootMm = useLong.Checked ? (double)longFoot.Value : 0;
-                crossFootMm = useCross.Checked ? (double)crossFoot.Value : 0;
+                longFootMm = !UsesBraces && useLong.Checked ? (double)longFoot.Value : 0;
+                crossFootMm = !UsesBraces && useCross.Checked ? (double)crossFoot.Value : 0;
                 reverseLongFoot = longReverse.Checked;
                 reverseCrossFoot = crossReverse.Checked;
                 panelVNotch = vNotch.Checked;
             };
-            return ScrollOptions(fields);
+            return ScrollOptions(stack);
         }
 
         private Control BuildOrientationInputs()
         {
-            var fields = OptionsGrid(59, 41);
-            var enabled = new CheckBox { Text = "Tạo lỗ định hướng", Checked = orientationHoleEnabled, AutoSize = true };
+            var stack = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 1,
+                RowCount = 0,
+                BackColor = TaiTheme.Surface,
+                Margin = Padding.Empty
+            };
+            stack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
+            var enabled = new CheckBox
+            {
+                Text = "Tạo lỗ định hướng trên các thanh Kadai",
+                Checked = orientationHoleEnabled,
+                AutoSize = true,
+                Font = TaiTheme.BodyStrong,
+                ForeColor = TaiTheme.Text,
+                BackColor = Color.Transparent,
+                UseMnemonic = false
+            };
             var diameter = Number(.1m, 1000, (decimal)orientationHole.DiameterMm, 2);
             var end = Number(.1m, 99999, (decimal)orientationHole.FromEndMm, 2);
             var bottom = Number(.1m, 99999, (decimal)orientationHole.FromBaseMm, 2);
             var longitudinal = HoleEndChoice(orientationHole.LongitudinalAtFinish);
             var transverse = HoleEndChoice(orientationHole.TransverseAtFinish);
-            fields.Controls.Add(enabled, 0, 0);
-            fields.SetColumnSpan(enabled, 2);
+
+            var toggleBanner = KadaiUi.CreateToggleBanner(
+                enabled,
+                () => enabled.Checked ? "Bật · Ø" + diameter.Value.ToString("0.##", CultureInfo.InvariantCulture) + " mm" : "Đang tắt",
+                () => enabled.Checked,
+                36);
+            stack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            stack.Controls.Add(toggleBanner, 0, stack.RowCount++);
+
+            var row1 = KadaiUi.CreateRowHost(40, new Padding(0, 6, 0, 2));
+            row1.Controls.Add(KadaiUi.CreatePair(
+                KadaiUi.CreateFieldCard("Đường kính Ø (mm)", diameter, 76, Color.Empty, true),
+                KadaiUi.CreateFieldCard("Từ đầu đến tâm (mm)", end, 76, Color.Empty, false)));
+            stack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            stack.Controls.Add(row1, 0, stack.RowCount++);
+
+            var row2 = KadaiUi.CreateRowHost(38, new Padding(0, 2, 0, 2));
+            row2.Controls.Add(KadaiUi.CreateFieldCard("Từ đáy đến tâm (mm)", bottom, 76, Color.Empty, null, "Đo từ mặt phẳng đế lên tâm lỗ"));
+            stack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            stack.Controls.Add(row2, 0, stack.RowCount++);
+
+            var row3 = KadaiUi.CreateRowHost(38, new Padding(0, 2, 0, 2));
+            row3.Controls.Add(KadaiUi.CreatePair(
+                KadaiUi.CreateFieldCard("Góc dưới · Dọc", longitudinal, 110, LongColor, true),
+                KadaiUi.CreateFieldCard("Góc dưới · Ngang", transverse, 110, CrossColor, false)));
+            stack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            stack.Controls.Add(row3, 0, stack.RowCount++);
+
             var inputs = new Control[] { diameter, end, bottom, longitudinal, transverse };
-            var labels = new[] { "Đường kính Ø (mm)", "Từ đầu thanh đến tâm (mm)", "Từ đáy đến tâm (mm)",
-                "Góc dưới · Dọc", "Góc dưới · Ngang" };
-            for (int i = 0; i < inputs.Length; i++)
-            {
-                fields.Controls.Add(new Label { Text = labels[i], AutoSize = true, Anchor = AnchorStyles.Left }, 0, i + 1);
-                fields.Controls.Add(inputs[i], 1, i + 1);
-                inputs[i].Enabled = enabled.Checked;
-            }
-            enabled.CheckedChanged += (s, e) =>
+            void SyncEnabled()
             {
                 foreach (var input in inputs) input.Enabled = enabled.Checked;
-                ResetPreview();
-            };
-            foreach (var input in new[] { diameter, end, bottom }) WatchNumber(input);
+                orientationUiEnabled = enabled.Checked;
+                toggleBanner.Invalidate();
+                parameterTabs?.Invalidate();
+            }
+            enabled.CheckedChanged += (s, e) => { SyncEnabled(); ResetPreview(); };
+            foreach (var input in new[] { diameter, end, bottom })
+            {
+                WatchNumber(input);
+                input.ValueChanged += (s, e) => toggleBanner.Invalidate();
+            }
             longitudinal.SelectedIndexChanged += (s, e) => ResetPreview();
             transverse.SelectedIndexChanged += (s, e) => ResetPreview();
+            SyncEnabled();
+
             readOrientation = () =>
             {
                 orientationHoleEnabled = enabled.Checked;
                 orientationHole = new KadaiOrientationHoleSettings((double)diameter.Value, (double)end.Value,
                     (double)bottom.Value, longitudinal.SelectedIndex == 1, transverse.SelectedIndex == 1);
             };
-            return ScrollOptions(fields);
+            return ScrollOptions(stack);
         }
 
         private string ChooseBendTable(string template)
@@ -1613,6 +2377,7 @@ namespace ADDIN.UI
             {
                 Dock = DockStyle.Fill,
                 AutoEllipsis = true,
+                UseMnemonic = false,
                 TextAlign = ContentAlignment.MiddleLeft,
                 ForeColor = TaiTheme.Danger,
                 Font = TaiTheme.SmallStrong,
@@ -1634,8 +2399,8 @@ namespace ADDIN.UI
                 ForeColor = TaiTheme.Text;
                 Font = TaiTheme.Body;
                 DoubleBuffered = true;
-                ClientSize = new Size(650, 680);
-                MinimumSize = new Size(600, 560);
+                ClientSize = new Size(680, 680);
+                MinimumSize = new Size(635, 560);
                 ShowInTaskbar = false;
 
                 UIHelper.EnableDoubleBuffer(grid);
@@ -1775,6 +2540,7 @@ namespace ADDIN.UI
                 {
                     Text = "Kéo qua các dòng ở bất kỳ cột nào · Ctrl+A chọn tất cả",
                     Dock = DockStyle.Fill,
+                    UseMnemonic = false,
                     TextAlign = ContentAlignment.MiddleLeft,
                     Font = TaiTheme.Small,
                     ForeColor = TaiTheme.TextMuted,
@@ -1807,12 +2573,13 @@ namespace ADDIN.UI
                     Kind = ModernButtonKind.Standard,
                     Icon = TaiIcon.RotateCw,
                     Size = new Size(154, 32),
-                    Margin = new Padding(0, 0, 10, 0)
+                    Margin = new Padding(0, 0, 6, 0)
                 };
                 var isolation = new CheckBox
                 {
                     Text = "Ẩn thanh Preview khác",
                     AutoSize = true,
+                    UseMnemonic = false,
                     Font = TaiTheme.Body,
                     ForeColor = TaiTheme.Text,
                     BackColor = Color.Transparent,
@@ -1830,8 +2597,9 @@ namespace ADDIN.UI
                 {
                     Text = "Chọn tất cả",
                     Kind = ModernButtonKind.Standard,
-                    Size = new Size(110, 32),
-                    Margin = Padding.Empty
+                    Icon = TaiIcon.Check,
+                    Size = new Size(122, 32),
+                    Margin = new Padding(0, 0, 10, 0)
                 };
                 views.Controls.AddRange(new Control[] { look, opposite, selectAll, isolation });
                 tableCardLayout.Controls.Add(views, 0, 2);
@@ -1882,6 +2650,7 @@ namespace ADDIN.UI
                     Height = 24,
                     TextAlign = ContentAlignment.MiddleLeft,
                     AutoEllipsis = true,
+                    UseMnemonic = false,
                     Font = TaiTheme.BodyStrong,
                     ForeColor = TaiTheme.Text,
                     BackColor = Color.Transparent
@@ -1890,9 +2659,10 @@ namespace ADDIN.UI
                 {
                     Text = "",
                     Dock = DockStyle.Right,
-                    Width = 225,
+                    Width = 245,
                     TextAlign = ContentAlignment.MiddleRight,
                     AutoEllipsis = true,
+                    UseMnemonic = false,
                     Font = TaiTheme.SmallStrong,
                     ForeColor = TaiTheme.TextMuted,
                     BackColor = Color.Transparent
@@ -1996,9 +2766,21 @@ namespace ADDIN.UI
                 }
                 grid.CellFormatting += (s, e) =>
                 {
-                    if (e.RowIndex < 0 || e.ColumnIndex != 1 || shared == null) return;
-                    var id = ((KadaiProfile3D)grid.Rows[e.RowIndex].Tag).RibId;
-                    if (shared[id] != id) e.Value = rowsByRib[shared[id]].Cells[1].Value;
+                    if (e.RowIndex < 0) return;
+                    if (e.ColumnIndex == 1 && shared != null)
+                    {
+                        var id = ((KadaiProfile3D)grid.Rows[e.RowIndex].Tag).RibId;
+                        bool isShared = shared[id] != id;
+                        if (isShared) e.Value = rowsByRib[shared[id]].Cells[1].Value;
+                        e.CellStyle.ForeColor = isShared ? TaiTheme.TextMuted : TaiTheme.Text;
+                        e.CellStyle.SelectionForeColor = isShared ? TaiTheme.TextMuted : TaiTheme.Text;
+                    }
+                    else if (e.ColumnIndex == 2 && grid.Rows[e.RowIndex].Cells[2].Value is KadaiUraSide sideVal)
+                    {
+                        bool assigned = sideVal != KadaiUraSide.Unset;
+                        e.CellStyle.ForeColor = assigned ? UraColor : TaiTheme.TextFaint;
+                        e.CellStyle.SelectionForeColor = assigned ? UraColor : TaiTheme.TextMuted;
+                    }
                 };
 
                 void RefreshInspection(bool draw)
@@ -2262,7 +3044,35 @@ namespace ADDIN.UI
 
             private void PaintRibTableCell(object sender, DataGridViewCellPaintingEventArgs e)
             {
-                if (e.RowIndex < 0 || e.ColumnIndex != 0) return;
+                if (e.RowIndex < 0) return;
+                if (e.ColumnIndex == 1 && grid.Rows[e.RowIndex].Cells[1].ReadOnly)
+                {
+                    e.PaintBackground(e.CellBounds, true);
+                    e.Paint(e.CellBounds, DataGridViewPaintParts.Border);
+                    string textVal = Convert.ToString(e.FormattedValue) ?? "";
+                    const string badge = "Dùng chung";
+                    GraphicsState st = e.Graphics.Save();
+                    try
+                    {
+                        TaiTheme.Prepare(e.Graphics);
+                        int bw = TextRenderer.MeasureText(e.Graphics, badge, TaiTheme.Small, Size.Empty,
+                            TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix).Width + 10;
+                        Rectangle sharedPill = new Rectangle(e.CellBounds.Right - bw - 8, e.CellBounds.Y + (e.CellBounds.Height - 18) / 2, bw, 18);
+                        if (sharedPill.Left > e.CellBounds.Left + 48)
+                        {
+                            TaiTheme.FillRound(e.Graphics, sharedPill, 9, TaiTheme.Sunken, TaiTheme.Border);
+                            TextRenderer.DrawText(e.Graphics, badge, TaiTheme.Small, sharedPill, TaiTheme.TextMuted,
+                                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                            TextRenderer.DrawText(e.Graphics, textVal, e.CellStyle.Font ?? TaiTheme.BodyStrong,
+                                new Rectangle(e.CellBounds.X + 8, e.CellBounds.Y, sharedPill.Left - e.CellBounds.X - 14, e.CellBounds.Height),
+                                TaiTheme.TextMuted, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                            e.Handled = true;
+                        }
+                    }
+                    finally { e.Graphics.Restore(st); }
+                    return;
+                }
+                if (e.ColumnIndex != 0) return;
                 e.PaintBackground(e.CellBounds, true);
                 e.Paint(e.CellBounds, DataGridViewPaintParts.Border);
 
@@ -2279,7 +3089,7 @@ namespace ADDIN.UI
                 string label = id + (isLong ? " · Dọc" : " · Ngang");
 
                 int pillH = 22;
-                int pillW = Math.Min(e.CellBounds.Width - 12, 108);
+                int pillW = Math.Min(e.CellBounds.Width - 12, 122);
                 Rectangle pill = new Rectangle(
                     e.CellBounds.X + (e.CellBounds.Width - pillW) / 2,
                     e.CellBounds.Y + (e.CellBounds.Height - pillH) / 2,
@@ -2367,7 +3177,7 @@ namespace ADDIN.UI
             if (updatingPlacement || applying) return;
             layout = null;
             apply.Enabled = false;
-            if (!CanPlace || UsesStationPoints) ClearPreview();
+            if (!CanPlace || UsesStationPoints || UsesGuide) ClearPreview();
             UpdateStationControls();
             if (!CanPlace)
             {
@@ -2401,7 +3211,8 @@ namespace ADDIN.UI
                     backend.SetHighlightedRib(selectedRib, KadaiUraSide.Unset);
                 else
                     selectedRib = null;
-                status.Text = "Bấm Kiểm tra 3D để xem rãnh và lỗ.";
+                status.Text = UsesBraces ? "Gân tỳ vào mặt tấm. Bấm Kiểm tra 3D để xem kết quả."
+                    : "Bấm Kiểm tra 3D để xem rãnh và lỗ.";
             }
             catch (Exception ex)
             {
@@ -2465,13 +3276,14 @@ namespace ADDIN.UI
             {
                 if (source != null && !backend.IsSourceCurrent(source))
                 {
-                    source = null; baseDatum = null; stationPoints = null;
+                    source = null; baseDatum = null; stationPoints = null; guidePath = null;
                     ResetPreview();
                 }
                 else if (baseDatum != null && !backend.IsSourceCurrent(baseDatum.Source))
                 {
                     baseDatum = null;
                     stationPoints = null;
+                    guidePath = null;
                     ResetPreview();
                 }
             }
@@ -2520,8 +3332,16 @@ namespace ADDIN.UI
             var plan = placementPlan;
             if (plan == null)
             {
-                TextRenderer.DrawText(g, "Chưa có bố trí", TaiTheme.Small, client, TaiTheme.TextMuted,
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                int glyph = 26;
+                int centerY = Math.Max(10, client.Height / 2 - 22);
+                Rectangle iconBox = new Rectangle((client.Width - glyph) / 2, centerY, glyph, glyph);
+                TaiIcons.Draw(g, TaiIcon.Cube, iconBox, TaiTheme.TextDisabled);
+                const TextFormatFlags centerFlags = TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.NoPrefix | TextFormatFlags.WordBreak;
+                TextRenderer.DrawText(g, "Chưa có bố trí 2D", TaiTheme.BodyStrong,
+                    new Rectangle(16, iconBox.Bottom + 4, Math.Max(1, client.Width - 32), 20), TaiTheme.TextMuted, centerFlags);
+                if (client.Height >= 96)
+                    TextRenderer.DrawText(g, "Bấm Chọn mặt… ở trên để chọn mặt panel và mặt đế.", TaiTheme.Small,
+                        new Rectangle(24, iconBox.Bottom + 24, Math.Max(1, client.Width - 48), 28), TaiTheme.TextFaint, centerFlags);
                 return;
             }
 
@@ -2549,6 +3369,14 @@ namespace ADDIN.UI
             {
                 g.FillRectangle(baseFill, box.X, box.Y, box.Width, box.Height);
                 g.DrawRectangle(border, box.X, box.Y, box.Width, box.Height);
+            }
+
+            var stations = settings.GuideStations;
+            if (stations != null)
+            {
+                var centers = (guideDisplay ?? stations.Select(s => s.Point).ToArray()).Select(Project).ToArray();
+                using (var guidePen = new Pen(Color.SlateBlue, 1.4f) { DashStyle = DashStyle.Dash })
+                    if (centers.Length >= 2) g.DrawLines(guidePen, centers);
             }
 
             // Draw Longitudinal & Transverse Ribs
@@ -2589,18 +3417,22 @@ namespace ADDIN.UI
                 }
 
                 // Draw compact rib labels when spacing permits
-                if (longLines.Count <= 12 && box.Width / Math.Max(1, longLines.Count) >= 35)
+                float longStep = box.Width / Math.Max(1, longLines.Count);
+                if ((stations == null || settings.PanelRibDirection != KadaiRibDirection.Longitudinal) &&
+                    longLines.Count <= 12 && longStep >= 14)
                 {
+                    bool compact = longStep < 36;
                     for (int i = 0; i < longLines.Count; i++)
                     {
                         PointF topPt = longLines[i].A.Y < longLines[i].B.Y ? longLines[i].A : longLines[i].B;
-                        string tag = longLines[i].Id;
+                        string tag = compact ? ("L" + (i + 1)) : longLines[i].Id;
                         TextRenderer.DrawText(g, tag, labelFont,
                             new Rectangle((int)topPt.X - 18, (int)box.Top - 15, 36, 13), LongColor,
                             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
                     }
                 }
-                if (crossLines.Count <= 12 && box.Height / Math.Max(1, crossLines.Count) >= 13)
+                if ((stations == null || settings.PanelRibDirection != KadaiRibDirection.Transverse) &&
+                    crossLines.Count <= 12 && box.Height / Math.Max(1, crossLines.Count) >= 13)
                 {
                     for (int i = 0; i < crossLines.Count; i++)
                     {
@@ -2614,6 +3446,12 @@ namespace ADDIN.UI
             }
 
             // Bottom legend bar inside map
+            if (stations != null)
+                foreach (var station in stations)
+                {
+                    var p = Project(station.Point);
+                    g.FillEllipse(Brushes.SlateBlue, p.X - 3, p.Y - 3, 6, 6);
+                }
             Rectangle footerBar = new Rectangle(1, client.Height - legendBarHeight - 1, client.Width - 2, legendBarHeight);
             using (var barBrush = new SolidBrush(Color.FromArgb(241, 245, 249)))
             using (var barLine = new Pen(TaiTheme.Border, 1f))
@@ -2624,18 +3462,32 @@ namespace ADDIN.UI
 
             int lx = 10;
             int ly = footerBar.Top + (footerBar.Height - 8) / 2;
+            int longCount = placementRibs == null ? plan.LongRibs.Count : placementRibs.Count(r => r.Direction == KadaiRibDirection.Longitudinal);
+            int crossCount = placementRibs == null ? plan.CrossRibs.Count : placementRibs.Count(r => r.Direction == KadaiRibDirection.Transverse);
             using (var bL = new SolidBrush(LongColor))
                 g.FillEllipse(bL, lx, ly, 8, 8);
-            string txtL = "Dọc";
+            string txtL = $"Dọc ({longCount})";
             TextRenderer.DrawText(g, txtL, TaiTheme.SmallStrong, new Rectangle(lx + 11, footerBar.Top, 80, footerBar.Height), LongColor,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
 
             int cx = lx + 82;
             using (var bC = new SolidBrush(CrossColor))
                 g.FillEllipse(bC, cx, ly, 8, 8);
-            string txtC = "Ngang";
-            TextRenderer.DrawText(g, txtC, TaiTheme.SmallStrong, new Rectangle(cx + 11, footerBar.Top, 95, footerBar.Height), CrossColor,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+            string txtC = $"Ngang ({crossCount})";
+            TextRenderer.DrawText(g, txtC, TaiTheme.SmallStrong, new Rectangle(cx + 11, footerBar.Top, 96, footerBar.Height), CrossColor,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+            Rectangle rightLegend = new Rectangle(cx + 104, footerBar.Top, Math.Max(1, footerBar.Right - cx - 114), footerBar.Height);
+            if (!string.IsNullOrEmpty(selectedRib))
+                TextRenderer.DrawText(g, "Đang chọn: " + selectedRib, TaiTheme.SmallStrong, rightLegend, UraColor,
+                    TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            else if (stations != null && stations.Length > 1)
+                TextRenderer.DrawText(g, $"Pitch 3D {(stations[1].DistanceMm - stations[0].DistanceMm):0.###} mm",
+                    TaiTheme.SmallStrong, rightLegend, Color.SlateBlue,
+                    TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            else
+                TextRenderer.DrawText(g, "Nhấp thanh để soi 3D", TaiTheme.Small, rightLegend, TaiTheme.TextFaint,
+                    TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         }
 
         private static bool TryIntersectSegments(PointF a1, PointF a2, PointF b1, PointF b2, out PointF intersection)
@@ -2831,6 +3683,64 @@ namespace ADDIN.UI
         {
             var references = ReadReferences();
             return () => accept(references.Panel, references.Base);
+        }
+    }
+
+    [ComVisible(true)]
+    [ClassInterface(ClassInterfaceType.AutoDispatch)]
+    public sealed class KadaiGuideSelectionPage : NativeCommandPropertyManagerPage
+    {
+        private const int GuideMark = 16;
+        private readonly KadaiPreviewBackend backend;
+        private readonly KadaiPanelSource panel;
+        private readonly KadaiBaseDatum datum;
+        private readonly Action<KadaiGuidePath> accept;
+        private PropertyManagerPageSelectionbox box;
+
+        internal KadaiGuideSelectionPage(ISldWorks app, KadaiPreviewBackend backend, KadaiPanelSource panel,
+            KadaiBaseDatum datum, Action<KadaiGuidePath> accept, Action<NativeCommandPropertyManagerPage> closed)
+            : base(app, "Kadai · Đường dẫn 3D", closed)
+        {
+            this.backend = backend;
+            this.panel = panel;
+            this.datum = datum;
+            this.accept = accept;
+        }
+
+        protected override bool UsesSelectionBoxes => true;
+        protected override IEnumerable<Pick> PrepareInitialSelections(List<Pick> picks) => Array.Empty<Pick>();
+        protected override bool Supports(int type) =>
+            type == (int)swDocumentTypes_e.swDocASSEMBLY || type == (int)swDocumentTypes_e.swDocPART;
+        protected override void BuildControls()
+        {
+            box = Selection(Group(10, "Đường dẫn hở"), 11, "Cạnh hoặc Sketch 3D", GuideMark,
+                swSelectType_e.swSelEDGES, swSelectType_e.swSelSKETCHSEGS, swSelectType_e.swSelEXTSKETCHSEGS);
+            box.SingleEntityOnly = false;
+            box.Height = 80;
+        }
+        protected override void OnShown() => box.SetSelectionFocus();
+        public override bool OnSubmitSelection(int id, object item, int type, ref string text) =>
+            !Closing && (item is Edge || item is SketchSegment);
+        private KadaiGuidePath ReadGuide()
+        {
+            if (!backend.IsSourceCurrent(datum.Source)) throw new InvalidOperationException("Đế đã thay đổi. Chọn lại mặt.");
+            return backend.CaptureGuidePath(panel, GuideMark);
+        }
+        protected override bool Validate(out string message)
+        {
+            try
+            {
+                var path = ReadGuide();
+                message = $"Dài {path.LengthMm:0.###} mm. Chọn tiếp cạnh nối liền hoặc bấm dấu tích.";
+                return true;
+            }
+            catch (Exception ex) when (ex is InvalidOperationException || ex is COMException)
+            { message = ex.Message; return false; }
+        }
+        protected override Action CaptureAccepted()
+        {
+            var path = ReadGuide();
+            return () => accept(path);
         }
     }
 

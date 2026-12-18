@@ -311,6 +311,7 @@
     </Compile>
     <Compile Include="Commands\CheckBalloon.cs" />
     <Compile Include="Commands\CheckDrawingBom.cs" />
+    <Compile Include="Commands\SharedUnitDrawingMerger.cs" />
     <Compile Include="Commands\CdFlatSidePilotPolicy.cs" />
     <Compile Include="Commands\CdIsolatedVisibleFlatSideVerifier.cs" />
     <Compile Include="Commands\ExcelDrawingCheckExporter.cs" />
@@ -518,6 +519,12 @@
     <Compile Include="UI\DrawingBomCheckReviewForm.cs">
       <SubType>Form</SubType>
     </Compile>
+    <Compile Include="UI\SharedUnitDrawingMergeDialog.cs">
+      <SubType>Form</SubType>
+    </Compile>
+    <Compile Include="UI\DrawingAibanTableEditorDialog.cs">
+      <SubType>Form</SubType>
+    </Compile>
     <Compile Include="UI\DrawingBomCheckReviewIntegration.cs">
       <SubType>UserControl</SubType>
     </Compile>
@@ -698,6 +705,11 @@
     <Compile Include="UI\KadaiTubeOptionsDialog.cs">
       <SubType>UserControl</SubType>
     </Compile>
+    <Compile Include="Commands\CheckAssemblyHole.DebugDetails.cs" />
+    <Compile Include="Commands\CheckAssemblyHole.ResultsWindow.cs" />
+    <Compile Include="Commands\CheckAssemblyHole.RepeatedHoleRows.cs" />
+    <Compile Include="Commands\CheckAssemblyHole.MatingPath.cs" />
+    <Compile Include="Commands\CheckAssemblyHole.ReviewGeometry.cs" />
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
   <PropertyGroup>

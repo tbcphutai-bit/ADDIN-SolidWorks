@@ -1335,14 +1335,24 @@ namespace ADDIN
             try
             {
                 CloseStudResults();
+                if (checkHoleResultsView == null && modelInspectionReport?.Visible != true
+                    && lblCheckAssemblyHoleResult != null)
+                    lblCheckAssemblyHoleResult.Visible = true;
+                if (macroCommandsCollapsed) SetModelMacroCommandsCollapsed(false);
                 if (assemblyHoleChecker == null)
                 {
                     assemblyHoleChecker = new CheckAssemblyHole(swApp)
                     {
+                        ShowInResultsWindow = true,
+                        ResultsWindowVisibilityChanged = visible =>
+                        {
+                            if (lblCheckAssemblyHoleResult != null && !lblCheckAssemblyHoleResult.IsDisposed)
+                                lblCheckAssemblyHoleResult.Text = visible
+                                    ? "Kết quả Check Hole đang mở ở cửa sổ riêng."
+                                    : InspectionPlaceholder;
+                        },
                         RunResultAction = action => RunAddinCommand("Check hole", action, reportBlocked: false)
                     };
-                    assemblyHoleChecker.ResultTextChanged += ShowCheckHoleInspectionReport;
-                    assemblyHoleChecker.ResultsViewReady += ShowCheckHoleResultsView;
                 }
                 btnCheckAssemblyHole.Enabled = false;
                 try { assemblyHoleChecker.Run(); }

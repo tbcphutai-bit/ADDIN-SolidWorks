@@ -225,7 +225,7 @@ namespace ADDIN.Commands
             foreach (var row in report.ExpectedHoleCandidates.Where(r =>
                 r.MaterialEvidence == "BREP_SOLID_ON_AXIS").OrderBy(r => r.Id))
             {
-                Debug.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                WriteDetail(string.Format(CultureInfo.InvariantCulture,
                     "[CG23][ROW] Id={0} Hole={1} Source={2} Target={3} " +
                     "State={4} LocalAxes={5} RadialMm={6:F3} " +
                     "AxialGapMm={7:F3} AngleDeg={8:F3} Reason={9}",

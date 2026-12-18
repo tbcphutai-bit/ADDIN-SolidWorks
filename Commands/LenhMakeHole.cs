@@ -1183,6 +1183,11 @@ namespace ADDIN.Commands
             {
                 return true;
             }
+            if (text.StartsWith("RD", StringComparison.OrdinalIgnoreCase)
+                || text.IndexOf("@Annotations", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return true;
+            }
             if (expectedMm > 0.001)
             {
                 double num = Math.Max(1.0, expectedMm * 0.05);
@@ -1190,10 +1195,6 @@ namespace ADDIN.Commands
                 bool flag = num2 <= num;
                 Debug.WriteLine("[MAKE HOLE] Length dimension check. name=" + text + ", dim=" + dimensionMm.ToString("0.###", CultureInfo.InvariantCulture) + "mm, expected=" + expectedMm.ToString("0.###", CultureInfo.InvariantCulture) + "mm, diff=" + num2.ToString("0.###", CultureInfo.InvariantCulture) + "mm, tol=" + num.ToString("0.###", CultureInfo.InvariantCulture) + "mm, accepted=" + flag);
                 return !flag;
-            }
-            if (text.StartsWith("RD", StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
             }
             if (text.StartsWith("R", StringComparison.OrdinalIgnoreCase))
             {
@@ -2915,10 +2916,11 @@ namespace ADDIN.Commands
             return Normalize(Subtract(points[index + 1], points[index - 1]));
         }
 
-        private bool CreateOffsetPreview3DSketch(ModelDoc2 model, OffsetPath path, out Sketch activeSketch, out List<SketchSegment> segments)
+        private bool CreateOffsetPreview3DSketch(ModelDoc2 model, OffsetPath path, out Sketch activeSketch, out List<SketchSegment> segments, bool createLengthDimension, out string lengthDimensionName)
         {
             activeSketch = null;
             segments = new List<SketchSegment>();
+            lengthDimensionName = null;
             if (model == null || path == null || path.Points.Count < 2)
             {
                 return false;
@@ -2937,6 +2939,10 @@ namespace ADDIN.Commands
                 model.SketchManager.CreatePoint(holePoint[0], holePoint[1], holePoint[2]);
             }
             segments = GetSketchSegments(activeSketch);
+            if (createLengthDimension && segments.Count > 0)
+            {
+                lengthDimensionName = TryCreateCurveLengthDimension(model, segments);
+            }
             model.SketchManager.Insert3DSketch(UpdateEditRebuild: true);
             return segments.Count > 0;
         }
@@ -2991,17 +2997,18 @@ namespace ADDIN.Commands
                 message = "Khong tu tinh duoc duong offset. Hay kiem tra Dim Edge X/Pitch.";
                 return false;
             }
-            if (!CreateOffsetPreview3DSketch(model, offsetPath, out var activeSketch, out var segments))
+            bool circleFallback = string.Equals(options.HoleType, "Circle", StringComparison.OrdinalIgnoreCase);
+            if (!CreateOffsetPreview3DSketch(model, offsetPath, out var activeSketch, out var segments, circleFallback, out var precreatedLengthDim))
             {
                 message = "Khong tao duoc 3D sketch offset fallback.";
                 return false;
             }
             pointCount = offsetPath.HolePoints.Count;
             Debug.WriteLine("[MAKE HOLE] Sampled offset fallback ok. points=" + offsetPath.Points.Count + ", holePoints=" + offsetPath.HolePoints.Count + ", patternSegments=" + segments.Count);
-            if (string.Equals(options.HoleType, "Circle", StringComparison.OrdinalIgnoreCase))
+            if (circleFallback)
             {
                 TryCreatePatternDirectionPreview(model, face, GetOffsetPathDirectionGeometry(offsetPath.Points, edgeGeometry));
-                BeginHybridHoleWizard(model, face, activeSketch, segments, pointCount, options);
+                BeginHybridHoleWizard(model, face, activeSketch, segments, pointCount, options, precreatedPatternLengthDimensionName: precreatedLengthDim);
             }
             return true;
         }
@@ -3385,6 +3392,10 @@ namespace ADDIN.Commands
             Debug.WriteLine("[MAKE HOLE] Offset Edge split endpoint dims=" + TryCreateSplitEndpointDimensions(model, activeSketch, list, list2));
 
             List<SketchSegment> sketchSegments2 = GetSketchSegments(activeSketch);
+            bool circleHole = string.Equals(options.HoleType, "Circle", StringComparison.OrdinalIgnoreCase);
+            // Create the driven length dimension while activeSketch is still open;
+            // TryCreateSeedPatternPointLockedToPath calls EditRebuild3(), which exits the 2D sketch.
+            string precreatedLengthDim = circleHole ? TryCreateCurveLengthDimension(model, sketchSegments2) : null;
 
             // Seed point dung de dan Curve Pattern phai nam COINCIDENT voi duong dan.
             // Uu tien coincident voi endpoint vua split; neu khong tim thay endpoint
@@ -3398,9 +3409,9 @@ namespace ADDIN.Commands
                 + (seedPatternPoint != null));
 
             model.SketchManager.InsertSketch(UpdateEditRebuild: true);
-            if (string.Equals(options.HoleType, "Circle", StringComparison.OrdinalIgnoreCase))
+            if (circleHole)
             {
-                BeginHybridHoleWizard(model, face, activeSketch, sketchSegments2, list3.Count, options);
+                BeginHybridHoleWizard(model, face, activeSketch, sketchSegments2, list3.Count, options, precreatedPatternLengthDimensionName: precreatedLengthDim);
                 return true;
             }
             if (string.Equals(options.HoleType, "Loose", StringComparison.OrdinalIgnoreCase))
@@ -4492,6 +4503,7 @@ namespace ADDIN.Commands
             }
             List<SketchSegment> sketchSegments = GetSketchSegments(sketch);
             bool circleHole = string.Equals(options.HoleType, "Circle", StringComparison.OrdinalIgnoreCase);
+            string precreatedLengthDim = circleHole ? TryCreateCurveLengthDimension(model, sketchSegments) : null;
             model.SketchManager.Insert3DSketch(UpdateEditRebuild: true);
             if (circleHole)
             {
@@ -4500,7 +4512,7 @@ namespace ADDIN.Commands
             }
             if (circleHole)
             {
-                BeginHybridHoleWizard(model, face, sketch, sketchSegments, list4.Count, options);
+                BeginHybridHoleWizard(model, face, sketch, sketchSegments, list4.Count, options, precreatedPatternLengthDimensionName: precreatedLengthDim);
             }
             return true;
         }
@@ -6052,6 +6064,9 @@ namespace ADDIN.Commands
                         model.ClearSelection2(All: true);
                     }
                 }
+                string slotSchemeDiagnostic;
+                SlotSchemeOverride.TryApplyOverallDefault(swApp, out slotSchemeDiagnostic);
+                Debug.WriteLine("[MAKE HOLE] " + slotSchemeDiagnostic);
                 bool result = (holeWizardCommandStarted = model.Extension.RunCommand(39, "Hole Wizard"));
                 Debug.WriteLine("[MAKE HOLE] RunCommand HoleWizard. started=" + result
                     + ", requestedMode=" + (usePlanarHoleWizard ? "2D/Slot" : "3D")
@@ -6065,7 +6080,7 @@ namespace ADDIN.Commands
             }
         }
 
-        private void BeginHybridHoleWizard(ModelDoc2 model, Face2 face, Sketch activeSketch, List<SketchSegment> patternSegments, int holePointCount, MakeHoleOptions options, bool useDirectMeasuredLengthExpression = false)
+        private void BeginHybridHoleWizard(ModelDoc2 model, Face2 face, Sketch activeSketch, List<SketchSegment> patternSegments, int holePointCount, MakeHoleOptions options, bool useDirectMeasuredLengthExpression = false, string precreatedPatternLengthDimensionName = null)
         {
             if (model != null && face != null && options != null)
             {
@@ -6083,7 +6098,16 @@ namespace ADDIN.Commands
                 pendingPatternSketchName = SafeFeatureName(sketchFeature);
                 pendingPatternMaxPitchMm = Math.Max(0.001, options.PitchMm);
                 pendingPatternLengthIsExpression = false;
-                pendingPatternLengthDimensionName = (useDirectMeasuredLengthExpression ? TryCreateMeasuredLengthExpression() : TryCreatePatternLengthReference(model, patternSegments));
+                if (!useDirectMeasuredLengthExpression && !string.IsNullOrWhiteSpace(precreatedPatternLengthDimensionName))
+                {
+                    trackedLengthUsesVariable = false;
+                    pendingPatternLengthDimensionName = precreatedPatternLengthDimensionName;
+                    Debug.WriteLine("[MAKE HOLE] Pattern length reference uses precreated sketch dimension: " + precreatedPatternLengthDimensionName);
+                }
+                else
+                {
+                    pendingPatternLengthDimensionName = (useDirectMeasuredLengthExpression ? TryCreateMeasuredLengthExpression() : TryCreatePatternLengthReference(model, patternSegments));
+                }
                 featureNamesBeforeHoleWizard = CollectFeatureNames(model);
                 pendingPaintFeatureName = BuildPaintFeatureName(options);
                 pendingHoleLabel = options.HoleLabel;
@@ -6205,6 +6229,13 @@ namespace ADDIN.Commands
             {
                 return null;
             }
+            // AddDimension2 outside an active sketch creates RD*@Annotations, which evaluates
+            // after features and lags Curve Driven Pattern by one rebuild.
+            if (GetActiveSketch(model) == null)
+            {
+                Debug.WriteLine("[MAKE HOLE] Length dimension skip. No active sketch (avoiding RD@Annotations).");
+                return null;
+            }
             SketchSegment sketchSegment = FindLongestSketchSegment(segments);
             if (sketchSegment == null)
             {
@@ -6234,26 +6265,107 @@ namespace ADDIN.Commands
                 }
                 DisplayDimension val = null;
                 bool pathLengthDimension = false;
+                bool isArcSegment = false;
+                bool isLineSegment = false;
                 try
                 {
-                    val = model.Extension.AddPathLengthDim(array[0], array[1], array[2]) as DisplayDimension;
-                    pathLengthDimension = val != null;
-                    Debug.WriteLine("[MAKE HOLE] AddPathLengthDim result=" + pathLengthDimension);
+                    int segType = sketchSegment.GetType();
+                    isArcSegment = segType == (int)swSketchSegments_e.swSketchARC;
+                    isLineSegment = segType == (int)swSketchSegments_e.swSketchLINE;
+                }
+                catch
+                {
+                }
+                bool prevInputDim;
+                bool restoreInputDim = TrySetInputDimensionOnCreate(model, enabled: false, out prevInputDim);
+                bool prevOverdefPrompt = false;
+                bool prevOverdefDriven = false;
+                bool restoreOverdefPrefs = false;
+                try
+                {
+                    if (swApp != null)
+                    {
+                        prevOverdefPrompt = swApp.GetUserPreferenceToggle((int)swUserPreferenceToggle_e.swSketchOverdefiningDimsPromptToSetState);
+                        prevOverdefDriven = swApp.GetUserPreferenceToggle((int)swUserPreferenceToggle_e.swSketchOverdefiningDimsSetDrivenByDefault);
+                        swApp.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swSketchOverdefiningDimsPromptToSetState, false);
+                        swApp.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swSketchOverdefiningDimsSetDrivenByDefault, true);
+                        restoreOverdefPrefs = true;
+                    }
                 }
                 catch (Exception ex)
                 {
-                    Debug.WriteLine("[MAKE HOLE] AddPathLengthDim failed: " + ex.Message);
+                    Debug.WriteLine("[MAKE HOLE] Suppress overdefining prompt failed: " + ex.Message);
                 }
-                if (val == null)
+                try
                 {
-                    model.ClearSelection2(All: true);
-                    if (!SelectSketchSegment(sketchSegment, append: false))
+                    // Skip AddPathLengthDim for arcs and lines: when it returns null it leaves
+                    // the Path Length command active (runCmd=-999), which blocks SketchPoint.Select4.
+                    if (isArcSegment && sketchSegment is SketchArc arcSeg && arcSeg.IsCircle() == 0)
                     {
-                        Debug.WriteLine("[MAKE HOLE] Length dimension fallback skip. Select segment failed.");
-                        return null;
+                        SketchPoint arcStart = arcSeg.GetStartPoint2() as SketchPoint;
+                        SketchPoint arcEnd = arcSeg.GetEndPoint2() as SketchPoint;
+                        if (arcStart != null && arcEnd != null)
+                        {
+                            model.ClearSelection2(All: true);
+                            if (SelectSketchPoint(arcStart, append: false)
+                                && SelectSketchPoint(arcEnd, append: true)
+                                && SelectSketchSegment(sketchSegment, append: true))
+                            {
+                                val = model.AddDimension2(array[0], array[1], array[2]) as DisplayDimension;
+                            }
+                            if (val == null)
+                            {
+                                model.ClearSelection2(All: true);
+                                if (SelectSketchSegment(sketchSegment, append: false)
+                                    && SelectSketchPoint(arcStart, append: true)
+                                    && SelectSketchPoint(arcEnd, append: true))
+                                {
+                                    val = model.AddDimension2(array[0], array[1], array[2]) as DisplayDimension;
+                                }
+                            }
+                            Debug.WriteLine("[MAKE HOLE] Length dimension uses arc-length AddDimension2. ok=" + (val != null));
+                        }
                     }
-                    val = model.AddDimension2(array[0], array[1], array[2]) as DisplayDimension;
-                    Debug.WriteLine("[MAKE HOLE] Length dimension fallback uses AddDimension2.");
+                    else if (!isArcSegment && !isLineSegment)
+                    {
+                        try
+                        {
+                            val = model.Extension.AddPathLengthDim(array[0], array[1], array[2]) as DisplayDimension;
+                            pathLengthDimension = val != null;
+                            Debug.WriteLine("[MAKE HOLE] AddPathLengthDim result=" + pathLengthDimension);
+                        }
+                        catch (Exception ex)
+                        {
+                            Debug.WriteLine("[MAKE HOLE] AddPathLengthDim failed: " + ex.Message);
+                        }
+                    }
+                    if (val == null && !isArcSegment)
+                    {
+                        model.ClearSelection2(All: true);
+                        if (!SelectSketchSegment(sketchSegment, append: false))
+                        {
+                            Debug.WriteLine("[MAKE HOLE] Length dimension fallback skip. Select segment failed.");
+                            return null;
+                        }
+                        val = model.AddDimension2(array[0], array[1], array[2]) as DisplayDimension;
+                        Debug.WriteLine("[MAKE HOLE] Length dimension fallback uses AddDimension2.");
+                    }
+                }
+                finally
+                {
+                    if (restoreOverdefPrefs && swApp != null)
+                    {
+                        try
+                        {
+                            swApp.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swSketchOverdefiningDimsPromptToSetState, prevOverdefPrompt);
+                            swApp.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swSketchOverdefiningDimsSetDrivenByDefault, prevOverdefDriven);
+                        }
+                        catch (Exception ex)
+                        {
+                            Debug.WriteLine("[MAKE HOLE] Restore overdefining prompt failed: " + ex.Message);
+                        }
+                    }
+                    RestoreInputDimensionOnCreate(model, restoreInputDim, prevInputDim);
                 }
                 DisplayDimension displayDimension = val;
                 Dimension dimension = null;
@@ -6299,10 +6411,26 @@ namespace ADDIN.Commands
                 catch
                 {
                 }
-                double expectedMm = ((lastCalculatedPatternUsableLength > 1E-06) ? (lastCalculatedPatternUsableLength * 1000.0) : 0.0);
-                if (IsBadCurveLengthDimension(equationDimensionName, dimensionMm, expectedMm))
+                bool isWrongDimType = false;
+                if (displayDimension != null)
                 {
-                    Debug.WriteLine("[MAKE HOLE] Length dimension rejected but kept visible for inspection. type=" + (pathLengthDimension ? "PathLength" : "Fallback") + ", name=" + equationDimensionName + ", value=" + dimensionMm.ToString("0.###", CultureInfo.InvariantCulture) + "mm, expected=" + expectedMm.ToString("0.###", CultureInfo.InvariantCulture) + "mm");
+                    try
+                    {
+                        int dimType = displayDimension.Type2;
+                        isWrongDimType = dimType == (int)swDimensionType_e.swRadialDimension
+                            || dimType == (int)swDimensionType_e.swDiameterDimension
+                            || dimType == (int)swDimensionType_e.swAngularDimension
+                            || (isArcSegment && dimType != (int)swDimensionType_e.swArcLengthDimension);
+                    }
+                    catch
+                    {
+                    }
+                }
+                double expectedMm = ((lastCalculatedPatternUsableLength > 1E-06) ? (lastCalculatedPatternUsableLength * 1000.0) : 0.0);
+                if (isWrongDimType || IsBadCurveLengthDimension(equationDimensionName, dimensionMm, expectedMm))
+                {
+                    Debug.WriteLine("[MAKE HOLE] Length dimension rejected and removed. type=" + (pathLengthDimension ? "PathLength" : "Fallback") + ", wrongDimType=" + isWrongDimType + ", name=" + equationDimensionName + ", value=" + dimensionMm.ToString("0.###", CultureInfo.InvariantCulture) + "mm, expected=" + expectedMm.ToString("0.###", CultureInfo.InvariantCulture) + "mm");
+                    TryDeleteDisplayDimension(model, displayDimension);
                     model.ClearSelection2(All: true);
                     return null;
                 }
@@ -7319,7 +7447,9 @@ namespace ADDIN.Commands
             }
             string text = Math.Round(maxPitchMm, 3, MidpointRounding.AwayFromZero).ToString("0.###", CultureInfo.InvariantCulture);
             string text2 = FormatPatternLengthReference(lengthDimensionName, lengthReferenceIsExpression);
-            return "=IIF((" + text2 + "/ROUND(" + text2 + "/" + text + ",0))<=" + text + ",ROUND(" + text2 + "/" + text + "+1,0),ROUND(" + text2 + "/" + text + "+2,0))";
+            // Keep leading IIF((<len>/<pitch>... for TryParsePatternLengthReference compatibility.
+            // Use INT instead of ROUND to avoid VBA banker's rounding at .5 and divide-by-zero when len < pitch/2.
+            return "=IIF((" + text2 + "/" + text + ")<=1,2,IIF(((" + text2 + "/" + text + ")-INT(" + text2 + "/" + text + "))<=0.000001,INT(" + text2 + "/" + text + ")+1,INT(" + text2 + "/" + text + ")+2))";
         }
 
         private string BuildPatternSpacingEquation(string patternDimensionName, string lengthDimensionName, double maxPitchMm, bool lengthReferenceIsExpression)
@@ -7370,6 +7500,14 @@ namespace ADDIN.Commands
                 if (equationMgr == null)
                 {
                     return false;
+                }
+                try
+                {
+                    if (!equationMgr.AutomaticRebuild) equationMgr.AutomaticRebuild = true;
+                    if (!equationMgr.AutomaticSolveOrder) equationMgr.AutomaticSolveOrder = true;
+                }
+                catch
+                {
                 }
                 string targetLeft = ExtractNormalizedEquationLeftSide(equation);
                 int num = 0;
@@ -8295,7 +8433,7 @@ namespace ADDIN.Commands
 
                         Debug.WriteLine("[MAKE HOLE] " + diagnosticMsg);
 
-                        return model.FeatureManager.HoleWizard5(
+                        Feature feature = model.FeatureManager.HoleWizard5(
                             genericHoleType,
                             (int)swWzdHoleStandards_e.swStandardAnsiMetric,
                             (int)swWzdHoleStandardFastenerTypes_e.swStandardAnsiMetricDrillSizes,
@@ -8313,6 +8451,13 @@ namespace ADDIN.Commands
                             AssemblyFeatureScope: false,
                             AutoSelectComponents: false,
                             PropagateFeatureToParts: false);
+                        if (feature != null && length > diameter + 1E-06)
+                        {
+                            string schemeApplyMsg;
+                            SlotSchemeOverride.TryEnsureSlotFeatureOverallScheme(swApp, model, feature, out schemeApplyMsg);
+                            Debug.WriteLine("[MAKE HOLE] " + schemeApplyMsg);
+                        }
+                        return feature;
                     }
                 }
                 else
@@ -17775,6 +17920,12 @@ namespace ADDIN.Commands
                             AssemblyFeatureScope: !partAllBodies,
                             AutoSelectComponents: !partAllBodies,
                             PropagateFeatureToParts: false);
+                        if (feature != null && slotLengthM > diameterM + 1E-06)
+                        {
+                            string schemeApplyMsg;
+                            SlotSchemeOverride.TryEnsureSlotFeatureOverallScheme(swApp, model, feature, out schemeApplyMsg);
+                            Debug.WriteLine("[REPAIR HOLE] " + schemeApplyMsg);
+                        }
                     }
                 }
                 else

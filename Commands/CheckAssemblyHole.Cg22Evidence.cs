@@ -472,7 +472,7 @@ namespace ADDIN.Commands
                     "BREP_SOLID_ON_AXIS")
                 .OrderBy(x => x.Id))
             {
-                Debug.WriteLine(string.Format(
+                WriteDetail(string.Format(
                     CultureInfo.InvariantCulture,
                     "[CG22][SOLID] ID={0} Hole={1} " +
                     "Source={2} Target={3} " +
@@ -499,7 +499,7 @@ namespace ADDIN.Commands
 
             foreach (var r in focus)
             {
-                Debug.WriteLine(string.Format(
+                WriteDetail(string.Format(
                     CultureInfo.InvariantCulture,
                     "[CG22][FOCUS] ID={0} Hole={1} " +
                     "Source={2} Target={3} " +
@@ -517,7 +517,7 @@ namespace ADDIN.Commands
                     r.NearestTargetAxisRadialMm,
                     r.NearestTargetAxisAngleDeg));
 
-                Debug.WriteLine(
+                WriteDetail(
                     "[CG22][WORLD] ID=" + r.Id +
                     " CENTER_MM=" +
                     (r.Cg22SourceCenterWorldMm ?? "NULL") +
@@ -528,7 +528,7 @@ namespace ADDIN.Commands
                     " EXIT_MM=" +
                     (r.Cg22HitExitWorldMm ?? "NULL"));
 
-                Debug.WriteLine(
+                WriteDetail(
                     "[CG22][NORMAL] ID=" + r.Id +
                     " NORMAL=" +
                     (r.Cg22EntryNormalWorld ?? "NULL") +
@@ -545,7 +545,7 @@ namespace ADDIN.Commands
                                 CultureInfo.InvariantCulture)
                         : "NOT_AVAILABLE"));
 
-                Debug.WriteLine(string.Format(
+                WriteDetail(string.Format(
                     CultureInfo.InvariantCulture,
                     "[CG22][PROBES] ID={0} RadiusMm={1:F3} " +
                     "Solid={2} Void={3} Unknown={4} " +
@@ -557,7 +557,7 @@ namespace ADDIN.Commands
                     r.Cg22ProbeUnknownCount,
                     r.Cg22ProbeStatus ?? "NULL"));
 
-                Debug.WriteLine(
+                WriteDetail(
                     "[CG22][RESULT] ID=" + r.Id +
                     " GeometryStatus=" +
                     (r.Cg22GeometryStatus ?? "NULL") +

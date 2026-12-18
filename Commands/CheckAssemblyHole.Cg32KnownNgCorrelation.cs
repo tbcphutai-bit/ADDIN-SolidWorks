@@ -276,12 +276,12 @@ namespace ADDIN.Commands
                     "[CG32][STATE] {0}={1}", g.Key, g.Count()));
             foreach (var g in p1.GroupBy(x => new { x.SourceOccurrence, x.TargetOccurrence })
                 .OrderByDescending(x => x.Count()).ThenBy(x => x.Key.SourceOccurrence))
-                Debug.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                WriteDetail(string.Format(CultureInfo.InvariantCulture,
                     "[CG32][PAIR] Source={0} Target={1} P1={2} CandidateIds={3}",
                     g.Key.SourceOccurrence, g.Key.TargetOccurrence, g.Count(),
                     string.Join(",", g.Select(x => x.Id.ToString(CultureInfo.InvariantCulture)).ToArray())));
             foreach (CheckHoleCg2ExpectedHoleRow row in p1)
-                Debug.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                WriteDetail(string.Format(CultureInfo.InvariantCulture,
                     "[CG32][ROW] Id={0} Source={1} Target={2} Hole={3} State={4} LinkedNg={5} Label={6} RadialMm={7:F3} HoleIntent=UNVERIFIED Verdict=REVIEW_ONLY",
                     row.Id, row.SourceOccurrence, row.TargetOccurrence,
                     row.SourceHoleLabel, row.Cg32State, row.Cg32LinkedNg,

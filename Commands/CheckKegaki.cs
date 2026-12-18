@@ -863,38 +863,11 @@ namespace ADDIN.Commands
                     return result;
                 }
 
-                BendAllowanceInfo bendAllowance = BendAllowanceInfo.Capture(customAllowanceObj);
-                bool effectiveUseDefault = useDefault;
-                BendAllowanceInfo effectiveAllowance = null;
-                if (!useDefault)
-                {
-                    effectiveAllowance = bendAllowance;
-                }
-                else
-                {
-                    // Trong SOLIDWORKS, OneBend con nằm dưới EdgeFlange (hoặc feature bend cha)
-                    // thường báo UseDefaultBendAllowance = true ngay cả khi feature cha đã đặt
-                    // Custom Bend Allowance riêng. Kế thừa đúng override của feature cha trước
-                    // khi rơi về mặc định của Sheet-Metal.
-                    BendAllowanceInfo parentOverride;
-                    string inheritedParentName;
-                    if (TryReadParentBendOverride(feature, parentByChildId, out parentOverride, out inheritedParentName))
-                    {
-                        effectiveUseDefault = false;
-                        bendAllowance = parentOverride;
-                        effectiveAllowance = parentOverride;
-                        Debug.WriteLine("[CHECK KEGAKI] bend=" + result.BendName
-                            + " inherited CustomBendAllowance from parent=" + inheritedParentName
-                            + ": " + parentOverride.Summary());
-                    }
-                    else
-                    {
-                        effectiveAllowance = ResolveUniqueStoredDefaultAllowance(defaults);
-                    }
-                }
-
+                bool effectiveUseDefault;
+                BendAllowanceInfo bendAllowance = ResolveEffectiveAllowance(feature, useDefault,
+                    BendAllowanceInfo.Capture(customAllowanceObj), parentByChildId, defaults, out effectiveUseDefault);
                 result.IsOverride = !effectiveUseDefault;
-                result.EffectiveAllowance = effectiveAllowance;
+                result.EffectiveAllowance = bendAllowance;
                 result.EffectiveBendSetting = result.EffectiveAllowance == null
                     ? "Khong xac dinh" : result.EffectiveAllowance.Summary();
 
@@ -905,10 +878,7 @@ namespace ADDIN.Commands
                 if (IsLargeRadius(result.RadiusMm))
                 {
                     result.IsLargeRadiusBend = true;
-                    bool isKFactor05 = result.EffectiveAllowance != null
-                        && result.EffectiveAllowance.IsKFactorSetting()
-                        && result.EffectiveAllowance.HasKFactor
-                        && Math.Abs(result.EffectiveAllowance.KFactor - 0.5) <= 0.005;
+                    bool isKFactor05 = result.EffectiveAllowance != null && result.EffectiveAllowance.HasArcKFactor();
                     result.IsOverride = true;
                     if (result.EffectiveAllowance == null
                         || string.IsNullOrWhiteSpace(result.EffectiveAllowance.TypeName)
@@ -1627,7 +1597,7 @@ namespace ADDIN.Commands
             }
         }
 
-        private static int SafeFeatureId(Feature feature)
+        internal static int SafeFeatureId(Feature feature)
         {
             if (feature == null)
                 return 0;
@@ -1739,6 +1709,26 @@ namespace ADDIN.Commands
             return false;
         }
 
+        // A child OneBend can inherit its parent's custom allowance even when
+        // UseDefaultBendAllowance is true. Only then fall back to the sheet.
+        internal static BendAllowanceInfo ResolveEffectiveAllowance(Feature feature, bool useDefault,
+            BendAllowanceInfo local, Dictionary<int, Feature> parents, List<BendAllowanceInfo> defaults,
+            out bool usesSheet)
+        {
+            usesSheet = false;
+            if (!useDefault) return local;
+
+            BendAllowanceInfo inherited;
+            string parentName;
+            if (TryReadParentBendOverride(feature, parents, out inherited, out parentName))
+            {
+                Debug.WriteLine("[BEND] inherited CustomBendAllowance from " + parentName + ": " + inherited?.Summary());
+                return inherited;
+            }
+            usesSheet = true;
+            return ResolveUniqueStoredDefaultAllowance(defaults);
+        }
+
         private static bool TryReadParentBendOverride(
             Feature bendFeature,
             Dictionary<int, Feature> parentByChildId,
@@ -1764,8 +1754,7 @@ namespace ADDIN.Commands
                     bool parentUseDefault;
                     BendAllowanceInfo candidate;
                     if (TryReadFeatureBendAllowance(parent, out parentUseDefault, out candidate)
-                        && !parentUseDefault
-                        && candidate != null)
+                        && !parentUseDefault) // An unreadable override still masks the sheet default.
                     {
                         parentAllowance = candidate;
                         parentFeatureName = SafeFeatureName(parent);
@@ -1904,7 +1893,7 @@ namespace ADDIN.Commands
             catch { return false; }
         }
 
-        private static bool IsLargeRadius(double radiusMm)
+        internal static bool IsLargeRadius(double radiusMm)
         {
             return radiusMm > 0.2 + 0.001;
         }
@@ -2265,6 +2254,12 @@ namespace ADDIN.Commands
             string type = (TypeName ?? "").ToLowerInvariant();
             return (type.Contains("bendtable") || (type.Contains("bend") && type.Contains("table")))
                 && !string.IsNullOrWhiteSpace(BendTableFile);
+        }
+
+        internal bool HasArcKFactor()
+        {
+            const double target = 0.5, tolerance = 0.005;
+            return IsKFactorSetting() && HasKFactor && KFactor >= target - tolerance && KFactor <= target + tolerance;
         }
 
         public bool IsKFactorSetting()

@@ -125,12 +125,17 @@ namespace ADDIN.Commands
             int recovered = 0;
             foreach (var pair in proposals)
             {
+                double outsideSlot = OutsideSlot(pair.Round, pair.Slot);
                 if (roundChoices[pair.Round].Count() != 1 || slotChoices[pair.Slot].Count() != 1)
                 {
-                    review.Add(pair.Round);
+                    bool reliableAngle = pair.Round.Source != HoleSource.RecoveredDeformed
+                        && pair.Slot.Source != HoleSource.RecoveredDeformed;
+                    if (outsideSlot > PositionToleranceM || reliableAngle
+                        && AxisAngleDeg(pair.Round.Direction, pair.Slot.Direction) > AngleToleranceDeg)
+                        review.Add(pair.Round);
                     continue;
                 }
-                var stack = new HoleStack { OutsideSlotM = OutsideSlot(pair.Round, pair.Slot) };
+                var stack = new HoleStack { OutsideSlotM = outsideSlot };
                 stack.Holes.Add(pair.Round);
                 stack.Holes.Add(pair.Slot);
                 stacks.Add(stack);

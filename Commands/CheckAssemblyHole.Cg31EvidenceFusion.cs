@@ -150,7 +150,7 @@ namespace ADDIN.Commands
                 .ThenBy(g => g.Key.SourceOccurrence, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(g => g.Key.TargetOccurrence, StringComparer.OrdinalIgnoreCase))
             {
-                Debug.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                WriteDetail(string.Format(CultureInfo.InvariantCulture,
                     "[CG31][PAIR] Source={0} Target={1} P1={2} P2={3} CandidateIds={4}",
                     pair.Key.SourceOccurrence, pair.Key.TargetOccurrence,
                     pair.Count(x => x.Cg31ReviewPriority == 1),
@@ -169,7 +169,7 @@ namespace ADDIN.Commands
                         1000 * row.Cg23EntryWorldM[2], 1000 * row.Cg23ExitWorldM[0],
                         1000 * row.Cg23ExitWorldM[1], 1000 * row.Cg23ExitWorldM[2]);
                 }
-                Debug.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                WriteDetail(string.Format(CultureInfo.InvariantCulture,
                     "[CG31][P1_ROW] Id={0} Source={1} Target={2} Hole={3} {4} State={5}",
                     row.Id, row.SourceOccurrence, row.TargetOccurrence,
                     row.SourceHoleLabel, p, row.Cg31State));

@@ -10,7 +10,7 @@ using SolidWorks.Interop.swconst;
 
 namespace ADDIN.Commands.Kadai
 {
-    // Principal-axis sections in panel Part coordinates, displayed in the active model.
+    // Grid and guide sections in the layout frame, displayed in the active model.
     internal sealed partial class KadaiPreviewBackend : IKadaiCadBackend, IDisposable
     {
         internal sealed class SlottedLayout
@@ -257,6 +257,76 @@ namespace ADDIN.Commands.Kadai
             return false;
         }
 
+        internal KadaiGuidePath CaptureGuidePath(KadaiPanelSource panel, int mark)
+        {
+            CheckThread();
+            if (!IsSourceCurrent(panel)) throw new InvalidOperationException("Panel đã thay đổi. Chọn lại mặt.");
+            var selection = (SelectionMgr)panel.DocumentTransient.SelectionManager;
+            int count = selection.GetSelectedObjectCount2(mark);
+            if (count == 0) throw new InvalidOperationException("Chọn cạnh panel hoặc đường Sketch 3D theo thứ tự.");
+            var guide = new KadaiGuidePath();
+            for (int i = 1; i <= count; i++)
+            {
+                object item = selection.GetSelectedObject6(i, mark);
+                var component = selection.GetSelectedObjectsComponent3(i, mark) as Component2;
+                double[] pose = null;
+                if (component != null && !component.IsRoot())
+                {
+                    var owner = panel.Faces.FirstOrDefault(f => f.PanelComponent != null &&
+                        app.IsSame(f.PanelComponent, component) == (int)swObjectEquality.swObjectSame);
+                    if (owner == null)
+                        throw new InvalidOperationException("Chọn đường dẫn trên chi tiết panel đã chọn hoặc Sketch 3D của Assembly.");
+                    pose = owner.ComponentPlacement;
+                    if (item is Edge)
+                        item = owner.PanelPart.Extension.GetCorrespondingEntity2(item);
+                }
+                if (item is Edge edge)
+                {
+                    var curve = edge.GetCurve() as Curve;
+                    var range = edge.GetCurveParams3();
+                    if (range == null) throw new InvalidOperationException("Không đọc được giới hạn cạnh dẫn.");
+                    guide.Append(curve, range.UMinValue, range.UMaxValue, pose, panel.LayoutPlacement);
+                }
+                else if (item is SketchSegment segment && segment.GetSketch() is Sketch sketch && sketch.Is3D())
+                {
+                    var curve = segment.GetCurve() as Curve;
+                    double length = segment.GetLength();
+                    bool Matches(Curve c, out double min, out double max)
+                    {
+                        min = max = 0;
+                        return c != null && c.GetEndParams(out min, out max, out _, out _) && max > min &&
+                            Math.Abs(c.GetLength3(min, max) - length) <= Math.Max(1e-7, length * 1e-7);
+                    }
+                    // GetCurve can return the unbounded support line or the whole circle.
+                    // Trim to the picked sketch endpoints and verify the retained interval.
+                    if (!Matches(curve, out double start, out double finish))
+                    {
+                        SketchPoint a, b;
+                        if (segment is SketchLine line)
+                        {
+                            a = (SketchPoint)line.GetStartPoint2();
+                            b = (SketchPoint)line.GetEndPoint2();
+                        }
+                        else if (segment is SketchArc arc)
+                        {
+                            a = (SketchPoint)arc.GetStartPoint2();
+                            b = (SketchPoint)arc.GetEndPoint2();
+                        }
+                        else throw new InvalidOperationException("Không xác định được giới hạn đoạn Sketch 3D.");
+                        var trimmed = curve?.CreateTrimmedCurve2(a.X, a.Y, a.Z, b.X, b.Y, b.Z);
+                        if (!Matches(trimmed, out start, out finish))
+                            trimmed = curve?.CreateTrimmedCurve2(b.X, b.Y, b.Z, a.X, a.Y, a.Z);
+                        if (!Matches(trimmed, out start, out finish))
+                            throw new InvalidOperationException("Chiều dài đường dẫn khác với đoạn Sketch 3D đã chọn.");
+                        curve = trimmed;
+                    }
+                    guide.Append(curve, start, finish, pose, panel.LayoutPlacement);
+                }
+                else throw new InvalidOperationException("Chọn cạnh panel hoặc đường trong Sketch 3D.");
+            }
+            return guide;
+        }
+
         internal static (double First, double Last) ProjectPanelStations(KadaiPanelSource panel, KadaiBaseDatum datum,
             KadaiRibDirection direction, KadaiStationPoints points, double thicknessMm)
         {
@@ -393,7 +463,7 @@ namespace ADDIN.Commands.Kadai
             var settings = plan.Settings;
             int h = settings.HeightAxis, sign = settings.HeightSign, u = UAxis(h), v = VAxis(h);
             var results = new List<KadaiProfile3D>();
-            foreach (var rib in plan.LongRibs.Concat(plan.CrossRibs))
+            foreach (var rib in plan.LongRibs.Concat(plan.CrossRibs).Where(item => item.BraceOwner == null))
             {
                 bool longitudinal = rib.Direction == KadaiRibDirection.Longitudinal;
                 int along = longitudinal ? v : u, across = longitudinal ? u : v;
@@ -401,15 +471,80 @@ namespace ADDIN.Commands.Kadai
                 double span = (longitudinal ? settings.LengthZmm : settings.LengthXmm) * .001;
                 double fixedCoordinate = ((longitudinal ? settings.OriginUmm : settings.OriginVmm) + rib.CoordinateMm) * .001;
                 bool followsPanel = datum == null || rib.Direction == settings.PanelRibDirection;
+                double thickness = (longitudinal ? settings.LongThicknessMm : settings.CrossThicknessMm) * .001;
+                var guide = rib.Guide;
+                var sectionFrame = panel.LayoutPlacement;
+                var sectionFaces = faces;
+                double sectionStation = fixedCoordinate;
+                if (guide != null)
+                {
+                    // Keep the existing section solver in (along, height, across) coordinates.
+                    // Rotate only its frame. Heights and the base plane remain unchanged.
+                    var axes = new[] { Unit(0), Unit(1), Unit(2) };
+                    axes[across] = guide.Normal;
+                    axes[along] = guide.Along;
+                    sectionFrame = axes.SelectMany(axis => IntoPanelFrame(axis, panel.LayoutPlacement, null, false))
+                        .Concat(IntoPanelFrame(new double[3], panel.LayoutPlacement, null, true))
+                        .Concat(new[] { 1d, 0, 0, 0 }).ToArray();
+                    double[] Local(double[] point) => IntoPanelFrame(point, panel.LayoutPlacement, sectionFrame, true);
+                    var origin = Local(guide.Point);
+                    fixedCoordinate = origin[across];
+                    var limits = GuideLimits(rib, settings, Local, along, across, thickness);
+                    start = limits.Left;
+                    span = limits.Right - start;
+                    sectionFaces = faces.Select(f => (f.Source, f.Face, f.Sheet, Bounds: LocalBounds(f.Bounds, Local))).ToArray();
+                    // The native cut lies on the Z=0 stock face, half a thickness away from the center.
+                    double side = (along + 1) % 3 == h ? sign : -sign;
+                    sectionStation = fixedCoordinate + side * thickness * .5;
+                }
                 List<double[]> samples;
                 bool hasPanelContact = false;
+                bool reverseStock = false;
+                bool useBothSkins = false;
                 int[] faceIndices = null;
                 double tolerance = Math.Min(settings.PreviewChordToleranceMm * .001, .000025);
                 List<double[]> Contact(double first, double last)
                 {
-                    var contact = ConnectedPanelSection(faces, panel.LayoutPlacement, modeler, rib.Id, h, along,
-                        across, sign, fixedCoordinate, first, last, tolerance, out faceIndices, sectionOffset);
-                    foreach (var point in contact) point[h] -= sign * settings.GapToPanelMm * .001;
+                    var contact = ConnectedPanelSection(sectionFaces, sectionFrame, modeler, rib.Id, h, along,
+                        across, sign, sectionStation, first, last, tolerance, out faceIndices, sectionOffset);
+                    if (guide != null)
+                    {
+                        // The guide can be traversed uphill or downhill. Compare the two actual
+                        // stock skins including their straight extensions. Reversing the local X
+                        // axis puts the native Z=0 sketch on the other skin without moving the web.
+                        var back = ConnectedPanelSection(sectionFaces, sectionFrame, modeler, rib.Id, h, along,
+                            across, sign, 2 * fixedCoordinate - sectionStation, first, last, tolerance,
+                            out int[] backFaces, sectionOffset);
+                        double Area(List<double[]> points)
+                        {
+                            if (points.Count == 0) return double.PositiveInfinity;
+                            double area = (points[0][along] - first) * points[0][h] +
+                                (last - points.Last()[along]) * points.Last()[h];
+                            for (int i = 1; i < points.Count; i++)
+                                area += (points[i][along] - points[i-1][along]) * (points[i][h] + points[i-1][h]) / 2;
+                            return sign * area;
+                        }
+                        var mixed = contact.Count == 0 || back.Count == 0 ? null : KadaiPanelContact.SwitchSkins(
+                            new List<(int, double[][])> { (0, contact.ToArray()) },
+                            new List<(int, double[][])> { (1, back.ToArray()) }, along, h, sign);
+                        if (mixed != null)
+                        {
+                            useBothSkins = true;
+                            faceIndices = faceIndices.Union(backFaces).ToArray();
+                            contact = mixed.SelectMany((p, i) => p.Points.Skip(i == 0 ? 0 : 1)).ToList();
+                        }
+                        else if (Area(back) < Area(contact) - 1e-12)
+                        {
+                            reverseStock = true;
+                            contact = back;
+                            faceIndices = backFaces;
+                        }
+                    }
+                    foreach (var point in contact)
+                    {
+                        point[h] -= sign * settings.GapToPanelMm * .001;
+                        point[across] = fixedCoordinate;
+                    }
                     return contact;
                 }
                 var vNotches = Array.Empty<KadaiPanelVNotch>();
@@ -426,12 +561,20 @@ namespace ADDIN.Commands.Kadai
                         point[h] = datum.PlaneCoordinateMm * .001;
                         point[along] = coordinate;
                         point[across] = fixedCoordinate;
-                        var onBase = IntoPanelFrame(point, panel.LayoutPlacement, datum.Source.ComponentPlacement, true);
-                        if (!IsOnFace(baseFace, onBase)) return null;
+                        bool Supported(double shift)
+                        {
+                            point[across] = fixedCoordinate + shift;
+                            return IsOnFace(baseFace, IntoPanelFrame(point, sectionFrame, datum.Source.ComponentPlacement, true));
+                        }
+                        if (!Supported(0) || (guide != null && (!Supported(-thickness/2) || !Supported(thickness/2)))) return null;
+                        point[across] = fixedCoordinate;
                         point[h] += sign * straightHeightMm * .001;
                         return point;
                     };
-                    var baseSection = TraceSection(baseAt, start, start + span, along, h, 0, sectionIntervals);
+                    var baseSection = guide == null
+                        ? TraceSection(baseAt, start, start + span, along, h, 0, sectionIntervals)
+                        : TraceGuideBase(baseAt, start, start + span, along,
+                            IntoPanelFrame(guide.Point, panel.LayoutPlacement, sectionFrame, true)[along], rib.Id);
                     if (baseSection.Count == 0)
                         throw new InvalidOperationException(rib.Id + " nằm ngoài mặt base. Kiểm tra khoảng chừa.");
                     samples = baseSection;
@@ -439,6 +582,8 @@ namespace ADDIN.Commands.Kadai
                     {
                         double first = baseSection[0][along], last = baseSection[1][along];
                         var contact = Contact(first, last);
+                        if (guide != null && contact.Count == 0)
+                            throw new InvalidOperationException(rib.Id + ": đường dẫn không gặp panel trên tấm. Kiểm tra cạnh dẫn và khoảng chừa.");
                         if (contact.Count > 0)
                         {
                             hasPanelContact = true;
@@ -462,6 +607,14 @@ namespace ADDIN.Commands.Kadai
                 if (samples.Any(p => sign * p[h] <= bottom + .0001))
                     throw new InvalidOperationException(rib.Id + ": mặt đế ở sai phía panel hoặc quá sát. Kiểm tra hướng cao và mặt đế.");
                 var heightDirection = Unit(h); heightDirection[h] = sign;
+                var alongDirection = guide?.Along ?? Unit(along);
+                if (reverseStock)
+                {
+                    samples.Reverse();
+                    alongDirection = alongDirection.Select(value => -value).ToArray();
+                    vNotches = vNotches.Reverse().Select(n => new KadaiPanelVNotch(!n.AtStart,
+                        samples.First()[along] - samples.Last()[along] - n.X, n.Y)).ToArray();
+                }
                 var profile = new KadaiProfile3D { RibId = rib.Id, Direction = rib.Direction,
                     HasPanelContact = hasPanelContact,
                     PanelFaceIndices = faceIndices,
@@ -469,37 +622,157 @@ namespace ADDIN.Commands.Kadai
                     PanelVNotches = vNotches,
                     FootWidth = settings.FootWidth(rib.Direction),
                     ReverseFoot = settings.ReverseFoot(rib.Direction),
-                    ThicknessMeters = (longitudinal ? settings.LongThicknessMm : settings.CrossThicknessMm) * .001,
-                    ExtrusionDirection = Unit(across), AlongDirection = Unit(along), HeightDirection = heightDirection,
+                    ThicknessMeters = thickness, FollowsGuide = guide != null, UseBothSkins = useBothSkins,
+                    ExtrusionDirection = guide?.Normal ?? Unit(across), AlongDirection = alongDirection, HeightDirection = heightDirection,
                     Closed = true, ValidationMessage = "Panel section midpoint tolerance " + settings.PreviewChordToleranceMm + " mm." };
                 profile.PointsWorldMeters.AddRange(samples);
                 var bottomEnd = (double[])samples.Last().Clone(); bottomEnd[h] = sign * bottom;
                 var bottomStart = (double[])samples.First().Clone(); bottomStart[h] = sign * bottom;
                 profile.PointsWorldMeters.Add(bottomEnd); profile.PointsWorldMeters.Add(bottomStart);
+                if (guide != null)
+                    for (int i = 0; i < profile.PointsWorldMeters.Count; i++)
+                        profile.PointsWorldMeters[i] = IntoPanelFrame(profile.PointsWorldMeters[i], sectionFrame, panel.LayoutPlacement, true);
                 results.Add(profile);
             }
             if (datum != null && results.All(profile => !profile.HasPanelContact))
                 throw new InvalidOperationException("Các mặt panel chưa giao với gân nào. Kiểm tra mặt đã chọn và phương bám panel.");
+            if (settings.Braces != null)
+            {
+                var owners = results.ToDictionary(web => web.RibId);
+                foreach (var rib in plan.LongRibs.Concat(plan.CrossRibs).Where(item => item.BraceOwner != null))
+                    results.Add(BuildBrace(rib, owners[rib.BraceOwner.Id], settings,
+                        point => IsOnFace(baseFace, IntoPanelFrame(point, panel.LayoutPlacement, datum.Source.ComponentPlacement, true))));
+                KadaiJointGeometry.CheckBraceClearance(results);
+            }
             return results;
+        }
+
+        private static KadaiProfile3D BuildBrace(KadaiRibPosition rib, KadaiProfile3D web, KadaiRequest settings,
+            Func<double[], bool> onBase)
+        {
+            var config = settings.Braces;
+            var guide = rib.BraceOwner.Guide;
+            var axis = guide.Along;
+            var run = guide.Normal.Select(x => rib.ReverseBrace ? -x : x).ToArray();
+            var bottom = web.PointsWorldMeters;
+            var a = bottom.Last();
+            var b = bottom[bottom.Count - 2];
+            double Project(double[] p) => p.Zip(axis, (x, y) => x * y).Sum();
+            double width = Math.Abs(Project(a) - Project(b));
+            // The stock can be reversed by the panel contact solver. Keep offsets relative
+            // to the same guide edge throughout the bend, including the reversed last pair.
+            var edge = (Project(a) > Project(b)) != config.FlipEdge ? a : b;
+            double offset = rib.BraceOffsetMm * .001;
+            double height = rib.BraceHeightMm * .001;
+            double length = config.LengthMm * .001;
+            double thickness = (rib.Direction == KadaiRibDirection.Longitudinal ?
+                settings.LongThicknessMm : settings.CrossThicknessMm) * .001;
+            string label = rib.Id + " tại " + web.RibId;
+            if (offset < thickness/2 || offset + thickness/2 > width + 1e-8)
+                throw new InvalidOperationException(label + ": tâm gân quá gần hoặc vượt mép tấm. Chỉnh khoảng cách tâm.");
+            var contour = KadaiJointGeometry.LocalPoints(web, settings.BottomMm);
+            double centerX = ReferenceEquals(edge, a) ? offset : width - offset;
+            double left = centerX - thickness/2, right = centerX + thickness/2;
+            for (int i = 1; i < contour.Length - 2; i++)
+            {
+                var p = contour[i-1]; var q = contour[i];
+                if (Math.Max(p[0], q[0]) < left || Math.Min(p[0], q[0]) > right) continue;
+                double Top(double at) => Math.Abs(q[0]-p[0]) < 1e-10 ? Math.Min(p[1], q[1]) :
+                    p[1] + (q[1]-p[1])*Math.Max(0, Math.Min(1, (at-p[0])/(q[0]-p[0])));
+                if (height > Math.Min(Top(left), Top(right)) + 1e-7)
+                    throw new InvalidOperationException(label + ": gân cao hơn biên tấm tại chỗ tỳ. Giảm chiều cao gân.");
+            }
+            double[] At(double s, double h, double side = 0) => Enumerable.Range(0,3).Select(k => edge[k]
+                + axis[k] * ((config.FlipEdge ? offset : -offset) + side)
+                + run[k] * (web.ThicknessMeters/2 + s) + web.HeightDirection[k] * h).ToArray();
+            for (int i = 0; i <= 8; i++)
+                if (!onBase(At(length*i/8, 0, -thickness/2)) || !onBase(At(length*i/8, 0, thickness/2)))
+                    throw new InvalidOperationException(label + ": chân gân ra ngoài đế. Giảm chiều dài hoặc đổi mép đo.");
+            var brace = new KadaiProfile3D { RibId = rib.Id, Direction = rib.Direction, Closed = true,
+                ThicknessMeters = thickness, AlongDirection = run, ExtrusionDirection = axis,
+                HeightDirection = web.HeightDirection };
+            brace.PointsWorldMeters.AddRange(new[] { At(0,height), At(length,height), At(length,0), At(0,0) });
+            return brace;
+        }
+
+        private static double[] LocalBounds(double[] box, Func<double[], double[]> local)
+        {
+            var corners = Enumerable.Range(0, 8).Select(i => local(new[] { box[(i & 1)*3],
+                box[1 + ((i >> 1) & 1)*3], box[2 + ((i >> 2) & 1)*3] })).ToArray();
+            return Enumerable.Range(0, 6).Select(k => k < 3 ? corners.Min(p => p[k]) : corners.Max(p => p[k-3])).ToArray();
+        }
+
+        private static (double Left, double Right) GuideLimits(KadaiRibPosition rib, KadaiRequest settings,
+            Func<double[], double[]> local, int along, int across, double thickness)
+        {
+            var center = local(rib.Guide.Point);
+            double reach = (settings.LengthXmm + settings.LengthZmm) * .001;
+            double left = -reach, right = reach;
+            // Limit converging plates at the bisector of their projected stations. The
+            // whole thickness must remain on its own side, even around a tight bend.
+            foreach (var other in settings.GuideStations)
+            {
+                if (ReferenceEquals(rib.Guide, other)) continue;
+                var p = local(other.Point);
+                double x = p[along] - center[along], z = p[across] - center[across];
+                double distance = Math.Sqrt(x*x + z*z);
+                if (distance <= thickness + SectionJoinTolerance)
+                    throw new InvalidOperationException(rib.Id + ": hai vị trí chiếu xuống đế trùng hoặc quá gần nhau. Chọn một đoạn xoắn ngắn hơn.");
+                double limit = .5 * (distance*distance - Math.Abs(z)*thickness) - distance*SectionJoinTolerance;
+                if (x > 1e-10) right = Math.Min(right, limit / x);
+                if (x < -1e-10) left = Math.Max(left, limit / x);
+            }
+            return (center[along] + left, center[along] + right);
+        }
+
+        private static List<double[]> TraceGuideBase(Func<double, double[]> at, double start, double end, int along,
+            double center, string id)
+        {
+            var anchor = at(center);
+            if (anchor == null) throw new InvalidOperationException(id + ": vị trí trên đường dẫn chiếu ra ngoài mặt đế.");
+            // Use the connected support interval containing this station on a non-convex base.
+            double[] Limit(double stop)
+            {
+                var last = anchor;
+                for (int i = 1; i <= 64; i++)
+                {
+                    double x = center + (stop - center) * i / 64;
+                    var point = at(x);
+                    if (point == null) return Boundary(at, x, last, along);
+                    last = point;
+                }
+                return last;
+            }
+            var a = Limit(start);
+            var b = Limit(end);
+            if (b[along] - a[along] <= SectionJoinTolerance)
+                throw new InvalidOperationException(id + ": không đủ chỗ đặt chân tấm trên đế.");
+            return new List<double[]> { a, b };
         }
 
         internal SlottedLayout BuildBaseLayout(KadaiRequest settings, KadaiPanelSource panel, KadaiBaseDatum datum,
             Action<string> progress = null)
         {
+            if (settings.GuideStations != null && settings.Tubes != null)
+                throw new InvalidOperationException("Tắt tùy chọn tạo ống khi chia pitch theo đường dẫn 3D.");
             if (panel.AdditionalFaces.Length > 0 && settings.Tubes != null)
                 throw new InvalidOperationException("Để tạo gân từ nhiều mặt panel, tắt tùy chọn tạo ống.");
             var request = LayoutOnBase(settings, datum);
             const double depthClearanceMm = .1;
             double straightHeight = request.FixedHeightMm;
             double thickness = Math.Max(request.LongThicknessMm, request.CrossThicknessMm);
-            if (double.IsNaN(straightHeight) || double.IsInfinity(straightHeight) || straightHeight <= 2 * thickness + depthClearanceMm)
-                throw new InvalidOperationException("Chiều cao thanh cố định quá thấp để tạo rãnh ghép.");
-            if (straightHeight >= datum.MinPanelHeightMm - .05)
-                throw new InvalidOperationException("Chiều cao thanh cố định chạm hoặc quá sát panel. Giảm chiều cao.");
-            double seamMm = request.JointHeightMm ?? (straightHeight >= 100 + thickness ? 100 : (straightHeight + depthClearanceMm) / 2);
-            if (double.IsNaN(seamMm) || double.IsInfinity(seamMm) ||
-                seamMm < thickness + depthClearanceMm || seamMm > straightHeight - thickness)
-                throw new InvalidOperationException("Chiều cao rãnh từ mặt đế phải chừa đủ vật liệu ở cả hai phía của thanh đỡ.");
+            double seamMm = 0;
+            if (request.Braces == null)
+            {
+                if (double.IsNaN(straightHeight) || double.IsInfinity(straightHeight) || straightHeight <= 2 * thickness + depthClearanceMm)
+                    throw new InvalidOperationException("Chiều cao thanh cố định quá thấp để tạo rãnh ghép.");
+                if (straightHeight >= datum.MinPanelHeightMm - .05)
+                    throw new InvalidOperationException("Chiều cao thanh cố định chạm hoặc quá sát panel. Giảm chiều cao.");
+                seamMm = request.JointHeightMm ?? (straightHeight >= 100 + thickness ? 100 : (straightHeight + depthClearanceMm) / 2);
+                if (double.IsNaN(seamMm) || double.IsInfinity(seamMm) ||
+                    seamMm < thickness + depthClearanceMm || seamMm > straightHeight - thickness)
+                    throw new InvalidOperationException("Chiều cao rãnh từ mặt đế phải chừa đủ vật liệu ở cả hai phía của thanh đỡ.");
+            }
             var plan = KadaiPlanner.Build(request);
             if (request.Tubes != null) progress?.Invoke("Đang bố trí ống và kiểm tra va chạm…");
             var tubes = request.Tubes == null ? null : CalculateTubes(request.Tubes, panel, datum);
@@ -725,7 +998,7 @@ namespace ADDIN.Commands.Kadai
             return hit;
         }
 
-        private static double[] IntersectTrimmedFace(Face2 face, Surface surface, Modeler modeler,
+        internal static double[] IntersectTrimmedFace(Face2 face, Surface surface, Modeler modeler,
             double[] a, double[] b, double[] direction, double sectionOffset)
         {
             Curve line = null, bounded = null;
@@ -1092,7 +1365,7 @@ namespace ADDIN.Commands.Kadai
                         bodiesToDisplay.Add(rib.RibId + "/foot", (foot, 0xDEC15B, rib.ExtrusionDirection));
                     }
                 }
-                if (bent && !placementOnly)
+                if ((bent || ribs.Any(r => r.FollowsGuide)) && !placementOnly)
                 {
                     var modeler = (Modeler)app.GetModeler();
                     var bodies = ribs.Select(rib => bodiesToDisplay[rib.RibId].Body).ToArray();
@@ -1100,7 +1373,9 @@ namespace ADDIN.Commands.Kadai
                     {
                         object first = null, second = null, overlap = null;
                         if (modeler.CheckInterference3(new[] { bodies[i] }, bodies.Take(i).ToArray(), 0, ref first, ref second, ref overlap))
-                            throw new InvalidOperationException("Cánh L hoặc thân gân giao thể tích ở " + ribs[i].RibId + ". Chỉnh chiều rộng, hướng bẻ hoặc khoảng cách thanh.");
+                            throw new InvalidOperationException(bent
+                                ? "Cánh L hoặc thân gân giao thể tích ở " + ribs[i].RibId + ". Chỉnh chiều rộng, hướng bẻ hoặc khoảng cách thanh."
+                                : ribs[i].RibId + " cấn tấm khác. Kiểm tra khoảng chừa hoặc số tấm.");
                     }
                 }
                 if (tubes != null)

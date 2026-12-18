@@ -409,9 +409,12 @@ namespace ADDIN.UI
             groupGrid.Columns[0].Width = 175;
             groupGrid.Columns[1].AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
             groupGrid.Columns[1].DefaultCellStyle.Font = new Font("Segoe UI", 10F, FontStyle.Bold);
+            groupGrid.Columns[1].DefaultCellStyle.WrapMode = DataGridViewTriState.True;
             groupGrid.Columns[2].Width = 100;
             groupGrid.Columns[2].DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
             groupGrid.Columns[2].HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleCenter;
+            groupGrid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.AllCellsExceptHeaders;
+            groupGrid.RowTemplate.MinimumHeight = 38;
 
             // Right Inspector Grid (Parts in selected group)
             partGrid.Columns.Add("BuhinNo", "Số BOM");
@@ -500,12 +503,11 @@ namespace ADDIN.UI
             try
             {
                 groupGrid.Rows.Clear();
-                foreach (SamePartGroupResult group in displayEntries.Where(group => MatchesFilter(group, activeFilter))
-                    .OrderBy(group => DisplayOrder(GetDisplayStatus(group))))
+                foreach (SamePartGroupResult group in displayEntries.Where(group => MatchesFilter(group, activeFilter)))
                 {
                     string displayStatus = GetDisplayStatus(group);
                     bool isGroup = group.GroupNumber > 0;
-                    string partList = isGroup ? FormatBuhinList(group.Items) : group.Items.Count + " chi tiết";
+                    string partList = isGroup ? FormatBuhinList(group) : group.Items.Count + " chi tiết";
                     int index = groupGrid.Rows.Add(
                         FormatStatusLabel(displayStatus),
                         partList,
@@ -515,7 +517,7 @@ namespace ADDIN.UI
                     row.Cells["Parts"].ToolTipText = partList;
                 }
 
-                groupCountBadge.Text = groupGrid.Rows.Count + (activeFilter == DiagnosticsFilter ? " mục" : " cặp");
+                groupCountBadge.Text = groupGrid.Rows.Count + (activeFilter == DiagnosticsFilter ? " mục" : " nhóm");
 
                 if (groupGrid.Rows.Count > 0)
                     groupGrid.CurrentCell = groupGrid.Rows[0].Cells[0];
@@ -524,15 +526,16 @@ namespace ADDIN.UI
             SelectGroup();
         }
 
-        private static string FormatBuhinList(IEnumerable<SamePartItemResult> items)
+        private static string FormatBuhinList(SamePartGroupResult result)
         {
-            var byNumber = items.GroupBy(item =>
+            var byNumber = result.Items.GroupBy(item =>
             {
                 string id = (item.BuhinNo ?? "").Trim();
                 if (id.Length == 0) id = Path.GetFileName(item.PartPath ?? "");
                 return id.Length == 0 ? "?" : id;
             }, StringComparer.OrdinalIgnoreCase);
-            return string.Join(" ↔ ", byNumber.Select(group =>
+            string separator = result.Status == "CHECK MIRROR" ? " ↔ " : ", ";
+            return string.Join(separator, byNumber.Select(group =>
             {
                 int records = group.Count();
                 if (records == 1) return group.Key;
@@ -540,17 +543,6 @@ namespace ADDIN.UI
                     .Distinct(StringComparer.OrdinalIgnoreCase).Count();
                 return files > 1 ? $"{group.Key} ({files} tệp)" : $"{group.Key} ({records} bản ghi)";
             }));
-        }
-
-        private static int DisplayOrder(string status)
-        {
-            switch (status)
-            {
-                case "SAME FULL": return 0;
-                case "SAME TOLERANCE": return 1;
-                case "CHECK MIRROR": return 2;
-                default: return 3;
-            }
         }
 
         private static string FormatDeviation(SamePartGroupResult group)
@@ -570,15 +562,15 @@ namespace ADDIN.UI
                 if (group == null)
                 {
                     selectedGroupTitle.Text = string.IsNullOrEmpty(activeFilter)
-                        ? "Chưa phát hiện cặp phù hợp"
+                        ? "Chưa phát hiện nhóm phù hợp"
                         : "Chưa có kết quả ở mục này";
                     selectedGroupSubtext.Text = "";
                 }
                 else
                 {
                     selectedGroupTitle.Text = group.GroupNumber > 0
-                        ? "BOM " + FormatBuhinList(group.Items) : FormatStatusLabel(GetDisplayStatus(group));
-                    selectedGroupSubtext.Text = group.GroupNumber > 0 ? "" : group.Items.Count + " chi tiết";
+                        ? "BOM " + FormatBuhinList(group) : FormatStatusLabel(GetDisplayStatus(group));
+                    selectedGroupSubtext.Text = group.Items.Count + " chi tiết";
 
                     foreach (SamePartItemResult item in group.Items)
                     {

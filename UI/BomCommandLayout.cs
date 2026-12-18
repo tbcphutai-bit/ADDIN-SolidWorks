@@ -462,23 +462,12 @@ namespace ADDIN
             LayoutModelMacroCommands();
         }
 
-        private void ShowCheckHoleInspectionReport(string text)
-        {
-            if (IsDisposed || Disposing) return;
-            if (InvokeRequired) { BeginInvoke((Action)(() => ShowCheckHoleInspectionReport(text))); return; }
-            if (checkHoleModeChoice != null && ReferenceEquals(checkHoleResultsView, checkHoleModeChoice)) return;
-            ShowModelInspectionReport(text);
-            if (checkHoleResultsView == null || checkHoleResultsView.IsDisposed) return;
-            modelInspectionReport.Visible = false;
-            checkHoleResultsView.Visible = true;
-            checkHoleResultsView.BringToFront();
-        }
-
         private void ClearModelInspectionReport()
         {
             CloseCheckHoleModeChoice();
             ClearStudInspectionSketch();
-            assemblyHoleChecker?.ClearHolePreview();
+            assemblyHoleChecker?.CloseResults();
+            assemblyHoleChecker = null;
             if (checkHoleResultsView != null && !checkHoleResultsView.IsDisposed) checkHoleResultsView.Visible = false;
             if (modelInspectionReport != null) { modelInspectionReport.Clear(); modelInspectionReport.Visible = false; }
             if (lblCheckAssemblyHoleResult != null) lblCheckAssemblyHoleResult.Visible = true;

@@ -98,6 +98,34 @@ namespace ADDIN.Commands
                     return "Chưa xác minh được Custom Property của Part 3D";
                 case "MANUAL_OR_STATIC":
                     return "Giá trị đọc trên Drawing";
+                case "SHARED_UNIT_DRAWING":
+                    return "Bản vẽ dùng chung (共通図)";
+                case "SHARED_UNIT_DRAWING_AUDIT":
+                    return "Đối chiếu bản vẽ dùng chung (共通図)";
+                case "ASSEMBLY_SHARED_SUMMARY_TABLE":
+                    return "Bảng tổng hợp 合番 dùng chung trên Drawing";
+                case "SHARED_UNIT_ASSEMBLY":
+                    return "Dòng UNIT dùng chung trên bảng Drawing";
+                case "ASSEMBLY_TABLE_PROPERTY":
+                    return "Bảng tổng hợp UNIT trên Drawing";
+                case "DRAWING_TABLE_OUTSIDE_SHEET":
+                    return "Bảng trên Drawing nằm ngoài / tràn khung bản vẽ";
+                case "ASSEMBLY_TABLE_OUTSIDE_SHEET":
+                    return "Bảng trên Drawing Assembly nằm ngoài / tràn khung bản vẽ";
+                case "ASSEMBLY_TABLE_MISSING":
+                    return "Thiếu bảng tổng hợp 合番 / 重量 / 数量 trên Drawing";
+                case "ASSEMBLY_TABLE_EMPTY":
+                    return "Bảng 合番 / 重量 / 数量 trên Drawing không có dòng dữ liệu";
+                case "ASSEMBLY_TABLE_PROPERTY_LINK":
+                    return "Liên kết $PRPSHEET trong bảng 合番 / 重量 / 数量";
+                case "ASSEMBLY_TITLEBLOCK_MISSING":
+                    return "Khung tên Assembly (Assem-ﾌｧｲﾙ名 / Note bắt buộc)";
+                case "ASSEMBLY_TITLEBLOCK_NO":
+                    return "Khung tên Assembly (No. / 手配番号)";
+                case "ASSEMBLY_REFERENCE_MISMATCH":
+                    return "File 3D tham chiếu trong View Drawing vs BOM";
+                case "ASSEMBLY_REFERENCE":
+                    return "Tham chiếu Assembly 3D từ Drawing";
                 default:
                     if (key.StartsWith("SHEET_VIEW:", StringComparison.OrdinalIgnoreCase))
                         return "View tham chiếu trên Sheet Drawing";

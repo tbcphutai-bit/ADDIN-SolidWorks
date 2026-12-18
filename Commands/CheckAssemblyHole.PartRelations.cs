@@ -39,6 +39,7 @@ namespace ADDIN.Commands
         // Actual BREP solid-body ray intersection evidence. Not an NG verdict.
         public string MaterialEvidence { get; set; }
         internal string IntentHint { get; set; }
+        internal CheckHoleMatingPath MatingPath { get; set; }
         internal string IntentHitBody { get; set; }
         internal bool IntentUniqueAdjacentSlab { get; set; }
         internal int IntentSameSlabProbes { get; set; }
@@ -121,6 +122,7 @@ namespace ADDIN.Commands
         public int BrepRayTestedCount;
         public int BrepSolidEvidenceCount;
         public int BrepNoAxisHitCount;
+        public int BrepLocalEdgeCount;
         public int BrepUnknownCount;
         public int BrepNotTestedCount;
         public readonly List<CheckHoleCg2RelationRow> NearbyPairs =
@@ -159,7 +161,8 @@ namespace ADDIN.Commands
         /// investigation. Nothing here creates or changes production NG.
         /// </summary>
         private CheckHoleCg2Report BuildCg2PartRelations(
-            AssemblyDoc assembly, List<HoleAxis> holes)
+            AssemblyDoc assembly, List<HoleAxis> holes,
+            Dictionary<(int HoleNumber, string Target), CheckHoleMatingPath> matingPaths)
         {
             if (assembly == null) throw new ArgumentNullException("assembly");
             if (holes == null) throw new ArgumentNullException("holes");
@@ -288,6 +291,38 @@ namespace ADDIN.Commands
                 }
             }
 
+            // Reserve BREP coverage for positions with an established mating path.
+            var seededPaths = new HashSet<(int HoleNumber, string Target)>();
+            foreach (var path in matingPaths)
+            {
+                if (!indexed.TryGetValue(path.Key.Target, out var target)) continue;
+                var hole = holes[path.Key.HoleNumber - 1];
+                if (!Cg2AxisCrossesBoxNear(hole.Center, hole.Direction, target, out double distanceOnAxis)
+                    || byOccurrence.TryGetValue(path.Key.Target, out var targetHoles)
+                        && targetHoles.Any(other => Cg2LikelyKnownCounterpart(hole, other))) continue;
+                if (report.ExpectedHoleCandidates.Count >= Cg2MaxStoredCandidates)
+                {
+                    report.IsPartial = true;
+                    Cg2Warn(report, "Mating-path candidate limit reached.");
+                    break;
+                }
+                report.CandidateCount++;
+                report.ExpectedHoleCandidates.Add(new CheckHoleCg2ExpectedHoleRow
+                {
+                    Id = report.ExpectedHoleCandidates.Count + 1,
+                    SourceOccurrence = hole.ComponentOccurrence,
+                    TargetOccurrence = target.Occurrence,
+                    SourceHoleLabel = "Hole#" + path.Key.HoleNumber.ToString(CultureInfo.InvariantCulture),
+                    AxisToBoxMm = distanceOnAxis,
+                    NearestTargetAxisRadialMm = -1,
+                    NearestTargetAxisAngleDeg = -1,
+                    Classification = "CHECK_ONLY",
+                    Reason = "Đường lắp đã ghép tới mặt mate kế tiếp.",
+                    MatingPath = path.Value
+                });
+                seededPaths.Add((path.Key.HoleNumber, target.Occurrence));
+            }
+
             int sourceHoleId = 0;
             bool holeBudgetExhausted = false;
             foreach (HoleAxis hole in holes)
@@ -326,6 +361,7 @@ namespace ADDIN.Commands
                         break;
                     }
                     report.TestedHoleRelations++;
+                    if (seededPaths.Contains((sourceHoleId, n.Item1.Occurrence))) continue;
 
                     double distanceOnAxis;
                     if (!Cg2AxisCrossesBoxNear(hole.Center, hole.Direction,

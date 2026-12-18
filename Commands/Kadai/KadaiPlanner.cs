@@ -9,6 +9,31 @@ namespace ADDIN.Commands.Kadai
 {
     internal enum KadaiRibDirection { Longitudinal, Transverse }
 
+    // Distance is measured along the 3D guide. The normal lies in the base plane.
+    internal sealed class KadaiPathStation
+    {
+        internal readonly double DistanceMm;
+        internal readonly double[] Point, Normal, Along;
+
+        internal KadaiPathStation(double distanceMm, double[] point, double[] tangent, int height, KadaiRibDirection direction)
+        {
+            DistanceMm = distanceMm;
+            Point = point;
+            int u = height == 0 ? 1 : 0, v = height == 2 ? 1 : 2;
+            int across = direction == KadaiRibDirection.Longitudinal ? u : v;
+            int along = across == u ? v : u;
+            double length = Math.Sqrt(tangent[u] * tangent[u] + tangent[v] * tangent[v]);
+            if (!(length > 1e-8 * Math.Sqrt(tangent.Sum(x => x * x))))
+                throw new InvalidOperationException($"Đường dẫn thẳng đứng tại {distanceMm:0.###} mm. Đổi đoạn dẫn hoặc khoảng chừa.");
+            Normal = new double[3];
+            Normal[u] = tangent[u] / length;
+            Normal[v] = tangent[v] / length;
+            Along = new double[3];
+            Along[along] = Normal[across];
+            Along[across] = -Normal[along];
+        }
+    }
+
     internal sealed class KadaiOrientationHoleSettings
     {
         internal readonly double DiameterMm, FromEndMm, FromBaseMm;
@@ -25,6 +50,33 @@ namespace ADDIN.Commands.Kadai
         }
     }
 
+    // Offsets locate the centre of each short stiffener from the chosen end of its web.
+    internal sealed class KadaiBraceSettings
+    {
+        internal double LengthMm, OffsetMm, HeightMm, LastHeightMm;
+        internal double SecondOffsetMm, SecondHeightMm, LastSecondHeightMm;
+        internal bool Second, FlipEdge;
+
+        internal void Validate(double thickness)
+        {
+            void Check(double value, string label)
+            {
+                if (!(value > 0) || double.IsInfinity(value))
+                    throw new ArgumentException(label + " phải lớn hơn 0.");
+            }
+            Check(LengthMm, "Chiều dài gân");
+            Check(OffsetMm, "Khoảng cách tâm gân 1");
+            Check(HeightMm, "Chiều cao gân 1");
+            Check(LastHeightMm, "Chiều cao gân 1 ở cuối");
+            if (!Second) return;
+            Check(SecondOffsetMm, "Khoảng cách tâm gân 2");
+            Check(SecondHeightMm, "Chiều cao gân 2");
+            Check(LastSecondHeightMm, "Chiều cao gân 2 ở cuối");
+            if (Math.Abs(OffsetMm - SecondOffsetMm) <= thickness)
+                throw new ArgumentException("Hai gân chồng hoặc chạm nhau. Tăng khoảng cách giữa hai tâm gân.");
+        }
+    }
+
     internal sealed class KadaiRequest
     {
         public string Preset = "KDA1";
@@ -38,6 +90,8 @@ namespace ADDIN.Commands.Kadai
         public double? EndClearanceMm;
         public KadaiRibDirection? PanelRibDirection;
         internal (double First, double Last)? PanelStationRangeMm; // absolute stations in the layout frame
+        internal KadaiPathStation[] GuideStations;
+        internal KadaiBraceSettings Braces;
         public double FixedHeightMm = 170;
         public double? JointHeightMm;
         internal KadaiOrientationHoleSettings OrientationHole;
@@ -89,6 +143,10 @@ namespace ADDIN.Commands.Kadai
         public KadaiRibDirection Direction;
         public double CoordinateMm;
         public double NormalizedPosition;
+        internal KadaiPathStation Guide;
+        internal KadaiRibPosition BraceOwner;
+        internal double BraceOffsetMm, BraceHeightMm;
+        internal bool ReverseBrace;
     }
 
     internal sealed class KadaiSlotPlan
@@ -100,6 +158,7 @@ namespace ADDIN.Commands.Kadai
         public double WidthMm;
         public double MatingThicknessMm;
         public double TotalClearanceMm;
+        internal double? LocalCenterMeters;
         // Shape, depth and entry direction MUST be resolved from real 3D joint.
     }
 
@@ -110,7 +169,7 @@ namespace ADDIN.Commands.Kadai
         public readonly List<KadaiRibPosition> CrossRibs = new List<KadaiRibPosition>();
         public readonly List<KadaiSlotPlan> CandidateSlots = new List<KadaiSlotPlan>();
         public readonly List<string> Warnings = new List<string>();
-        public int CrossingCount { get { return checked(LongRibs.Count * CrossRibs.Count); } }
+        public int CrossingCount { get { return Settings.Braces == null ? checked(LongRibs.Count * CrossRibs.Count) : 0; } }
     }
 
     internal static class KadaiPlanner
@@ -139,7 +198,7 @@ namespace ADDIN.Commands.Kadai
             if (settings.LongRibCount < 1 || settings.CrossRibCount < 1
                 || settings.LongRibCount > 100 || settings.CrossRibCount > 100)
                 throw new ArgumentOutOfRangeException("count", "Count must be 1..100.");
-            if ((long)settings.LongRibCount * settings.CrossRibCount > 2000)
+            if (settings.Braces == null && (long)settings.LongRibCount * settings.CrossRibCount > 2000)
                 throw new InvalidOperationException("Maximum preview budget is 2000 crossings.");
             if (settings.StartClearanceMm.HasValue != settings.EndClearanceMm.HasValue)
                 throw new ArgumentException("Nhập cả khoảng chừa đầu và khoảng chừa cuối.");
@@ -147,6 +206,18 @@ namespace ADDIN.Commands.Kadai
             double uEnd = settings.EndClearanceMm ?? settings.LongEndMarginMm;
             double vStart = settings.StartClearanceMm ?? settings.CrossEndMarginMm;
             double vEnd = settings.EndClearanceMm ?? settings.CrossEndMarginMm;
+            var guide = settings.GuideStations;
+            bool pathL = guide != null && settings.PanelRibDirection == KadaiRibDirection.Longitudinal;
+            bool pathC = guide != null && settings.PanelRibDirection == KadaiRibDirection.Transverse;
+            if (guide != null)
+            {
+                if (!settings.PanelRibDirection.HasValue || settings.PanelStationRangeMm.HasValue ||
+                    guide.Length != (pathL ? settings.LongRibCount : settings.CrossRibCount))
+                    throw new InvalidOperationException("Chọn lại đường dẫn và số tấm bám panel.");
+                for (int i = 1; i < guide.Length; i++)
+                    if (guide[i].DistanceMm <= guide[i - 1].DistanceMm)
+                        throw new InvalidOperationException("Các vị trí trên đường dẫn phải cách nhau.");
+            }
             if (settings.PanelStationRangeMm.HasValue)
             {
                 if (!settings.PanelRibDirection.HasValue)
@@ -169,29 +240,66 @@ namespace ADDIN.Commands.Kadai
             Nonnegative(uEnd, "Khoảng chừa cuối");
             Nonnegative(vStart, "Khoảng chừa đầu");
             Nonnegative(vEnd, "Khoảng chừa cuối");
-            if (uStart + uEnd >= settings.LengthXmm || vStart + vEnd >= settings.LengthZmm)
+            var braces = settings.Braces;
+            if (braces != null)
+            {
+                if (guide == null || guide.Length < 2)
+                    throw new ArgumentException("Gân độc lập cần ít nhất 2 tấm trên đường dẫn 3D.");
+                if (settings.Tubes != null || settings.LongFootWidthMm > 0 || settings.CrossFootWidthMm > 0)
+                    throw new ArgumentException("Tắt ống và cánh L để đặt gân độc lập sát mặt tấm.");
+                braces.Validate(pathL ? settings.CrossThicknessMm : settings.LongThicknessMm);
+            }
+            if (braces == null && ((!pathL && uStart + uEnd >= settings.LengthXmm) || (!pathC && vStart + vEnd >= settings.LengthZmm)))
                 throw new ArgumentException("Hai khoảng chừa chiếm hết chiều dài base. Giảm khoảng chừa đầu hoặc cuối.");
 
             var plan = new KadaiPlan { Settings = settings };
-            var xs = EvenPositions(settings.LengthXmm, uStart, uEnd, settings.LongRibCount);
-            var zs = EvenPositions(settings.LengthZmm, vStart, vEnd, settings.CrossRibCount);
+            var xs = pathL ? guide.Select(s => s.DistanceMm).ToList() : braces != null ? new List<double>() : EvenPositions(settings.LengthXmm, uStart, uEnd, settings.LongRibCount);
+            var zs = pathC ? guide.Select(s => s.DistanceMm).ToList() : braces != null ? new List<double>() : EvenPositions(settings.LengthZmm, vStart, vEnd, settings.CrossRibCount);
             for (int i = 0; i < xs.Count; i++)
                 plan.LongRibs.Add(new KadaiRibPosition
                 {
                     Id = "L-" + (i + 1).ToString("D3", CultureInfo.InvariantCulture),
-                    StationKey = StationKey("L", settings.HeightAxis, settings.OriginUmm + xs[i]),
+                    StationKey = pathL ? GuideKey(guide[i]) : StationKey("L", settings.HeightAxis, settings.OriginUmm + xs[i]),
+                    Guide = pathL ? guide[i] : null,
                     Direction = KadaiRibDirection.Longitudinal, CoordinateMm = xs[i],
-                    NormalizedPosition = xs[i] / settings.LengthXmm
+                    NormalizedPosition = pathL ? Fraction(i, guide.Length) : xs[i] / settings.LengthXmm
                 });
             for (int i = 0; i < zs.Count; i++)
                 plan.CrossRibs.Add(new KadaiRibPosition
                 {
                     Id = "C-" + (i + 1).ToString("D3", CultureInfo.InvariantCulture),
-                    StationKey = StationKey("C", settings.HeightAxis, settings.OriginVmm + zs[i]),
+                    StationKey = pathC ? GuideKey(guide[i]) : StationKey("C", settings.HeightAxis, settings.OriginVmm + zs[i]),
+                    Guide = pathC ? guide[i] : null,
                     Direction = KadaiRibDirection.Transverse, CoordinateMm = zs[i],
-                    NormalizedPosition = zs[i] / settings.LengthZmm
+                    NormalizedPosition = pathC ? Fraction(i, guide.Length) : zs[i] / settings.LengthZmm
                 });
 
+            if (braces != null)
+            {
+                var webs = pathL ? plan.LongRibs : plan.CrossRibs;
+                var shortRibs = pathL ? plan.CrossRibs : plan.LongRibs;
+                foreach (var owner in webs)
+                {
+                    bool last = owner == webs.Last();
+                    void AddBrace(double offset, double height)
+                    {
+                        shortRibs.Add(new KadaiRibPosition {
+                            Id = (pathL ? "C-" : "L-") + (shortRibs.Count + 1).ToString("D3", CultureInfo.InvariantCulture),
+                            Direction = pathL ? KadaiRibDirection.Transverse : KadaiRibDirection.Longitudinal,
+                            StationKey = owner.StationKey + "/Brace/" + offset.ToString("R", CultureInfo.InvariantCulture),
+                            CoordinateMm = owner.CoordinateMm, NormalizedPosition = owner.NormalizedPosition,
+                            BraceOwner = owner, BraceOffsetMm = offset, BraceHeightMm = height, ReverseBrace = last
+                        });
+                    }
+                    AddBrace(braces.OffsetMm, last ? braces.LastHeightMm : braces.HeightMm);
+                    if (braces.Second) AddBrace(braces.SecondOffsetMm, last ? braces.LastSecondHeightMm : braces.SecondHeightMm);
+                }
+                if (pathL) settings.CrossRibCount = shortRibs.Count;
+                else settings.LongRibCount = shortRibs.Count;
+            }
+
+            // Guided rows need the finite bottom edges before we can locate any joint.
+            if (guide != null) return plan;
             foreach (var l in plan.LongRibs)
                 foreach (var c in plan.CrossRibs)
                 {
@@ -266,6 +374,10 @@ namespace ADDIN.Commands.Kadai
             result.Add(extent - end);
             return result;
         }
+        private static double Fraction(int index, int count) => count == 1 ? .5 : (double)index / (count - 1);
+        private static string GuideKey(KadaiPathStation station) => "Path@" + string.Join("|",
+            station.Point.Concat(station.Normal).Select(x => x.ToString("F7", CultureInfo.InvariantCulture)));
+
         private static string StationKey(string direction, int heightAxis, double worldCoordinateMm)
         {
             return direction + heightAxis.ToString(CultureInfo.InvariantCulture) + "@" +

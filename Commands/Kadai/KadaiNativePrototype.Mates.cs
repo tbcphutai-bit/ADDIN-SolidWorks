@@ -76,7 +76,7 @@ namespace ADDIN.Commands.Kadai
             var support = new MatePlane(null, context, KadaiPreviewBackend.IntoPanelFrame(parameters.Skip(3).ToArray(), basisPose, null, true),
                 KadaiPreviewBackend.IntoPanelFrame(parameters.Take(3).ToArray(), basisPose, null, false));
 
-            foreach (var row in new[] { plan.LongRibs, plan.CrossRibs })
+            foreach (var row in new[] { plan.LongRibs, plan.CrossRibs }.OrderBy(items => items.Any(r => r.BraceOwner != null)))
             {
                 MatePlane previousCenter = null;
                 string previousId = null;
@@ -92,14 +92,31 @@ namespace ADDIN.Commands.Kadai
                     var centerFeature = (((PartDoc)model).FeatureByName(MateCenterName) ??
                         ((PartDoc)model).FeatureByName("Kadai_PanelCenter_" + id)) as Feature;
                     var center = ReadMatePlane(centerFeature, component);
-                    var endAnchor = GetMateAnchor(doc, basisModel, basis, basePlanes, end.Normal, changes);
-                    var pitchAnchor = previousCenter ?? GetMateAnchor(doc, basisModel, basis, basePlanes, center.Normal, changes);
+                    if (station.BraceOwner != null)
+                    {
+                        var owner = ribs[station.BraceOwner.Id];
+                        var contact = WebSideAt(owner, end);
+                        var edge = FindMatePlane(DefaultMatePlanes((ModelDoc2)owner.GetModelDoc2(), owner), center.Normal);
+                        FloatForMate(doc, component);
+                        CreatePlaneMate(doc, support, bottom, component, original, "Kadai_" + id + "_TyDe", changes);
+                        CreatePlaneMate(doc, contact, end, component, original,
+                            "Kadai_" + id + "_Ty_" + station.BraceOwner.Id, changes, coincident: true);
+                        CreatePlaneMate(doc, edge, center, component, original, "Kadai_" + id + "_TamGan", changes);
+                        VerifyMatePlacement(doc, component, original, !baseFullyConstrained);
+                        continue;
+                    }
+                    bool precise = plan.Settings.Braces != null;
+                    var endAnchor = GetMateAnchor(doc, basisModel, basis, basePlanes, end.Normal, changes, precise);
+                    // A distance mate between successive nonparallel planes cannot encode arc length.
+                    var pitchAnchor = station.Guide == null && previousCenter != null ? previousCenter :
+                        GetMateAnchor(doc, basisModel, basis, basePlanes, center.Normal, changes, precise);
 
                     FloatForMate(doc, component);
                     CreatePlaneMate(doc, support, bottom, component, original, "Kadai_" + id + "_TyDe", changes);
                     CreatePlaneMate(doc, endAnchor, end, component, original, "Kadai_" + id + "_CanhDau", changes);
-                    CreatePlaneMate(doc, pitchAnchor, center,
-                        component, original, "Kadai_" + id + (previousId == null ? "_MocBase" : "_Pitch_" + previousId), changes);
+                    string anchorName = station.Guide != null ? "_DuongDan" :
+                        previousId == null ? "_MocBase" : "_Pitch_" + previousId;
+                    CreatePlaneMate(doc, pitchAnchor, center, component, original, "Kadai_" + id + anchorName, changes);
                     VerifyMatePlacement(doc, component, original, !baseFullyConstrained);
                     previousCenter = center;
                     previousId = id;
@@ -115,6 +132,27 @@ namespace ADDIN.Commands.Kadai
             }
             doc.ClearSelection2(true);
             doc.GraphicsRedraw2();
+        }
+
+        // Mate the brace start directly to the web skin, so a thickness edit keeps contact.
+        private static MatePlane WebSideAt(Component2 owner, MatePlane end)
+        {
+            var model = (PartDoc)owner.GetModelDoc2();
+            var pose = (double[])owner.Transform2.ArrayData;
+            foreach (var body in Items(model.GetBodies2(0, false)).OfType<Body2>())
+            foreach (var face in Items(body.GetFaces()).OfType<Face2>().OrderByDescending(f => f.GetArea()))
+            {
+                var surface = (Surface)face.GetSurface();
+                if (!surface.IsPlane()) continue;
+                var data = (double[])surface.PlaneParams;
+                var normal = KadaiPreviewBackend.IntoPanelFrame(data.Take(3).ToArray(), pose, null, false);
+                if (Math.Abs(Dot(normal, end.Normal)) < 1 - 1e-9) continue;
+                var point = KadaiPreviewBackend.IntoPanelFrame(data.Skip(3).ToArray(), pose, null, true);
+                if (Math.Abs(Dot(point, normal) - Dot(end.Point, normal)) > MateTolerance) continue;
+                if (owner.GetCorrespondingEntity(face) is Entity entity)
+                    return new MatePlane(null, entity, point, normal);
+            }
+            throw new InvalidOperationException("Không tìm thấy mặt tỳ gân trên " + owner.Name2 + ".");
         }
 
         private void FloatReferenceComponents(ModelDoc2 doc, Component2 basis, ModelDoc2 basisModel, Component2[] panels,
@@ -201,9 +239,13 @@ namespace ADDIN.Commands.Kadai
             planes.FirstOrDefault(plane => Math.Abs(Dot(plane.Normal, normal)) >= 1 - 1e-9);
 
         private MatePlane GetMateAnchor(ModelDoc2 doc, ModelDoc2 model, Component2 component, List<MatePlane> planes,
-            double[] normal, PackageMateChanges changes)
+            double[] normal, PackageMateChanges changes, bool precise = false)
         {
-            var known = FindMatePlane(planes, normal);
+            // A nearly straight spline can still differ from an axis enough to open
+            // the contact at the opposite end of a web. Preserve the guide frame.
+            var known = precise ? planes.FirstOrDefault(p =>
+                p.Normal.Zip(normal, (a,b) => Math.Abs(a - Math.Sign(Dot(p.Normal, normal)) * b)).Max() < 1e-9)
+                : FindMatePlane(planes, normal);
             if (known != null) return known;
             try
             {
@@ -245,13 +287,13 @@ namespace ADDIN.Commands.Kadai
         }
 
         private void CreatePlaneMate(ModelDoc2 doc, MatePlane anchor, MatePlane part, Component2 positioned, double[] pose,
-            string name, PackageMateChanges changes)
+            string name, PackageMateChanges changes, bool coincident = false)
         {
             Require(anchor != null && part != null && Math.Abs(Dot(anchor.Normal, part.Normal)) > 1 - 1e-9,
                 "Hai chuẩn đặt mate không song song: " + name + ".");
             double signed = Dot(part.Point.Zip(anchor.Point, (a, b) => a - b).ToArray(), anchor.Normal);
             double distance = Math.Abs(signed);
-            var type = distance > 1e-7 ? swMateType_e.swMateDISTANCE : swMateType_e.swMateCOINCIDENT;
+            var type = !coincident && distance > 1e-7 ? swMateType_e.swMateDISTANCE : swMateType_e.swMateCOINCIDENT;
             if (type == swMateType_e.swMateCOINCIDENT) distance = 0;
             bool flip = signed < 0;
             var feature = AddPlaneMate(doc, anchor, part, name, changes, type, distance, flip);

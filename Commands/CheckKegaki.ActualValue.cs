@@ -48,7 +48,7 @@ namespace ADDIN.Commands
                 return;
             }
 
-            double actual;
+            double actual = 0;
             string measurementDetail;
             bool hasActual = TryReadActualBendDeduction(row, measurement, out actual, out measurementDetail);
             if (hasActual)
@@ -57,14 +57,9 @@ namespace ADDIN.Commands
                 row.ActualEdgeCoefficientMm = BendValueMath.NormalizedCoefficient(actual, row.AngleDeg);
                 row.BendCoefficientMm = row.ActualEdgeCoefficientMm;
             }
-            else if (isGroove)
-            {
-                CompletePerBendCheck(row, "CHECK", measurementDetail);
-                return;
-            }
 
             BendStandardValueSelection selection = isGroove
-                ? ReadIntendedGrooveValue(row, actual)
+                ? ReadIntendedGrooveValue(row, hasActual ? (double?)actual : null)
                 : ReadOrdinaryStandardValue(row.MaterialGroup, row.SheetThicknessMm,
                     row.AngleDeg, row.RadiusMm, hasActual ? (double?)actual : null);
             row.BendValueStandardTable = SafeFileName(selection.StandardPath);
@@ -185,7 +180,7 @@ namespace ADDIN.Commands
         }
 
         private BendStandardValueSelection ReadIntendedGrooveValue(KegakiBendResult row,
-            double actualDeductionMm)
+            double? actualDeductionMm)
         {
             if (!string.IsNullOrWhiteSpace(row.IntendedGrooveError))
                 return new BendStandardValueSelection { Status = "CHECK", Detail = row.IntendedGrooveError };
@@ -264,12 +259,13 @@ namespace ADDIN.Commands
         // The independent model property stores Kiku's C coefficient. The
         // actual measured coefficient must never choose the manufacturing key.
         internal static BendStandardValueSelection SelectIntendedGrooveValue(
-            IList<GrooveBendValueCandidate> candidates, double actualDeductionMm,
+            IList<GrooveBendValueCandidate> candidates, double? actualDeductionMm,
             double thicknessMm, double intendedCoefficientMm, double toleranceMm,
             bool incomplete, string firstError)
         {
             var result = new BendStandardValueSelection { Status = "CHECK" };
-            if (!BendValueMath.IsFinite(actualDeductionMm) || !BendValueMath.IsFinite(thicknessMm)
+            if ((actualDeductionMm.HasValue && !BendValueMath.IsFinite(actualDeductionMm.Value))
+                || !BendValueMath.IsFinite(thicknessMm)
                 || thicknessMm <= 0 || !BendValueMath.IsFinite(intendedCoefficientMm)
                 || intendedCoefficientMm <= 0 || !BendValueMath.IsFinite(toleranceMm) || toleranceMm < 0)
             { result.Detail = "Gia tri bend/do day/dung sai bao ranh khong hop le."; return result; }
@@ -288,12 +284,19 @@ namespace ADDIN.Commands
                         || candidate.RemainingThicknessMm <= 0)
                     { incomplete = true; continue; }
                     if (Math.Abs(candidate.CoefficientMm - intendedCoefficientMm) > toleranceMm) continue;
-                    double difference = Math.Abs(actualDeductionMm - candidate.DeductionMm);
                     intendedResiduals.Add(candidate.RemainingThicknessMm);
                     minimumDeduction = Math.Min(minimumDeduction, candidate.DeductionMm);
                     maximumDeduction = Math.Max(maximumDeduction, candidate.DeductionMm);
-                    if (difference < nearestDifference)
-                    { nearest = candidate; nearestDifference = difference; }
+                    if (actualDeductionMm.HasValue)
+                    {
+                        double difference = Math.Abs(actualDeductionMm.Value - candidate.DeductionMm);
+                        if (difference < nearestDifference)
+                        { nearest = candidate; nearestDifference = difference; }
+                    }
+                    else if (nearest == null)
+                    {
+                        nearest = candidate;
+                    }
                 }
             }
             if (incomplete)
@@ -323,6 +326,13 @@ namespace ADDIN.Commands
                 result.Status = "NG";
                 result.Detail = "Tam day " + thicknessMm.ToString("0.###") + " mm <= be day con lai sau bao "
                     + nearest.RemainingThicknessMm.ToString("0.###") + " mm.";
+                return result;
+            }
+            if (!actualDeductionMm.HasValue)
+            {
+                result.Status = "CHECK";
+                result.Detail = "Chuan " + SafeFileName(nearest.StandardPath) + "; be day con lai="
+                    + nearest.RemainingThicknessMm.ToString("0.###", CultureInfo.InvariantCulture) + " mm.";
                 return result;
             }
             result.Status = nearestDifference > toleranceMm ? "NG" : "OK";

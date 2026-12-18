@@ -568,6 +568,7 @@ namespace ADDIN.Commands
             Func<bool> isCancellationRequested)
         {
             var ordered = items.OrderBy(item => SortBuhinNo(item.BuhinNo))
+                .ThenBy(item => item.BuhinNo, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(item => item.PartPath, StringComparer.OrdinalIgnoreCase).ToList();
             var matches = new List<SamePartGroupResult>();
             MathUtility math = swApp.GetMathUtility() as MathUtility;
@@ -582,8 +583,9 @@ namespace ADDIN.Commands
                 }
             }
 
+            var groups = GroupMatchingPairs(ordered, matches, isCancellationRequested);
             var matchedItems = new HashSet<SamePartItemResult>();
-            foreach (SamePartGroupResult match in matches)
+            foreach (SamePartGroupResult match in groups)
             {
                 match.GroupNumber = result.Groups.Count + 1;
                 result.Groups.Add(match);
@@ -611,6 +613,100 @@ namespace ADDIN.Commands
                     result.UnmatchedItems.Add(item);
                 }
             }
+        }
+
+        private static List<SamePartGroupResult> GroupMatchingPairs(
+            IList<SamePartItemResult> ordered,
+            IList<SamePartGroupResult> matches,
+            Func<bool> isCancellationRequested)
+        {
+            var positions = ordered.Select((item, index) => new { item, index })
+                .ToDictionary(entry => entry.item, entry => entry.index);
+            var verified = ordered.ToDictionary(item => item,
+                _ => new Dictionary<SamePartItemResult, SamePartGroupResult>());
+            foreach (SamePartGroupResult match in matches.Where(CanGroup))
+            {
+                SamePartItemResult first = match.Items[0];
+                SamePartItemResult second = match.Items[1];
+                verified[first].Add(second, match);
+                verified[second].Add(first, match);
+            }
+
+            var groups = new List<SamePartGroupResult>();
+            var covered = new HashSet<SamePartGroupResult>();
+            foreach (SamePartGroupResult match in matches)
+            {
+                ThrowIfCanceled(isCancellationRequested);
+                if (covered.Contains(match)) continue;
+                if (!CanGroup(match))
+                {
+                    groups.Add(match);
+                    continue;
+                }
+
+                bool withinTolerance = match.Status == "SAME TOLERANCE";
+                var members = new List<SamePartItemResult>(match.Items);
+                var neighbors = verified[match.Items[0]].Keys.OrderBy(item => positions[item]);
+                foreach (SamePartItemResult candidate in neighbors)
+                {
+                    if (members.Contains(candidate)) continue;
+                    // Each additional member must match every member already in the group.
+                    // An exact match can also serve as evidence for a tolerance group.
+                    if (members.All(member => verified[member].TryGetValue(candidate, out var pair) &&
+                        (withinTolerance || pair.Status == match.Status)))
+                        members.Add(candidate);
+                }
+
+                if (members.Count == 2)
+                {
+                    groups.Add(match);
+                    continue;
+                }
+
+                int comparisonCount = 0;
+                double? maxDeviation = match.ActualDeviationMm;
+                for (int first = 0; first < members.Count - 1; first++)
+                {
+                    for (int second = first + 1; second < members.Count; second++)
+                    {
+                        SamePartGroupResult pair = verified[members[first]][members[second]];
+                        comparisonCount++;
+                        if (pair.ActualDeviationMm.HasValue &&
+                            (!maxDeviation.HasValue || pair.ActualDeviationMm.Value > maxDeviation.Value))
+                            maxDeviation = pair.ActualDeviationMm;
+                        if (pair.Status == match.Status) covered.Add(pair);
+                    }
+                }
+
+                string evidence = $"Đã đối chiếu {comparisonCount} cặp giữa {members.Count} chi tiết.";
+                var group = new SamePartGroupResult
+                {
+                    Status = match.Status,
+                    Note = match.Note,
+                    GeometryToleranceMm = match.GeometryToleranceMm,
+                    AppliedToleranceMm = match.AppliedToleranceMm,
+                    ActualDeviationMm = maxDeviation,
+                    VerificationStatus = match.VerificationStatus,
+                    VerificationReason = evidence,
+                    FlatCheckStatus = match.FlatCheckStatus,
+                    FoldedCheckStatus = match.FoldedCheckStatus,
+                    MeaningExplanation = match.MeaningExplanation,
+                    ComparisonExplanation = evidence,
+                    NextStepGuidance = match.NextStepGuidance,
+                    TechnicalDetails = evidence
+                };
+                group.Items.AddRange(members.OrderBy(item => positions[item]));
+                groups.Add(group);
+            }
+
+            return groups.OrderBy(group => positions[group.Items[0]])
+                .ThenBy(group => positions[group.Items[1]]).ToList();
+        }
+
+        private static bool CanGroup(SamePartGroupResult match)
+        {
+            return match.VerificationStatus == "VERIFIED_SAME" &&
+                (match.Status == "SAME FULL" || match.Status == "SAME TOLERANCE");
         }
 
         private SamePartGroupResult ComparePair(SamePartItemResult a, SamePartItemResult b, MathUtility math)
@@ -3812,20 +3908,17 @@ namespace ADDIN.Commands
             List<string> paths = list.Select(x => status == ExcludedStatus
                     ? (x.PartPath ?? "").Trim() : NormalizePath(x.PartPath))
                 .Where(x => x.Length != 0).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-            Dictionary<string, int> numberCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            foreach (SamePartItemResult item in list)
+            var numberCounts = list.GroupBy(item =>
             {
                 string id = (item.BuhinNo ?? "").Trim();
                 if (id.Length == 0) id = System.IO.Path.GetFileName(item.PartPath ?? "");
-                if (id.Length == 0) id = "?";
-                if (!numberCounts.ContainsKey(id)) numberCounts[id] = 0;
-                numberCounts[id]++;
-            }
-            // Preserve duplicate BOM numbers (e.g. 22 x 2) instead of JoinDistinct(22,22)=22.
+                return id.Length == 0 ? "?" : id;
+            }, StringComparer.OrdinalIgnoreCase)
+                .Select(group => new { Number = group.Key, Count = group.Count() }).ToList();
             string partText = string.Join(", ", numberCounts.Select(x =>
-                x.Value > 1 ? x.Key + " x" + x.Value : x.Key));
+                x.Count > 1 ? x.Number + " x" + x.Count : x.Number));
             string copiesNote = "";
-            if (list.Count > 1 && paths.Count > 1 && numberCounts.Any(x => x.Value > 1))
+            if (list.Count > 1 && paths.Count > 1 && numberCounts.Any(x => x.Count > 1))
                 copiesNote = " [Cùng số BOM xuất hiện ở nhiều đường dẫn; cần đối chiếu nguồn]";
             string devText = "N/A";
             string tolText = "N/A";
@@ -3981,6 +4074,7 @@ namespace ADDIN.Commands
                 };
                 for (int col = 0; col < headers.Length; col++)
                     sheet.Cells[1, col + 1] = headers[col];
+                sheet.Columns[4].NumberFormat = "@";
                 int rowIndex = 2;
                 foreach (SamePartReportV2Row row in snapshot.Rows)
                 {
@@ -4010,6 +4104,8 @@ namespace ADDIN.Commands
                 range.Font.Size = 10;
                 range.Columns.AutoFit();
                 range.VerticalAlignment = -4160;
+                sheet.Columns[4].ColumnWidth = Math.Min(40.0, (double)sheet.Columns[4].ColumnWidth);
+                sheet.Columns[4].WrapText = true;
                 sheet.Rows[1].Font.Bold = true;
                 sheet.Columns[9].ColumnWidth = 55;
                 sheet.Columns[10].ColumnWidth = 55;

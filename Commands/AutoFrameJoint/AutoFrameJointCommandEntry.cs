@@ -126,14 +126,14 @@ namespace ADDIN.Commands.AutoFrameJoint
                             string jointState = ReportField(report, "JOINT_STATUS:");
                             if (!String.IsNullOrEmpty(jointState))
                             {
-                                string angle = ReportField(report, "JOINT_ANGLE_DEG:");
+                                string angle = ReportField(report, "JOINT_INTERIOR_ANGLE_DEG:").Split(' ')[0];
                                 string xyz = ReportField(report, "JOINT_XYZ_MM:");
                                 string gap = ReportField(report, "JOINT_FINITE_AXIS_GAP_MM:");
                                 string inside = ReportField(report,
                                     "JOINT_NEAR_POINTS_INSIDE_SPANS:");
                                 string role = ReportField(report, "ROLE:");
                                 return "Đã tính giao góc 3D – CHƯA CẮT PART." + "\n" +
-                                    "Góc 2 trục: " + angle + "°" + "\n" +
+                                    "Góc giao trong: " + angle + "°" + "\n" +
                                     "Điểm gần nhất XYZ: " + xyz + " mm" + "\n" +
                                     "Độ lệch 2 trục: " + gap + " mm" + "\n" +
                                     "Trong chiều dài: " + inside +

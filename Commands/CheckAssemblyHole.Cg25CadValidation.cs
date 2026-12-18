@@ -171,7 +171,7 @@ namespace ADDIN.Commands
                 if (result.State == "POSITIVE_INNER_BOUNDARY_FOUND") detected++;
                 else if (result.State == "POSITIVE_CONTROL_INNER_BOUNDARY_NOT_FOUND") noInner++;
                 else unverified++;
-                Debug.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                WriteDetail(string.Format(CultureInfo.InvariantCulture,
                     "[CG25][POSITIVE] Occurrence={0} State={1} " +
                     "InnerCircular={2} InnerComplex={3} Outer={4} " +
                     "Faces={5} Edges={6} Reason={7}",
@@ -289,6 +289,8 @@ namespace ADDIN.Commands
 
         private void ClearHolePreview(string reason)
         {
+            ClearReviewMarker();
+            focusedReviewRow = null;
             if (lastReport != null) lastReport.IntentPreviewStatus = null;
             bool attached = cg25GlView != null;
             Cg25ClearCandidatePreview();

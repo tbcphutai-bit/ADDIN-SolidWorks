@@ -75,14 +75,6 @@ namespace ADDIN.Commands
             public double MaxY;
         }
 
-        private class CalloutLengthInfo
-        {
-            public CalloutVariable Variable;
-            public double Length;
-            public string VariableName;
-            public string UserName;
-        }
-
         private class HoleLayout
         {
             public HoleGroup Group;
@@ -105,6 +97,8 @@ namespace ADDIN.Commands
         {
             ModelDoc2 model = null;
             bool undoStarted = false;
+            var rejectedSlots = new List<DisplayDimension>();
+            string slotWarning = null;
             string stage = "Khoi tao";
 
             try
@@ -168,6 +162,7 @@ namespace ADDIN.Commands
 
                 List<HoleLayout> layouts = BuildHoleLayouts(holeGroups, contours, bounds);
                 int diameterCount = 0;
+                int failedSlotCount = 0;
                 int positionCount = 0;
                 int pitchCount = 0;
                 var dimensionedLinearPatterns = new HashSet<Feature>();
@@ -179,8 +174,13 @@ namespace ADDIN.Commands
                     if (hole == null)
                         continue;
 
-                    if (CreateHoleDiameterDimension(model, view, hole, layout))
+                    stage = "Tạo kích thước lỗ";
+                    if (CreateHoleDiameterDimension(model, view, hole, layout, rejectedSlots))
                         diameterCount++;
+                    else if (hole.IsSlot)
+                        failedSlotCount++;
+
+                    stage = "Tạo kích thước vị trí và bước";
 
                     foreach (bool horizontal in new[] { true, false })
                     {
@@ -211,7 +211,13 @@ namespace ADDIN.Commands
                 model.ClearSelection2(true);
                 model.GraphicsRedraw2();
 
-                if (nativeShowCompletion || diameterCount + positionCount + pitchCount == 0) MessageBox.Show(
+                if (failedSlotCount > 0)
+                {
+                    slotWarning = "View " + selectedViewName + " có " + failedSlotCount +
+                        " nhóm Slot không tạo được DIM liên kết đủ chiều rộng và chiều dài." + System.Environment.NewLine +
+                        "Hãy kiểm tra Slot trong Hole Wizard và mẫu Hole Callout của SOLIDWORKS.";
+                }
+                else if (nativeShowCompletion || diameterCount + positionCount + pitchCount == 0) MessageBox.Show(
                     "Hoan tat! Tim thay " + holes.Count + " lo, gom thanh " + holeGroups.Count + " cum lo." + System.Environment.NewLine +
                     "Da tao " + diameterCount + " kich thuoc duong kinh, " +
                     positionCount + " kich thuoc vi tri va " +
@@ -232,6 +238,17 @@ namespace ADDIN.Commands
             {
                 if (undoStarted && model != null)
                 {
+                    // Deleting annotations can invalidate the View and its edges.
+                    // Remove only failed attempts once all geometry work has finished.
+                    try
+                    {
+                        RemoveRejectedSlotCallouts(model, rejectedSlots);
+                    }
+                    catch (Exception ex)
+                    {
+                        slotWarning = "Không xóa được hết DIM Slot lỗi. Hãy Undo lệnh DIM lỗ và kiểm tra lại." +
+                            System.Environment.NewLine + ex.Message;
+                    }
                     try
                     {
                         model.Extension.FinishRecordingUndoObject("Dim kich thuoc lo");
@@ -240,6 +257,8 @@ namespace ADDIN.Commands
                     {
                         Debug.WriteLine("[DIM HOLE] Finish undo failed: " + ex.Message);
                     }
+                    if (slotWarning != null)
+                        MessageBox.Show(slotWarning, "DIM lỗ", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
             }
         }
@@ -2122,7 +2141,8 @@ namespace ADDIN.Commands
             ModelDoc2 model,
             SolidWorks.Interop.sldworks.View view,
             HoleInfo hole,
-            HoleLayout layout)
+            HoleLayout layout,
+            List<DisplayDimension> rejectedSlots)
         {
             if (hole?.Edge == null)
                 return false;
@@ -2132,41 +2152,65 @@ namespace ADDIN.Commands
             try
             {
                 model.ClearSelection2(true);
-                if (!view.SelectEntity(hole.Edge, false))
-                    return false;
-
-                double x = layout.CalloutX;
-                double y = layout.CalloutY;
-
-                object result = null;
                 if (!hole.IsSlot)
                 {
-                    // Lo tron chi can kich thuoc duong kinh lien ket voi canh tron.
-                    // Khong dung Hole Callout vi SOLIDWORKS se tu them so luong
-                    // pattern va thong tin chieu sau nhu "Next surface".
-                    result = model.AddDiameterDimension2(x, y, 0);
+                    return view.SelectEntity(hole.Edge, false) &&
+                        model.AddDiameterDimension2(layout.CalloutX, layout.CalloutY, 0) != null;
                 }
-                else
+
+                // A diameter on an end arc loses the slot length. Only accept a
+                // native Hole Wizard callout with both live model variables.
+                var drawing = model as DrawingDoc;
+                if (drawing == null)
+                    return false;
+
+                bool tryCompactFormat = true;
+                foreach (Edge arc in new[] { hole.Edge, hole.SecondEdge })
                 {
-                    DrawingDoc drawing = model as DrawingDoc;
-                    if (drawing != null)
+                    if (arc == null)
+                        continue;
+                    try
                     {
-                        try
+                        model.ClearSelection2(true);
+                        if (!view.SelectEntity(arc, false))
+                            continue;
+
+                        var dim = drawing.AddHoleCallout2(layout.CalloutX, layout.CalloutY, 0) as DisplayDimension;
+                        if (dim == null)
+                            continue;
+
+                        rejectedSlots.Add(dim);
+                        if (!TryValidateSlotCallout(dim, hole, out string widthToken))
+                            continue;
+
+                        // Some releases ignore SetText for hole callouts. Keep the
+                        // native format if necessary, and verify the result again.
+                        if (tryCompactFormat)
                         {
-                            result = drawing.AddHoleCallout2(x, y, 0);
-                            TrySimplifySlotHoleCallout(result as DisplayDimension, hole);
+                            // If formatting damages the link, leave the other arc in its native format.
+                            tryCompactFormat = false;
+                            try
+                            {
+                                dim.SetText((int)swDimensionTextParts_e.swDimensionTextAll,
+                                    widthToken + " X <hw-slot-length>");
+                            }
+                            catch (Exception ex)
+                            {
+                                Debug.WriteLine("[DIM HOLE] Slot format unchanged: " + ex.Message);
+                            }
+                            if (!TryValidateSlotCallout(dim, hole, out _))
+                                continue;
                         }
-                        catch
-                        {
-                            result = null;
-                        }
+
+                        rejectedSlots.RemoveAt(rejectedSlots.Count - 1);
+                        return true;
                     }
-
-                    if (result == null)
-                        result = model.AddDiameterDimension2(x, y, 0);
+                    catch (Exception ex)
+                    {
+                        Debug.WriteLine("[DIM HOLE] Slot callout failed: " + ex.Message);
+                    }
                 }
-
-                return result != null;
+                return false;
             }
             finally
             {
@@ -2175,121 +2219,67 @@ namespace ADDIN.Commands
             }
         }
 
-        private bool TrySimplifySlotHoleCallout(DisplayDimension displayDimension, HoleInfo hole)
+        private static bool TryValidateSlotCallout(DisplayDimension dim, HoleInfo hole, out string widthToken)
         {
-            if (displayDimension == null || hole == null || !hole.IsSlot)
+            widthToken = null;
+            if (!dim.IsHoleCallout() || dim.GetOverride() ||
+                !(dim.GetAnnotation() is Annotation annotation) || annotation.IsDangling() ||
+                !(dim.GetHoleCalloutVariables() is Array variables) || hole.Radius <= 0)
                 return false;
 
-            try
+            // Check the definition (tokens), not the formatted numbers. A depth
+            // or counterbore can have the same numeric value as the slot width.
+            string definition = string.Join(" ",
+                dim.GetText((int)swDimensionTextParts_e.swDimensionTextPrefixDefinition),
+                dim.GetText((int)swDimensionTextParts_e.swDimensionTextSuffixDefinition),
+                dim.GetText((int)swDimensionTextParts_e.swDimensionTextCalloutAboveDefinition),
+                dim.GetText((int)swDimensionTextParts_e.swDimensionTextCalloutBelowDefinition));
+            double width = 2 * hole.ModelRadius;
+            double length = hole.SlotLength * hole.ModelRadius / hole.Radius;
+            const double toleranceM = 0.00001;
+            bool hasLength = false;
+            foreach (object item in variables)
             {
-                if (!displayDimension.IsHoleCallout())
-                    return false;
-
-                object[] rawVariables = displayDimension.GetHoleCalloutVariables() as object[];
-                if (rawVariables == null || rawVariables.Length == 0)
-                    return false;
-
-                List<CalloutLengthInfo> lengths = new List<CalloutLengthInfo>();
-                foreach (object item in rawVariables)
-                {
-                    CalloutVariable variable = item as CalloutVariable;
-                    CalloutLengthVariable lengthVariable = item as CalloutLengthVariable;
-                    if (variable == null || lengthVariable == null)
-                        continue;
-
-                    CalloutLengthInfo info = new CalloutLengthInfo
-                    {
-                        Variable = variable,
-                        Length = Math.Abs(lengthVariable.Length),
-                        VariableName = variable.VariableName ?? "",
-                        UserName = variable.UserReadableVariableName ?? ""
-                    };
-                    lengths.Add(info);
-                    Debug.WriteLine("[DIM HOLE CALLOUT] variable=" + info.VariableName +
-                        ", user=" + info.UserName +
-                        ", lengthMm=" + (info.Length * 1000.0).ToString("0.###"));
-                }
-
-                if (lengths.Count < 2)
-                    return false;
-
-                double targetWidth = Math.Abs(hole.ModelRadius) * 2.0;
-                double viewToModelScale = hole.Radius > 0
-                    ? Math.Abs(hole.ModelRadius / hole.Radius)
-                    : 1.0;
-                double targetLength = Math.Abs(hole.SlotLength) * viewToModelScale;
-
-                CalloutLengthInfo width = FindClosestCalloutLength(lengths, targetWidth, null);
-                CalloutLengthInfo length = FindClosestCalloutLength(lengths, targetLength, width);
-                if (width == null || length == null ||
-                    string.IsNullOrWhiteSpace(width.VariableName) ||
-                    string.IsNullOrWhiteSpace(length.VariableName))
-                    return false;
-
-                double widthError = Math.Abs(width.Length - targetWidth);
-                double lengthError = Math.Abs(length.Length - targetLength);
-                double widthTolerance = Math.Max(0.0002, targetWidth * 0.08);
-                double lengthTolerance = Math.Max(0.0003, targetLength * 0.08);
-                if (widthError > widthTolerance || lengthError > lengthTolerance)
-                {
-                    Debug.WriteLine("[DIM HOLE CALLOUT] keep original. widthErrorMm=" +
-                        (widthError * 1000.0).ToString("0.###") +
-                        ", lengthErrorMm=" + (lengthError * 1000.0).ToString("0.###"));
-                    return false;
-                }
-
-                string linkedText = FormatCalloutVariableToken(width.VariableName) +
-                    " X " +
-                    FormatCalloutVariableToken(length.VariableName);
-                displayDimension.SetText(
-                    (int)swDimensionTextParts_e.swDimensionTextAll,
-                    linkedText);
-
-                Debug.WriteLine("[DIM HOLE CALLOUT] linked slot text=" + linkedText +
-                    ", target=" + (targetWidth * 1000.0).ToString("0.###") +
-                    "x" + (targetLength * 1000.0).ToString("0.###"));
-                return true;
-            }
-            catch (Exception ex)
-            {
-                Debug.WriteLine("[DIM HOLE CALLOUT] simplify failed: " + ex.Message);
-                return false;
-            }
-        }
-
-        private string FormatCalloutVariableToken(string variableName)
-        {
-            string name = (variableName ?? "").Trim();
-            if (name.Length == 0)
-                return "";
-
-            if (name.StartsWith("<", StringComparison.Ordinal) &&
-                name.EndsWith(">", StringComparison.Ordinal))
-                return name;
-
-            return "<" + name.Trim('<', '>') + ">";
-        }
-
-        private CalloutLengthInfo FindClosestCalloutLength(
-            List<CalloutLengthInfo> values,
-            double target,
-            CalloutLengthInfo excluded)
-        {
-            CalloutLengthInfo best = null;
-            double bestError = double.MaxValue;
-            foreach (CalloutLengthInfo value in values)
-            {
-                if (value == null || ReferenceEquals(value, excluded))
+                if (!(item is CalloutVariable variable) || !(item is CalloutLengthVariable size))
                     continue;
 
-                double error = Math.Abs(value.Length - target);
-                if (error < bestError)
-                {
-                    bestError = error;
-                    best = value;
-                }
+                string name = (variable.VariableName ?? "").Trim().Trim('<', '>').ToLowerInvariant();
+                string token = "<" + name + ">";
+                if (definition.IndexOf(token, StringComparison.OrdinalIgnoreCase) < 0)
+                    continue;
+
+                if ((name == "hw-diam" || name == "hw-thruholedia") &&
+                    Math.Abs(size.Length - width) <= toleranceM)
+                    widthToken = token;
+                if (name == "hw-slot-length" && Math.Abs(size.Length - length) <= toleranceM)
+                    hasLength = true;
             }
-            return best;
+            return widthToken != null && hasLength;
+        }
+
+        private static void RemoveRejectedSlotCallouts(ModelDoc2 model, List<DisplayDimension> rejected)
+        {
+            if (rejected.Count == 0)
+                return;
+
+            model.ClearSelection2(true);
+            try
+            {
+                int selected = 0;
+                foreach (DisplayDimension dim in rejected)
+                {
+                    if (dim.GetAnnotation() is Annotation annotation && annotation.Select3(true, null))
+                        selected++;
+                }
+                var selection = model.SelectionManager as SelectionMgr;
+                if (selected == 0 || selection?.GetSelectedObjectCount2(-1) != selected ||
+                    !model.Extension.DeleteSelection2(0) || selected != rejected.Count)
+                    throw new InvalidOperationException("SOLIDWORKS không xác nhận xóa đủ các DIM Slot bị loại.");
+            }
+            finally
+            {
+                model.ClearSelection2(true);
+            }
         }
 
         private LineInfo FindPositionContour(HoleInfo hole, List<LineInfo> contours, ViewBounds bounds, bool horizontal)

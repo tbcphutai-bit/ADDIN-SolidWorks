@@ -27,7 +27,7 @@ namespace ADDIN.Commands
             int size = raw == null ? -1 : raw.Length;
             int stride = raw == null || hitCount <= 0 ? 0 :
                 size == hitCount * 9 ? 9 : size == hitCount * 6 ? 6 : 0;
-            Debug.WriteLine(string.Format(CultureInfo.InvariantCulture,
+            WriteDetail(string.Format(CultureInfo.InvariantCulture,
                 "[CG22][FIX1_RAW] Id={0} Source={1} Target={2} Hole={3} " +
                 "Hits={4} Bodies={5} RawLength={6} Stride={7}",
                 row.Id, row.SourceOccurrence, row.TargetOccurrence,
@@ -38,14 +38,14 @@ namespace ADDIN.Commands
             for (int i = 0; i < n; ++i)
             {
                 int p = i * stride;
-                Debug.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                WriteDetail(string.Format(CultureInfo.InvariantCulture,
                     "[CG22][FIX1_HIT] Id={0} i={1} Body={2} Ray={3} Flags={4} " +
                     "X={5:R} Y={6:R} Z={7:R}",
                     row.Id, i, raw[p], raw[p + 1], raw[p + 2],
                     raw[p + 3], raw[p + 4], raw[p + 5]));
             }
             if (hitCount > n)
-                Debug.WriteLine("[CG22][FIX1_HIT] TruncatedRemaining=" + (hitCount - n));
+                WriteDetail("[CG22][FIX1_HIT] TruncatedRemaining=" + (hitCount - n));
         }
 
         private static void Cg22Fix1WriteSummary(CheckHoleCg2Report report)
@@ -73,7 +73,7 @@ namespace ADDIN.Commands
                 string.Equals(r.TargetOccurrence, "2222-04-TI-b4-fr1-1",
                     StringComparison.OrdinalIgnoreCase)).OrderBy(r => r.Id))
             {
-                Debug.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                WriteDetail(string.Format(CultureInfo.InvariantCulture,
                     "[CG22][FIX1_FOCUS] Id={0} Hole={1} Material={2} " +
                     "SpanMm={3:F4} Hits={4} Geometry={5} Probe={6} " +
                     "Entry={7} Exit={8}",

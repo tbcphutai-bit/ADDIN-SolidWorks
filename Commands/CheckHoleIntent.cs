@@ -14,8 +14,8 @@ namespace ADDIN.Commands
 {
     internal enum MissingHoleGeometry { Unverified, Ambiguous, VerifiedBlocked }
     internal enum MissingHoleExisting { None, Possible, Covered }
-    internal enum MissingHoleDecision { Undecided, TargetRequiresHole, OneSidedAllowed, Revoke }
-    internal enum MissingHoleVerdict { REVIEW_REQUIRED, UNVERIFIED, EXISTING_NG_HANDLED, ONE_SIDED_OK, MISSING_HOLE_NG }
+    internal enum MissingHoleDecision { Undecided, TargetRequiresHole, OneSidedAllowed, Revoke, AcceptReview }
+    internal enum MissingHoleVerdict { REVIEW_REQUIRED, UNVERIFIED, EXISTING_NG_HANDLED, ONE_SIDED_OK, MISSING_HOLE_NG, REVIEW_ACCEPTED }
 
     internal readonly struct MissingHolePoint
     {
@@ -56,6 +56,11 @@ namespace ADDIN.Commands
         public readonly int Id, ReviewPriority;
         public readonly string Source, Target, Reference, Coverage, ExistingReference;
         internal readonly string ReviewRejection;
+        internal string MatingPathGroupKey { get; set; }
+        internal string InterferenceGroupKey, DiagnosticReasonCode, ContactGroupKey;
+        internal double? LocalInterferenceMm3, AdjacentLayerOffsetMm;
+        internal MissingHoleScope ReviewScope;
+        internal bool AdjacentOpeningDetected { get; set; }
         public readonly MissingHolePoint Position, TargetLocal, Entry, Exit, Axis;
         public readonly double DiameterMm;
         public readonly MissingHoleGeometry Geometry;
@@ -105,6 +110,25 @@ namespace ADDIN.Commands
         public readonly int NotEnumerated, Confirmed, Review, Unverified, OneSided, Existing;
         public readonly string StoreError;
         public readonly long RuleBookRevision;
+        internal readonly long ReviewRevision;
+        internal readonly MissingHoleSnapshot BeforeReviewMemory;
+        internal readonly int Accepted;
+
+        internal MissingHoleSnapshot(MissingHoleSnapshot original, List<MissingHoleResult> rows, long revision)
+        {
+            BeforeReviewMemory = original;
+            Rows = rows.AsReadOnly();
+            ReviewRevision = revision;
+            Accepted = rows.Count(r => r.Verdict == MissingHoleVerdict.REVIEW_ACCEPTED);
+            Review = rows.Count(r => r.Verdict == MissingHoleVerdict.REVIEW_REQUIRED);
+            RuleBookRevision = original.RuleBookRevision;
+            StoreError = original.StoreError;
+            NotEnumerated = original.NotEnumerated;
+            Confirmed = original.Confirmed;
+            OneSided = original.OneSided;
+            Existing = original.Existing;
+            Unverified = original.Unverified;
+        }
         public MissingHoleSnapshot(IEnumerable<MissingHoleResult> rows, int notEnumerated, MissingHoleRuleBook book, string error)
         {
             Rows = rows.ToList().AsReadOnly(); NotEnumerated = Math.Max(0, notEnumerated);
@@ -165,8 +189,22 @@ namespace ADDIN.Commands
                 return new MissingHoleResult(e, MissingHoleVerdict.EXISTING_NG_HANDLED, "MATCHED_EXISTING_NG", "Vị trí đã thuộc " + e.ExistingReference + ".");
             if (!e.Position.Valid || !e.Axis.Valid || !e.FiniteDiameter || e.Geometry == MissingHoleGeometry.Unverified)
                 return new MissingHoleResult(e, MissingHoleVerdict.UNVERIFIED, "GEOMETRY_UNVERIFIED", "Chưa xác minh được hình học tại vị trí này.");
+            if (e.DiagnosticReasonCode != null)
+                return new MissingHoleResult(e, MissingHoleVerdict.UNVERIFIED, e.DiagnosticReasonCode,
+                    e.DiagnosticReasonCode.StartsWith("SAME_POINT_", StringComparison.Ordinal) ? "Đã gộp với vị trí cùng lớp."
+                    : e.DiagnosticReasonCode == "INTERSECTION_UNVERIFIED" ? "Không đo được giao thoa tại trụ."
+                    : e.DiagnosticReasonCode == "NO_LOCAL_INTERFERENCE" ? "Không có giao thoa trong vùng đo tại trụ."
+                    : "Chưa xác định được quan hệ lắp của hai chi tiết tại vị trí này.");
+            if (e.LocalInterferenceMm3.HasValue)
+                return Review(e, "LOCAL_INTERFERENCE", "Trụ đồng tâm với lỗ. Thể tích giao thoa cục bộ "
+                    + e.LocalInterferenceMm3.Value.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)
+                    + " mm³. Kiểm tra yêu cầu lắp ghép.");
             if (e.Existing == MissingHoleExisting.Possible)
                 return Review(e, "POSSIBLE_EXISTING_NG", "Có thể trùng với " + e.ExistingReference + ". Cần xem lại vị trí đối ứng.");
+            if (e.AdjacentLayerOffsetMm.HasValue)
+                return Review(e, "OFFSET_ON_ADJACENT_LAYER", "Lỗ trên lớp kế tiếp cùng trục với lỗ đã báo NG. Kiểm tra yêu cầu xuyên qua lớp này.");
+            if (e.AdjacentOpeningDetected)
+                return Review(e, "ADJACENT_OPENING_REVIEW", "Trục lỗ gặp vật liệu trên lớp đối ứng. Có biên lỗ hoặc rãnh ở gần.");
             if (e.Geometry != MissingHoleGeometry.VerifiedBlocked)
                 return Review(e, "GEOMETRY_AMBIGUOUS", "Có dấu hiệu lỗ một phía, nhưng chưa loại trừ lỗ lệch, rãnh, biên hoặc phần vật liệu khác.");
             if (e.Scope == null)
@@ -176,6 +214,8 @@ namespace ADDIN.Commands
             if (book != null && (book.Schema != 1 || book.AssemblyKey != e.Scope.AssemblyKey))
                 return Review(e, "RULE_SCOPE_MISMATCH", "Quy tắc không thuộc phiên bản hoặc phạm vi Assembly hiện tại.");
             MissingHoleRule[] choices = rules[e.Scope.Key].ToArray();
+            if (choices.Length == 0 && e.ContactGroupKey != null)
+                return Review(e, "CONTACT_ARRAY_BLOCKED", "Trục lỗ gặp vật liệu trên tấm tiếp xúc. Cần xác nhận yêu cầu khoan xuyên.");
             if (choices.Length == 0)
                 return Review(e, "NO_APPROVED_INTENT", "Part đích có vật liệu trên trục. Chưa có yêu cầu thiết kế đã duyệt cho vị trí này.");
             if (choices.Length != 1)
@@ -277,7 +317,8 @@ namespace ADDIN.Commands
         {
             Guid id; DateTime from, to;
             return r != null && Guid.TryParseExact(r.Id, "N", out id) && r.Revision > 0 && ValidHash(r.Key) && ValidHash(r.Fingerprint)
-                && (r.Decision == MissingHoleDecision.TargetRequiresHole || r.Decision == MissingHoleDecision.OneSidedAllowed)
+                && (r.Decision == MissingHoleDecision.TargetRequiresHole || r.Decision == MissingHoleDecision.OneSidedAllowed
+                    || r.Decision == MissingHoleDecision.AcceptReview)
                 && ValidText(r.Reference, 300) && ValidText(r.Reason, 500) && ValidText(r.ApprovedBy, 180)
                 && MissingHoleRuleBook.TryDates(r, out from, out to);
         }
@@ -290,7 +331,8 @@ namespace ADDIN.Commands
             var changes = scopes.GroupBy(x => x.Key, StringComparer.Ordinal).Select(g => g.Single()).ToArray();
             if (changes.Length == 0 || changes.Length > 100 || changes.Any(x => x.AssemblyKey != assemblyKey || !ValidHash(x.Key) || !ValidHash(x.Fingerprint))
                 || !ValidText(reference, 300) || !ValidText(reason, 500) || !ValidText(actor, 180) || utcNow.Kind != DateTimeKind.Utc
-                || (decision != MissingHoleDecision.TargetRequiresHole && decision != MissingHoleDecision.OneSidedAllowed && decision != MissingHoleDecision.Revoke))
+                || (decision != MissingHoleDecision.TargetRequiresHole && decision != MissingHoleDecision.OneSidedAllowed
+                    && decision != MissingHoleDecision.Revoke && decision != MissingHoleDecision.AcceptReview))
                 throw new InvalidDataException("Cần chọn vị trí, quyết định, nguồn và lý do hợp lệ.");
             Directory.CreateDirectory(root);
             using (var mutex = new Mutex(false, @"Local\XToolPro.CheckHole.Intent." + Hash(Path.GetFullPath(path).ToUpperInvariant())))

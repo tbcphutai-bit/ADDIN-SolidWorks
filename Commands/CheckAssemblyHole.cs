@@ -175,9 +175,49 @@ namespace ADDIN.Commands
             }
         }
 
+        [DllImport("user32.dll", EntryPoint = "IsWindowEnabled")]
+        private static extern bool IsCheckHoleFrameEnabled(IntPtr handle);
+        private int runEntered;
+        private IntPtr checkHoleFrame;
+
+        private bool CheckHoleReady(out string message)
+        {
+            message = "Hãy hoàn tất lệnh hoặc đóng hộp thoại đang mở trong SOLIDWORKS.";
+            try
+            {
+                checkHoleFrame = new IntPtr((swApp?.Frame() as IFrame)?.GetHWndx64() ?? 0);
+                if (checkHoleFrame == IntPtr.Zero || !IsCheckHoleFrameEnabled(checkHoleFrame)
+                    || swApp.CommandInProgress) return false;
+                swApp.GetRunningCommandInfo(out _, out _, out bool active);
+                return !active;
+            }
+            catch (COMException)
+            {
+                message = "SOLIDWORKS chưa sẵn sàng. Hãy thử lại khi cửa sổ chính nhận thao tác.";
+                return false;
+            }
+        }
+
         public void Run()
         {
-            if (running || closeRequested) return;
+            if (running || closeRequested || System.Threading.Interlocked.CompareExchange(ref runEntered, 1, 0) != 0) return;
+            try
+            {
+                if (!CheckHoleReady(out string message))
+                {
+                    Debug.WriteLine("[CHECK HOLE ASSY] blocked before scan: " + message);
+                    PublishResultText(message);
+                    return;
+                }
+                ResetReviewEvidence();
+                try { RunChecked(); }
+                finally { ResetReviewEvidence(); }
+            }
+            finally { System.Threading.Interlocked.Exchange(ref runEntered, 0); }
+        }
+
+        private void RunChecked()
+        {
             FlushReportInvalidation();
             RunProfile profile = new RunProfile();
             activeProfile = profile;
@@ -190,7 +230,7 @@ namespace ADDIN.Commands
             {
                 validationWatch.Stop();
                 profile.ValidationMs = validationWatch.ElapsedMilliseconds;
-                PublishResultText("Hay mo Assembly can kiem tra truoc khi chay CHECK HOLE.");
+                PublishValidationResult("Hãy mở Assembly cần kiểm tra trước khi chạy Check Hole.");
                 runWatch.Stop();
                 WriteRunProfile(profile, runWatch.ElapsedMilliseconds);
                 activeProfile = null;
@@ -201,7 +241,7 @@ namespace ADDIN.Commands
             {
                 validationWatch.Stop();
                 profile.ValidationMs = validationWatch.ElapsedMilliseconds;
-                PublishResultText("Hay thoat khoi Sketch dang edit truoc khi chay CHECK HOLE.");
+                PublishValidationResult("Hãy thoát Sketch đang sửa trước khi chạy Check Hole.");
                 runWatch.Stop();
                 WriteRunProfile(profile, runWatch.ElapsedMilliseconds);
                 activeProfile = null;
@@ -228,6 +268,10 @@ namespace ADDIN.Commands
             Cursor previousCursor = Cursor.Current;
             bool oldCommandInProgress = false;
             bool hasOldCommandInProgress = false;
+#if DEBUG
+            var previousDetailLog = detailLog;
+            detailLog = null;
+#endif
             try
             {
                 // CG2.5 transient viewport markers are never persisted.
@@ -242,10 +286,16 @@ namespace ADDIN.Commands
                 });
                 resultsForm.IntentDecisionAction = (rows, decision, reason, note) =>
                     ExecuteResultAction(() => ApplyIntentDecisions(rows, decision, reason, note));
+                resultsForm.ReviewMemoryAction = row => ExecuteResultAction(() => ChangeReviewMemory(row));
                 resultsForm.ClearHolePreviewAction = () => ExecuteResultAction(() => { ClearHolePreview(); resultsForm.SetPreviewStatus(null); });
                 EnableDiagnostics = resultsForm.DiagnosticEnabled;
                 AutoCreateMarkers = resultsForm.AutoMarkersEnabled;
+#if DEBUG
+                if (EnableDiagnostics || VerboseHoleDebug)
+                    detailLog = OpenDetailLog();
+#endif
                 resultsForm.BeginRun();
+                OpenResultsWindow();
                 Cursor.Current = Cursors.WaitCursor;
                 try
                 {
@@ -356,7 +406,8 @@ namespace ADDIN.Commands
                 evaluateWatch.Stop();
                 profile.EvaluateMs = evaluateWatch.ElapsedMilliseconds;
                 Stopwatch patternWatch = Stopwatch.StartNew();
-                List<PatternIssue> patternIssues = BuildPatternIssues(holes, results);
+                List<PatternIssue> patternIssues = BuildPatternIssues(model, holes, results, out var matchedPairs, out var rowReviews);
+                AppendRepeatedHoleRowIssues(holes, results, patternIssues);
                 patternWatch.Stop();
                 profile.PatternMs = patternWatch.ElapsedMilliseconds;
 
@@ -367,12 +418,18 @@ namespace ADDIN.Commands
                     throw new InvalidOperationException("Model đã thay đổi trong lúc kiểm tra. Hãy chạy lại.");
                 Stopwatch reportWatch = Stopwatch.StartNew();
                 lastReport = BuildReport(model.GetTitle(), SafeConfigurationName(model), holes, results, patternIssues, 0, slotRowReviews);
+                foreach (var review in rowReviews)
+                {
+                    review.Id = lastReport.Rows.Count;
+                    lastReport.Rows.Add(review);
+                }
                 lastReport.ConnectionCoverage = BuildConnectionCoverage(holes, results);
                 // CG2: broad-phase component screening only. Never changes production NG.
                 // AABB overlap is not proof of solid contact or a missing hole.
                 try
                 {
-                    lastReport.PartRelations = BuildCg2PartRelations(assembly, holes);
+                    var matingPaths = BuildMatingPathSeeds(holes, matchedPairs);
+                    lastReport.PartRelations = BuildCg2PartRelations(assembly, holes, matingPaths);
                 }
                 catch (OperationCanceledException)
                 {
@@ -454,7 +511,9 @@ namespace ADDIN.Commands
                         cg22DebugError.ToString());
                 }
 #endif
-                lastReport.SetMissingIntent(BuildIntentSnapshot(model, holes, probeHoles, results, patternIssues, lastReport.PartRelations, intentHints));
+                lastReport.SetMissingIntent(BuildIntentSnapshot(model, holes, probeHoles, results, patternIssues,
+                    lastReport.PartRelations, intentHints, matchedPairs));
+                SaveReviewTrace();
                 ThrowIfCanceled();
                 if (!model.Equals(swApp.ActiveDoc as ModelDoc2) || !string.Equals(inputState, CaptureModelState(model), StringComparison.Ordinal))
                     throw new InvalidOperationException("Model đã thay đổi trong khi CG2 quét; hãy chạy lại.");
@@ -516,6 +575,9 @@ namespace ADDIN.Commands
             }
             finally
             {
+#if DEBUG
+                CloseDetailLog(previousDetailLog);
+#endif
                 runWatch.Stop();
                 Debug.WriteLine("[CHECK HOLE ASSY] FINALLY elapsedMs=" + runWatch.ElapsedMilliseconds);
                 WriteRunProfile(profile, runWatch.ElapsedMilliseconds);
@@ -767,7 +829,7 @@ namespace ADDIN.Commands
                 int before = result.Count;
 
                 if (bodies.Length == 0 && VerboseHoleDebug)
-                    Debug.WriteLine("[CHECK HOLE ASSY] component=" + occurrence + ", reason=no solid body");
+                    WriteDetail("[CHECK HOLE ASSY] component=" + occurrence + ", reason=no solid body");
 
                 for (int bodyIndex = 0; bodyIndex < bodies.Length; bodyIndex++)
                 {
@@ -792,7 +854,7 @@ namespace ADDIN.Commands
                     {
                         Face2 face = faceObject as Face2;
                         HoleAxis cylinder;
-                        if (TryReadHoleCylinder(face, transform, occurrence, path, bodyName, out cylinder))
+                        if (TryReadHoleCylinder(face, transform, occurrence, path, bodyName, out cylinder, referencedConfiguration))
                         {
                             result.Add(cylinder);
                             bodyCylinders.Add(cylinder);
@@ -819,7 +881,7 @@ namespace ADDIN.Commands
                         activeProfile.BodyEnumerationMs += bodyEnumerationWatch.ElapsedMilliseconds;
                 }
 
-                Debug.WriteLine("[CHECK HOLE ASSY] component=" + occurrence
+                WriteDetail("[CHECK HOLE ASSY] component=" + occurrence
                     + ", bodies=" + bodies.Length
                     + ", fullCylinder=" + (result.Count - before));
             }
@@ -834,7 +896,8 @@ namespace ADDIN.Commands
             string occurrence,
             string path,
             string bodyName,
-            out HoleAxis hole)
+            out HoleAxis hole,
+            string referencedConfiguration = null)
         {
             hole = null;
             if (face == null || transform == null || mathUtility == null)
@@ -910,7 +973,7 @@ namespace ADDIN.Commands
                         out maxProjection,
                         out curvedBoundarySampleCount))
                     {
-                        Debug.WriteLine("[CHECK HOLE ASSY] CURVED_CYLINDER_FALLBACK rejected. component="
+                        WriteDetail("[CHECK HOLE ASSY] CURVED_CYLINDER_FALLBACK rejected. component="
                             + occurrence + ", circleEdges=" + circularEdgeCenters.Count);
                         return false;
                     }
@@ -929,7 +992,7 @@ namespace ADDIN.Commands
                     && sweep <= SlotEndMaximumSweepRad;
                 if (!isFullCylinder && !isSlotEnd)
                 {
-                    Debug.WriteLine("[CHECK HOLE ASSY] skip partial cylinder. component="
+                    WriteDetail("[CHECK HOLE ASSY] skip partial cylinder. component="
                         + occurrence + ", sweep="
                         + sweep.ToString("0.###", CultureInfo.InvariantCulture));
                     return false;
@@ -942,6 +1005,10 @@ namespace ADDIN.Commands
                     ComponentOccurrence = occurrence,
                     ComponentPath = path,
                     BodyName = bodyName,
+                    RepeatedRoundKey = isFullCylinder && !usedCurvedBoundaryFallback
+                        && !string.IsNullOrEmpty(path) && !string.IsNullOrEmpty(referencedConfiguration)
+                        ? BuildRepeatedRoundKey(path, referencedConfiguration, bodyName, localOrigin, localAxis, cylinder[6])
+                        : null,
                     Point = linePoint,
                     Direction = axis,
                     Center = Add(linePoint, Scale(axis, middleProjection)),
@@ -1856,7 +1923,7 @@ namespace ADDIN.Commands
                     if (!uniqueLeftover && IsFarAssignmentAmbiguous(candidate, candidates))
                     {
                         ambiguous++;
-                        Debug.WriteLine("[CHECK HOLE ASSY] FAR_RECOVERY AMBIGUOUS"
+                        WriteDetail("[CHECK HOLE ASSY] FAR_RECOVERY AMBIGUOUS"
                             + " occurrenceA=" + trust.OccurrenceA
                             + ", occurrenceB=" + trust.OccurrenceB
                             + ", source=" + holes[candidate.SourceIndex].ComponentOccurrence
@@ -1891,7 +1958,7 @@ namespace ADDIN.Commands
                         acceptedExistingStack++;
                     else
                         acceptedUnmatched++;
-                    Debug.WriteLine("[CHECK HOLE ASSY] FAR_RECOVERY MATCH"
+                    WriteDetail("[CHECK HOLE ASSY] FAR_RECOVERY MATCH"
                         + " anchorCount=" + anchorCount
                         + ", assignment=" + (uniqueLeftover ? "UNIQUE_LEFTOVER" : "GLOBAL_ASSIGNMENT")
                         + ", source=" + source.ComponentOccurrence
@@ -2564,14 +2631,14 @@ namespace ADDIN.Commands
             if (result.IsNg && stack.MatchSource == HoleMatchSource.FarMisalignmentRecovery)
                 result.Reason = "FAR_MISALIGNMENT";
 
-            Debug.WriteLine("[CHECK HOLE ASSY] stack components="
+            WriteDetail("[CHECK HOLE ASSY] stack components="
                 + string.Join(", ", stack.Holes.Select(item => item.ComponentOccurrence))
                 + ", maxOffset=" + FormatMm(result.MaxOffsetM) + "mm"
                 + ", maxAngle=" + result.MaxAngleDeg.ToString("0.###", CultureInfo.InvariantCulture)
                 + "deg, status=" + (result.IsNg ? "NG" : "OK"));
             if (containsRecoveredDeformed)
             {
-                Debug.WriteLine("[CHECK HOLE ASSY] DEFORMED_STACK"
+                WriteDetail("[CHECK HOLE ASSY] DEFORMED_STACK"
                     + " components=" + string.Join(" <-> ", stack.Holes.Select(item => item.ComponentOccurrence))
                     + ", sources=" + string.Join(" <-> ", stack.Holes.Select(GetHoleSourceName))
                     + ", transverseOffset=" + FormatMm(result.MaxOffsetM) + "mm"
@@ -2627,9 +2694,12 @@ namespace ADDIN.Commands
         /// Khong phu thuoc feature Linear Pattern: hang lo duoc nhan dang tu tam lo thuc te.
         /// </summary>
         private List<PatternIssue> BuildPatternIssues(
+            ModelDoc2 model,
             List<HoleAxis> holes,
-            List<HoleStackResult> stackResults)
+            List<HoleStackResult> stackResults,
+            out Dictionary<string, List<PatternAnchorPair>> matchedPairs, out List<CheckHoleReportRow> rowReviews)
         {
+            rowReviews = new List<CheckHoleReportRow>();
             List<PatternIssue> issues = new List<PatternIssue>();
             HashSet<string> issueKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             Stopwatch patternPrepareWatch = Stopwatch.StartNew();
@@ -2637,12 +2707,38 @@ namespace ADDIN.Commands
                 .Where(item => !item.IsNg && item.Stack != null && item.Stack.Holes.Count >= 2)
                 .ToList();
             Dictionary<string, List<PatternAnchorPair>> pairs = BuildPatternAnchorPairs(validStacks);
+            matchedPairs = pairs;
+            var holesByComponent = holes.ToLookup(hole => hole.ComponentOccurrence, StringComparer.OrdinalIgnoreCase);
             patternPrepareWatch.Stop();
             if (activeProfile != null)
                 activeProfile.PatternPrepareMs += patternPrepareWatch.ElapsedMilliseconds;
+
+            bool logDetails = VerboseHoleDebug || EnableDiagnostics;
+            var phaseWatch = Stopwatch.StartNew();
+            var progressWatch = Stopwatch.StartNew();
+            string activeConfiguration = SafeConfigurationName(model);
+            int updateStamp = model.GetUpdateStamp();
+            void PublishPatternProgress(string text)
+            {
+                PublishResultText(text);
+                ThrowIfCanceled();
+                if (!model.Equals(swApp.ActiveDoc as ModelDoc2)
+                    || updateStamp != model.GetUpdateStamp()
+                    || !string.Equals(activeConfiguration, SafeConfigurationName(model), StringComparison.Ordinal))
+                    throw new InvalidOperationException("Assembly đã thay đổi trong lúc ghép Pattern. Hãy kiểm tra lại.");
+                progressWatch.Restart();
+            }
+
+            Debug.WriteLine("[CHECK HOLE ASSY] PATTERN_STAGE anchor begin componentPairs=" + pairs.Count);
+            PublishPatternProgress("Đang ghép Pattern 0/" + pairs.Count + " cặp chi tiết...");
+            int processedPairs = 0;
             int comparedRows = 0;
             foreach (KeyValuePair<string, List<PatternAnchorPair>> pairEntry in pairs)
             {
+                if (progressWatch.ElapsedMilliseconds >= 250)
+                    PublishPatternProgress("Đang ghép Pattern " + processedPairs + "/" + pairs.Count + " cặp chi tiết...");
+                processedPairs++;
+
                 List<PatternAnchorPair> anchors = pairEntry.Value;
                 if (anchors.Count == 0)
                     continue;
@@ -2650,10 +2746,8 @@ namespace ADDIN.Commands
                 string firstComponent = anchors[0].First.ComponentOccurrence;
                 string secondComponent = anchors[0].Second.ComponentOccurrence;
                 Stopwatch patternAssignmentWatch = Stopwatch.StartNew();
-                List<HoleAxis> firstHoles = holes.Where(item => string.Equals(
-                    item.ComponentOccurrence, firstComponent, StringComparison.OrdinalIgnoreCase)).ToList();
-                List<HoleAxis> secondHoles = holes.Where(item => string.Equals(
-                    item.ComponentOccurrence, secondComponent, StringComparison.OrdinalIgnoreCase)).ToList();
+                List<HoleAxis> firstHoles = holesByComponent[firstComponent].ToList();
+                List<HoleAxis> secondHoles = holesByComponent[secondComponent].ToList();
                 List<PatternRowCandidate> candidates = BuildPatternRowCandidates(
                     anchors, firstHoles, secondHoles);
                 List<PatternRowCandidate> acceptedRows = new List<PatternRowCandidate>();
@@ -2676,7 +2770,8 @@ namespace ADDIN.Commands
                         candidate.FirstRow,
                         candidate.SecondRow,
                         issues,
-                        issueKeys);
+                        issueKeys,
+                        logDetails);
                     patternEvaluationWatch.Stop();
                     if (activeProfile != null)
                         activeProfile.PatternEvaluationMs += patternEvaluationWatch.ElapsedMilliseconds;
@@ -2693,11 +2788,16 @@ namespace ADDIN.Commands
                         + ", acceptedRows=" + acceptedRows.Count);
             }
 
+            Debug.WriteLine("[CHECK HOLE ASSY] PATTERN_STAGE anchor end elapsedMs=" + phaseWatch.ElapsedMilliseconds);
             // Nhan them truong hop hai hang lo tren hai lop ke nhau co cung so lo,
             // cung pitch va cung huong, nhung ca hang bi dich nen khong con lo neo
             // dong tam. Nhanh nay chay sau logic co neo va khong thay doi logic cu.
             Stopwatch wholeRowEvaluationWatch = Stopwatch.StartNew();
-            int wholeRowIssues = BuildShiftedWholeRowIssues(holes, issues, issueKeys);
+            Debug.WriteLine("[CHECK HOLE ASSY] PATTERN_STAGE shifted rows begin");
+            PublishPatternProgress("Đang kiểm tra các hàng lỗ bị dịch...");
+            int wholeRowIssues = BuildShiftedWholeRowIssues(holes, issues, issueKeys, rowReviews);
+            Debug.WriteLine("[CHECK HOLE ASSY] PATTERN_STAGE missing hole begin");
+            PublishPatternProgress("Đang đối chiếu vật liệu tại lỗ Pattern nghi thiếu...");
             int missingHoles = AppendMissingPatternIssues(holes, stackResults, issues, issueKeys, LocateMissingHoleSurface);
             int skippedMissingHoles = AppendSkippedPatternIssues(holes, issues, issueKeys);
             missingHoles += skippedMissingHoles;
@@ -2728,11 +2828,12 @@ namespace ADDIN.Commands
             return issues;
         }
 
-        private static int BuildShiftedWholeRowIssues(
+        private int BuildShiftedWholeRowIssues(
             List<HoleAxis> holes,
             List<PatternIssue> issues,
-            HashSet<string> issueKeys)
+            HashSet<string> issueKeys, List<CheckHoleReportRow> reviews)
         {
+            var mateCache = new Dictionary<string, List<MatingFaces>>(StringComparer.OrdinalIgnoreCase);
             List<IndependentPatternRow> rows = BuildIndependentPatternRows(holes);
             HashSet<string> acceptedPairs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             int added = 0;
@@ -2769,7 +2870,7 @@ namespace ADDIN.Commands
                         continue;
 
                     double overlapFraction = GetProjectedOverlapFraction(firstOrdered, secondOrdered, direction);
-                    if (overlapFraction < WholeRowMinimumOverlapFraction)
+                    if (overlapFraction < WholeRowMinimumOverlapFraction && firstOrdered.Count != 3)
                     {
                         if (VerboseHoleDebug) Debug.WriteLine("[CHECK HOLE ASSY] WHOLE ROW reject overlap: "
                             + first.ComponentOccurrence + " <-> " + second.ComponentOccurrence
@@ -2779,10 +2880,14 @@ namespace ADDIN.Commands
 
                     if (HasNearConcentricAnchor(firstOrdered, secondOrdered))
                     {
+                        var review = ReviewOnePitchShift(firstOrdered, secondOrdered, direction, mateCache);
+                        if (review != null) reviews.Add(review);
                         if (VerboseHoleDebug) Debug.WriteLine("[CHECK HOLE ASSY] WHOLE ROW skip; anchor exists: "
                             + first.ComponentOccurrence + " <-> " + second.ComponentOccurrence);
                         continue;
                     }
+
+                    if (overlapFraction < WholeRowMinimumOverlapFraction) continue;
 
                     bool compatible = true;
                     double maximumPitchDifference = 0.0;
@@ -2837,7 +2942,7 @@ namespace ADDIN.Commands
                         continue;
                     }
 
-                    Debug.WriteLine("[CHECK HOLE ASSY] WHOLE ROW accepted: "
+                    WriteDetail("[CHECK HOLE ASSY] WHOLE ROW accepted: "
                         + first.ComponentOccurrence + " <-> " + second.ComponentOccurrence
                         + ", holes=" + firstOrdered.Count
                         + ", overlap=" + overlapFraction.ToString("0.###", CultureInfo.InvariantCulture)
@@ -2883,8 +2988,7 @@ namespace ADDIN.Commands
         {
             List<IndependentPatternRow> result = new List<IndependentPatternRow>();
             HashSet<string> keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (IGrouping<string, HoleAxis> componentGroup in holes
-                .GroupBy(item => item.ComponentOccurrence ?? "", StringComparer.OrdinalIgnoreCase))
+            foreach (var componentGroup in holes.GroupBy(item => (item.ComponentOccurrence, item.BodyName)))
             {
                 List<HoleAxis> componentHoles = componentGroup.ToList();
                 for (int firstIndex = 0; firstIndex < componentHoles.Count; firstIndex++)
@@ -2918,7 +3022,7 @@ namespace ADDIN.Commands
                             continue;
                         result.Add(new IndependentPatternRow
                         {
-                            ComponentOccurrence = componentGroup.Key,
+                            ComponentOccurrence = componentGroup.Key.ComponentOccurrence,
                             AxisDirection = ClonePoint(anchor.Direction),
                             Direction = direction,
                             Holes = rowHoles
@@ -2977,9 +3081,9 @@ namespace ADDIN.Commands
             List<HoleAxis> first,
             List<HoleAxis> second)
         {
-            string firstKey = (first.Count == 0 ? "" : first[0].ComponentOccurrence) + ":"
+            string firstKey = (first.Count == 0 ? "" : first[0].ComponentOccurrence + "|" + first[0].BodyName) + ":"
                 + string.Join(";", first.Select(item => QuantizePoint(item.Center, 0.0001)));
-            string secondKey = (second.Count == 0 ? "" : second[0].ComponentOccurrence) + ":"
+            string secondKey = (second.Count == 0 ? "" : second[0].ComponentOccurrence + "|" + second[0].BodyName) + ":"
                 + string.Join(";", second.Select(item => QuantizePoint(item.Center, 0.0001)));
             return string.Compare(firstKey, secondKey, StringComparison.OrdinalIgnoreCase) <= 0
                 ? firstKey + "<->" + secondKey
@@ -3005,6 +3109,11 @@ namespace ADDIN.Commands
                         if (string.Equals(first.ComponentOccurrence, second.ComponentOccurrence,
                             StringComparison.OrdinalIgnoreCase))
                             continue;
+                        // A round hole may fit an elongated slot without sharing its center.
+                        if (TransverseCenterDistance(first, second) > PositionToleranceM
+                            || AxisAngleDeg(first.Direction, second.Direction) > AngleToleranceDeg
+                            || !AreHoleLayersAdjacent(first, second, out _))
+                            continue;
                         if (string.Compare(first.ComponentOccurrence, second.ComponentOccurrence,
                             StringComparison.OrdinalIgnoreCase) > 0)
                         {
@@ -3019,7 +3128,8 @@ namespace ADDIN.Commands
                             list = new List<PatternAnchorPair>();
                             result.Add(key, list);
                         }
-                        if (list.Any(item => Distance(item.First.Center, first.Center) <= SameHolePositionToleranceM
+                        if (list.Any(item => SamePatternBody(item.First, first) && SamePatternBody(item.Second, second)
+                            && Distance(item.First.Center, first.Center) <= SameHolePositionToleranceM
                             && Distance(item.Second.Center, second.Center) <= SameHolePositionToleranceM))
                             continue;
                         list.Add(new PatternAnchorPair { First = first, Second = second });
@@ -3113,6 +3223,7 @@ namespace ADDIN.Commands
             int count = 0;
             foreach (PatternAnchorPair item in anchors)
             {
+                if (!SamePatternBody(item.First, origin.First) || !SamePatternBody(item.Second, origin.Second)) continue;
                 double firstRowError = DistanceFromPatternRow(
                     item.First.Center, origin.First.Center, origin.First.Direction, direction);
                 double secondRowError = DistanceFromPatternRow(
@@ -3143,7 +3254,8 @@ namespace ADDIN.Commands
             // PatternDirectionToleranceDeg (3 do) chi la dung sai nhan dang
             // giua hai component; neu dung o day, hang ngan co diem neo cao
             // co the loai mat huong chinh xac cua hang pattern dai.
-            if (OrientedAxisAngleDeg(first.Direction, second.Direction) > PatternDirectionMergeToleranceDeg)
+            if (!SamePatternBody(first.Anchor.First, second.Anchor.First) || !SamePatternBody(first.Anchor.Second, second.Anchor.Second)
+                || OrientedAxisAngleDeg(first.Direction, second.Direction) > PatternDirectionMergeToleranceDeg)
                 return false;
             double firstDistance = DistanceFromPatternRow(
                 second.Anchor.First.Center,
@@ -3158,12 +3270,18 @@ namespace ADDIN.Commands
             return firstDistance <= PatternRowToleranceM && secondDistance <= PatternRowToleranceM;
         }
 
+        private static bool SamePatternBody(HoleAxis first, HoleAxis second)
+        {
+            return string.Equals(first.ComponentOccurrence, second.ComponentOccurrence, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(first.BodyName, second.BodyName, StringComparison.OrdinalIgnoreCase);
+        }
+
         private static List<PatternVector> GetPatternVectors(List<HoleAxis> holes, HoleAxis anchor)
         {
             List<PatternVector> result = new List<PatternVector>();
             foreach (HoleAxis hole in holes)
             {
-                if (!string.Equals(hole.ComponentOccurrence, anchor.ComponentOccurrence, StringComparison.OrdinalIgnoreCase)
+                if (!SamePatternBody(hole, anchor)
                     || ReferenceEquals(hole, anchor)
                     || AxisAngleDeg(hole.Direction, anchor.Direction) > SearchAngleToleranceDeg)
                     continue;
@@ -3295,13 +3413,14 @@ namespace ADDIN.Commands
             List<PatternVector> firstRow,
             List<PatternVector> secondRow,
             List<PatternIssue> issues,
-            HashSet<string> issueKeys)
+            HashSet<string> issueKeys,
+            bool logDetails)
         {
             ComparePatternRowSide(firstAnchor, secondAnchor, rowDirection,
                 firstRow.Where(item => item.DistanceM > PatternMinimumStepM * 0.5)
                     .OrderBy(item => item.DistanceM).ToList(),
                 secondRow.Where(item => item.DistanceM > PatternMinimumStepM * 0.5)
-                    .OrderBy(item => item.DistanceM).ToList(), issues, issueKeys);
+                    .OrderBy(item => item.DistanceM).ToList(), issues, issueKeys, logDetails);
             ComparePatternRowSide(firstAnchor, secondAnchor, Scale(rowDirection, -1.0),
                 firstRow.Where(item => item.DistanceM < -PatternMinimumStepM * 0.5)
                     .OrderByDescending(item => item.DistanceM)
@@ -3309,7 +3428,7 @@ namespace ADDIN.Commands
                 secondRow.Where(item => item.DistanceM < -PatternMinimumStepM * 0.5)
                     .OrderByDescending(item => item.DistanceM)
                     .Select(item => new PatternVector { Hole = item.Hole, Direction = Scale(rowDirection, -1.0), DistanceM = -item.DistanceM, RowErrorM = item.RowErrorM }).ToList(),
-                issues, issueKeys);
+                issues, issueKeys, logDetails);
         }
 
         private static void ComparePatternRowSide(
@@ -3319,60 +3438,64 @@ namespace ADDIN.Commands
             List<PatternVector> firstRow,
             List<PatternVector> secondRow,
             List<PatternIssue> issues,
-            HashSet<string> issueKeys)
+            HashSet<string> issueKeys,
+            bool logDetails)
         {
             if (firstRow.Count == 0 || secondRow.Count == 0)
                 return;
 
             PatternAssignmentResult assignment = BuildAnchorGuidedPatternAssignment(
                 firstAnchor, secondAnchor, rowDirection, firstRow, secondRow);
-            Debug.WriteLine("[CHECK HOLE ASSY] PATTERN_ASSIGNMENT"
-                + " componentA=" + firstAnchor.ComponentOccurrence
-                + " componentB=" + secondAnchor.ComponentOccurrence
-                + " anchorCount=1"
-                + " sourceCount=" + firstRow.Count
-                + " targetCount=" + secondRow.Count
-                + " matchedCount=" + assignment.Matches.Count
-                + " gapSourceCount=" + assignment.GapSourceCount
-                + " gapTargetCount=" + assignment.GapTargetCount
-                + " ambiguousCount=" + assignment.AmbiguousCount
-                + " mode=ANCHOR_GUIDED_MONOTONIC"
-                + " rejectExpectedPosition=" + assignment.RejectExpectedPosition
-                + " rejectPitchShift=" + assignment.RejectPitchShift
-                + " rejectAmbiguous=" + assignment.RejectAmbiguous
-                + " gapAccepted=" + assignment.GapAccepted);
-            if (assignment.GapAccepted > 0)
+            if (logDetails)
             {
-                Debug.WriteLine("[CHECK HOLE ASSY] PATTERN_UNMATCHED"
+                WriteDetail("[CHECK HOLE ASSY] PATTERN_ASSIGNMENT"
                     + " componentA=" + firstAnchor.ComponentOccurrence
                     + " componentB=" + secondAnchor.ComponentOccurrence
+                    + " anchorCount=1"
+                    + " sourceCount=" + firstRow.Count
+                    + " targetCount=" + secondRow.Count
+                    + " matchedCount=" + assignment.Matches.Count
                     + " gapSourceCount=" + assignment.GapSourceCount
                     + " gapTargetCount=" + assignment.GapTargetCount
-                    + " productionResult=AWAITING_MATERIAL_CHECK");
+                    + " ambiguousCount=" + assignment.AmbiguousCount
+                    + " mode=ANCHOR_GUIDED_MONOTONIC"
+                    + " rejectExpectedPosition=" + assignment.RejectExpectedPosition
+                    + " rejectPitchShift=" + assignment.RejectPitchShift
+                    + " rejectAmbiguous=" + assignment.RejectAmbiguous
+                    + " gapAccepted=" + assignment.GapAccepted);
+                if (assignment.GapAccepted > 0)
+                    WriteDetail("[CHECK HOLE ASSY] PATTERN_UNMATCHED"
+                        + " componentA=" + firstAnchor.ComponentOccurrence
+                        + " componentB=" + secondAnchor.ComponentOccurrence
+                        + " gapSourceCount=" + assignment.GapSourceCount
+                        + " gapTargetCount=" + assignment.GapTargetCount
+                        + " productionResult=AWAITING_MATERIAL_CHECK");
             }
 
             foreach (PatternRowMatch match in assignment.AllMatches)
             {
                 if (match.IsAmbiguous)
                 {
-                    Debug.WriteLine("[CHECK HOLE ASSY] PATTERN_UNMATCHED status=AMBIGUOUS"
-                        + ", source=" + FormatPointMm(match.First.Hole.Center)
-                        + ", target=" + FormatPointMm(match.Second.Hole.Center)
-                        + ", confidence=" + match.Confidence.ToString("0.###", CultureInfo.InvariantCulture));
+                    if (logDetails)
+                        WriteDetail("[CHECK HOLE ASSY] PATTERN_UNMATCHED status=AMBIGUOUS"
+                            + ", source=" + FormatPointMm(match.First.Hole.Center)
+                            + ", target=" + FormatPointMm(match.Second.Hole.Center)
+                            + ", confidence=" + match.Confidence.ToString("0.###", CultureInfo.InvariantCulture));
                     continue;
                 }
 
                 double comparedFaceGapM;
                 if (!AreHoleLayersAdjacent(match.First.Hole, match.Second.Hole, out comparedFaceGapM))
                 {
-                    Debug.WriteLine("[CHECK HOLE ASSY] PATTERN skip non-adjacent logical holes: "
-                        + match.First.Hole.ComponentOccurrence + " " + (match.First.Hole.IsSlot ? "SLOT" : "ROUND")
-                        + " center=" + FormatPointMm(match.First.Hole.Center)
-                        + " <-> "
-                        + match.Second.Hole.ComponentOccurrence + " " + (match.Second.Hole.IsSlot ? "SLOT" : "ROUND")
-                        + " center=" + FormatPointMm(match.Second.Hole.Center)
-                        + ", faceGap=" + FormatMm(comparedFaceGapM) + "mm"
-                        + ", max=" + FormatMm(AdjacentFaceGapM) + "mm");
+                    if (logDetails)
+                        WriteDetail("[CHECK HOLE ASSY] PATTERN skip non-adjacent logical holes: "
+                            + match.First.Hole.ComponentOccurrence + " " + (match.First.Hole.IsSlot ? "SLOT" : "ROUND")
+                            + " center=" + FormatPointMm(match.First.Hole.Center)
+                            + " <-> "
+                            + match.Second.Hole.ComponentOccurrence + " " + (match.Second.Hole.IsSlot ? "SLOT" : "ROUND")
+                            + " center=" + FormatPointMm(match.Second.Hole.Center)
+                            + ", faceGap=" + FormatMm(comparedFaceGapM) + "mm"
+                            + ", max=" + FormatMm(AdjacentFaceGapM) + "mm");
                     continue;
                 }
 
@@ -3400,7 +3523,7 @@ namespace ADDIN.Commands
                 bool badRow = issue.RowErrorM > PositionToleranceM;
                 if (!badPosition && !badPitch && !badRow)
                     continue;
-                Debug.WriteLine("[CHECK HOLE ASSY] PATTERN relative row: "
+                WriteDetail("[CHECK HOLE ASSY] PATTERN relative row: "
                     + firstAnchor.ComponentOccurrence + " <-> " + secondAnchor.ComponentOccurrence
                     + ", source=" + FormatPointMm(match.First.Hole.Center)
                     + ", target=" + FormatPointMm(match.Second.Hole.Center)
@@ -3516,6 +3639,7 @@ namespace ADDIN.Commands
                 }
             }
 
+            double[,] suffix = PatternSuffixCosts(candidates, gapCost);
             reverseMatches.Reverse();
             for (int index = 0; index < reverseMatches.Count; index++)
             {
@@ -3525,7 +3649,7 @@ namespace ADDIN.Commands
                 result.AllMatches.Add(match);
                 int firstIndex = firstRow.IndexOf(match.First);
                 int secondIndex = secondRow.IndexOf(match.Second);
-                match.IsAmbiguous = IsAmbiguousPatternMatch(candidates, firstIndex, secondIndex);
+                match.IsAmbiguous = IsAmbiguousPatternMatch(candidates, cost, suffix, firstIndex, secondIndex, gapCost);
                 if (match.IsAmbiguous)
                 {
                     result.AmbiguousCount++;
@@ -3598,31 +3722,39 @@ namespace ADDIN.Commands
             return secondValid ? second : double.PositiveInfinity;
         }
 
-        private static bool IsAmbiguousPatternMatch(
-            PatternMatchCandidate[,] candidates,
-            int firstIndex,
-            int secondIndex)
+        private static double[,] PatternSuffixCosts(PatternMatchCandidate[,] candidates, double gapCost)
         {
-            PatternMatchCandidate selected = candidates[firstIndex, secondIndex];
-            if (selected == null || !selected.IsValid)
-                return true;
-            double secondBest = double.PositiveInfinity;
-            int firstCount = candidates.GetLength(0);
-            int secondCount = candidates.GetLength(1);
-            for (int index = 0; index < secondCount; index++)
+            int n = candidates.GetLength(0), m = candidates.GetLength(1);
+            var suffix = new double[n + 1, m + 1];
+            for (int i = n; i >= 0; i--)
+                for (int j = m; j >= 0; j--)
+                {
+                    if (i == n) suffix[i, j] = (m - j) * gapCost;
+                    else if (j == m) suffix[i, j] = (n - i) * gapCost;
+                    else
+                    {
+                        double best = gapCost + Math.Min(suffix[i + 1, j], suffix[i, j + 1]);
+                        if (candidates[i, j].IsValid)
+                            best = Math.Min(best, candidates[i, j].Cost + suffix[i + 1, j + 1]);
+                        suffix[i, j] = best;
+                    }
+                }
+            return suffix;
+        }
+
+        // Every alignment that omits (i, selected) consumes i by a gap or by matching another j.
+        private static bool IsAmbiguousPatternMatch(PatternMatchCandidate[,] candidates, double[,] prefix,
+            double[,] suffix, int i, int selected, double gapCost)
+        {
+            int m = candidates.GetLength(1);
+            double limit = suffix[0, 0] + 0.10;
+            for (int j = 0; j <= m; j++)
             {
-                if (index == secondIndex || candidates[firstIndex, index] == null || !candidates[firstIndex, index].IsValid)
-                    continue;
-                secondBest = Math.Min(secondBest, candidates[firstIndex, index].Cost);
+                if (prefix[i, j] + gapCost + suffix[i + 1, j] <= limit) return true;
+                if (j < m && j != selected && candidates[i, j].IsValid
+                    && prefix[i, j] + candidates[i, j].Cost + suffix[i + 1, j + 1] <= limit) return true;
             }
-            for (int index = 0; index < firstCount; index++)
-            {
-                if (index == firstIndex || candidates[index, secondIndex] == null || !candidates[index, secondIndex].IsValid)
-                    continue;
-                secondBest = Math.Min(secondBest, candidates[index, secondIndex].Cost);
-            }
-            return !double.IsInfinity(secondBest)
-                && secondBest - selected.Cost <= 0.10;
+            return false;
         }
 
         private static double GetLocalPatternStep(List<PatternVector> row, int index)
@@ -4780,7 +4912,7 @@ namespace ADDIN.Commands
                     {
                         duplicateCylinderCount++;
                         if (VerboseHoleDebug)
-                            Debug.WriteLine(Prefix + " CANDIDATE component=" + occurrence
+                            WriteDetail(Prefix + " CANDIDATE component=" + occurrence
                                 + ", body=" + bodyName
                                 + ", loop=" + local.LoopId
                                 + ", status=DUPLICATE_CYLINDER"
@@ -4800,7 +4932,7 @@ namespace ADDIN.Commands
                     });
                     candidateCount++;
                     if (VerboseHoleDebug)
-                        Debug.WriteLine(Prefix + " CANDIDATE component=" + occurrence
+                        WriteDetail(Prefix + " CANDIDATE component=" + occurrence
                             + ", body=" + bodyName
                             + ", loop=" + local.LoopId
                             + ", status=" + local.Status
@@ -4816,7 +4948,7 @@ namespace ADDIN.Commands
                 PairAndLog(visible, occurrence, path, bodyName);
                 bodyWatch.Stop();
                 detectionElapsedMilliseconds += bodyWatch.ElapsedMilliseconds;
-                Debug.WriteLine(Prefix + " BODY_SUMMARY component=" + occurrence
+                WriteDetail(Prefix + " BODY_SUMMARY component=" + occurrence
                     + ", path=" + path
                     + ", configuration=" + configuration
                     + ", body=" + bodyName
@@ -4996,7 +5128,7 @@ namespace ADDIN.Commands
                 string result,
                 string reason)
             {
-                Debug.WriteLine("[CHECK HOLE ASSY] DEFORMED_INJECT"
+                WriteDetail("[CHECK HOLE ASSY] DEFORMED_INJECT"
                     + " component=" + (recovered == null ? "N/A" : recovered.ComponentOccurrence)
                     + ", body=" + (recovered == null ? "N/A" : recovered.BodyName)
                     + ", loops=" + (recovered == null ? "N/A" : recovered.LoopIdA + "<->" + recovered.LoopIdB)
@@ -5149,33 +5281,33 @@ namespace ADDIN.Commands
             {
                 DeformedRecoveredHole recovered = match.Recovered;
                 HoleAxis reference = match.Reference;
-                Debug.WriteLine(ValidatePrefix + " MATCH");
-                Debug.WriteLine(ValidatePrefix + " deformedComponent=" + recovered.ComponentOccurrence);
-                Debug.WriteLine(ValidatePrefix + " referenceComponent=" + reference.ComponentOccurrence);
-                Debug.WriteLine(ValidatePrefix + " body=" + recovered.BodyName);
-                Debug.WriteLine(ValidatePrefix + " loops=" + recovered.LoopIdA + "<->" + recovered.LoopIdB);
-                Debug.WriteLine(ValidatePrefix + " recoveredCenter=" + FormatPointMm(recovered.RecoveredCenter));
-                Debug.WriteLine(ValidatePrefix + " referenceCenter=" + FormatPointMm(reference.Center));
-                Debug.WriteLine(ValidatePrefix + " recoveredDirection=" + FormatDirection(recovered.RecoveredDirection));
-                Debug.WriteLine(ValidatePrefix + " referenceDirection=" + FormatDirection(reference.Direction));
-                Debug.WriteLine(ValidatePrefix + " diameterRecovered=" + FormatMm(recovered.ApproximateDiameterM) + "mm");
-                Debug.WriteLine(ValidatePrefix + " diameterReference=" + FormatMm(match.ReferenceDiameterM) + "mm");
-                Debug.WriteLine(ValidatePrefix + " diameterDifference=" + FormatMm(match.DiameterDifferenceM) + "mm");
-                Debug.WriteLine(ValidatePrefix + " diameterDifferencePercent="
+                WriteDetail(ValidatePrefix + " MATCH");
+                WriteDetail(ValidatePrefix + " deformedComponent=" + recovered.ComponentOccurrence);
+                WriteDetail(ValidatePrefix + " referenceComponent=" + reference.ComponentOccurrence);
+                WriteDetail(ValidatePrefix + " body=" + recovered.BodyName);
+                WriteDetail(ValidatePrefix + " loops=" + recovered.LoopIdA + "<->" + recovered.LoopIdB);
+                WriteDetail(ValidatePrefix + " recoveredCenter=" + FormatPointMm(recovered.RecoveredCenter));
+                WriteDetail(ValidatePrefix + " referenceCenter=" + FormatPointMm(reference.Center));
+                WriteDetail(ValidatePrefix + " recoveredDirection=" + FormatDirection(recovered.RecoveredDirection));
+                WriteDetail(ValidatePrefix + " referenceDirection=" + FormatDirection(reference.Direction));
+                WriteDetail(ValidatePrefix + " diameterRecovered=" + FormatMm(recovered.ApproximateDiameterM) + "mm");
+                WriteDetail(ValidatePrefix + " diameterReference=" + FormatMm(match.ReferenceDiameterM) + "mm");
+                WriteDetail(ValidatePrefix + " diameterDifference=" + FormatMm(match.DiameterDifferenceM) + "mm");
+                WriteDetail(ValidatePrefix + " diameterDifferencePercent="
                     + match.DiameterDifferencePercent.ToString("0.###", CultureInfo.InvariantCulture) + "%");
-                Debug.WriteLine(ValidatePrefix + " mouthGap=" + FormatMm(recovered.MouthGapM) + "mm");
-                Debug.WriteLine(ValidatePrefix + " axialSeparation=" + FormatMm(match.AxialSeparationM) + "mm");
-                Debug.WriteLine(ValidatePrefix + " faceGap=" + FormatMm(match.FaceGapM) + "mm");
-                Debug.WriteLine(ValidatePrefix + " transverseOffset=" + FormatMm(match.TransverseOffsetM) + "mm");
-                Debug.WriteLine(ValidatePrefix + " angleDifference="
+                WriteDetail(ValidatePrefix + " mouthGap=" + FormatMm(recovered.MouthGapM) + "mm");
+                WriteDetail(ValidatePrefix + " axialSeparation=" + FormatMm(match.AxialSeparationM) + "mm");
+                WriteDetail(ValidatePrefix + " faceGap=" + FormatMm(match.FaceGapM) + "mm");
+                WriteDetail(ValidatePrefix + " transverseOffset=" + FormatMm(match.TransverseOffsetM) + "mm");
+                WriteDetail(ValidatePrefix + " angleDifference="
                     + match.AngleDifferenceDeg.ToString("0.###", CultureInfo.InvariantCulture) + "deg");
-                Debug.WriteLine(ValidatePrefix + " bestScore="
+                WriteDetail(ValidatePrefix + " bestScore="
                     + match.Score.ToString("0.######", CultureInfo.InvariantCulture));
-                Debug.WriteLine(ValidatePrefix + " secondBestScore="
+                WriteDetail(ValidatePrefix + " secondBestScore="
                     + FormatValidationScore(match.SecondBestScore));
-                Debug.WriteLine(ValidatePrefix + " within0.10mm="
+                WriteDetail(ValidatePrefix + " within0.10mm="
                     + (match.TransverseOffsetM <= PositionToleranceM).ToString().ToLowerInvariant());
-                Debug.WriteLine(ValidatePrefix + " status=VALIDATE_ONLY");
+                WriteDetail(ValidatePrefix + " status=VALIDATE_ONLY");
             }
 
             private static void LogAmbiguous(
@@ -5183,25 +5315,25 @@ namespace ADDIN.Commands
                 DeformedValidationMatch second,
                 bool mutualBest)
             {
-                Debug.WriteLine(ValidatePrefix + " AMBIGUOUS");
-                Debug.WriteLine(ValidatePrefix + " deformedComponent=" + best.Recovered.ComponentOccurrence);
-                Debug.WriteLine(ValidatePrefix + " center=" + FormatPointMm(best.Recovered.RecoveredCenter));
-                Debug.WriteLine(ValidatePrefix + " bestReference=" + best.Reference.ComponentOccurrence);
-                Debug.WriteLine(ValidatePrefix + " bestOffset=" + FormatMm(best.TransverseOffsetM) + "mm");
-                Debug.WriteLine(ValidatePrefix + " secondReference="
+                WriteDetail(ValidatePrefix + " AMBIGUOUS");
+                WriteDetail(ValidatePrefix + " deformedComponent=" + best.Recovered.ComponentOccurrence);
+                WriteDetail(ValidatePrefix + " center=" + FormatPointMm(best.Recovered.RecoveredCenter));
+                WriteDetail(ValidatePrefix + " bestReference=" + best.Reference.ComponentOccurrence);
+                WriteDetail(ValidatePrefix + " bestOffset=" + FormatMm(best.TransverseOffsetM) + "mm");
+                WriteDetail(ValidatePrefix + " secondReference="
                     + (second == null ? "NONE" : second.Reference.ComponentOccurrence));
-                Debug.WriteLine(ValidatePrefix + " secondOffset="
+                WriteDetail(ValidatePrefix + " secondOffset="
                     + (second == null ? "N/A" : FormatMm(second.TransverseOffsetM) + "mm"));
-                Debug.WriteLine(ValidatePrefix + " mutualBest=" + mutualBest.ToString().ToLowerInvariant());
+                WriteDetail(ValidatePrefix + " mutualBest=" + mutualBest.ToString().ToLowerInvariant());
             }
 
             private static void LogNoReference(DeformedRecoveredHole recovered, string reason)
             {
-                Debug.WriteLine(ValidatePrefix + " NO_REFERENCE");
-                Debug.WriteLine(ValidatePrefix + " component=" + recovered.ComponentOccurrence);
-                Debug.WriteLine(ValidatePrefix + " center=" + FormatPointMm(recovered.RecoveredCenter));
-                Debug.WriteLine(ValidatePrefix + " diameter=" + FormatMm(recovered.ApproximateDiameterM) + "mm");
-                Debug.WriteLine(ValidatePrefix + " reason=" + reason);
+                WriteDetail(ValidatePrefix + " NO_REFERENCE");
+                WriteDetail(ValidatePrefix + " component=" + recovered.ComponentOccurrence);
+                WriteDetail(ValidatePrefix + " center=" + FormatPointMm(recovered.RecoveredCenter));
+                WriteDetail(ValidatePrefix + " diameter=" + FormatMm(recovered.ApproximateDiameterM) + "mm");
+                WriteDetail(ValidatePrefix + " reason=" + reason);
             }
 
             private static void LogValidationSummary(
@@ -5305,7 +5437,7 @@ namespace ADDIN.Commands
                             reason: out rejectReason))
                         {
                             cheapRejectedCount++;
-                            Debug.WriteLine(Prefix + " REJECT body=" + bodyName
+                            WriteDetail(Prefix + " REJECT body=" + bodyName
                                 + ", loop=" + loopSerial
                                 + ", phase=CHEAP, reason=" + rejectReason);
                             continue;
@@ -5315,7 +5447,7 @@ namespace ADDIN.Commands
                         if (!TryAnalyzeLoop(face, cheap, loopSerial, out candidate, out rejectReason))
                         {
                             geometryRejectedCount++;
-                            Debug.WriteLine(Prefix + " REJECT body=" + bodyName
+                            WriteDetail(Prefix + " REJECT body=" + bodyName
                                 + ", loop=" + loopSerial
                                 + ", phase=GEOMETRY, reason=" + rejectReason);
                             continue;
@@ -5325,7 +5457,7 @@ namespace ADDIN.Commands
                         if (!signatures.Add(signature))
                         {
                             cheapRejectedCount++;
-                            Debug.WriteLine(Prefix + " REJECT body=" + bodyName
+                            WriteDetail(Prefix + " REJECT body=" + bodyName
                                 + ", loop=" + loopSerial
                                 + ", phase=DEDUP, reason=DUPLICATE_LOOP_SIGNATURE");
                             continue;
@@ -5339,7 +5471,7 @@ namespace ADDIN.Commands
                     owner.activeProfile.EdgePointApiCalls += sampleCache.ApiCalls;
                     owner.activeProfile.EdgePointCacheHits += sampleCache.Hits;
                 }
-                Debug.WriteLine(Prefix + " CACHE_BUILD key=" + cacheKey
+                WriteDetail(Prefix + " CACHE_BUILD key=" + cacheKey
                     + ", faces=" + cache.FaceCount
                     + ", innerLoops=" + cache.InnerLoopCount
                     + ", candidates=" + cache.Candidates.Count
@@ -5608,7 +5740,7 @@ namespace ADDIN.Commands
             {
                 if (!VerboseHoleDebug)
                     return;
-                Debug.WriteLine(Prefix + " LOOP_DEBUG"
+                WriteDetail(Prefix + " LOOP_DEBUG"
                     + " component=" + (component ?? "")
                     + ", loop=" + loopId
                     + ", coedges=" + coedgeCount
@@ -5801,7 +5933,7 @@ namespace ADDIN.Commands
                         LoopIdA = a.Local.LoopId,
                         LoopIdB = b.Local.LoopId
                     });
-                    Debug.WriteLine(Prefix + " PAIR component=" + occurrence
+                    WriteDetail(Prefix + " PAIR component=" + occurrence
                         + ", body=" + bodyName
                         + ", loops=" + a.Local.LoopId + "<->" + b.Local.LoopId
                         + ", status=" + (ambiguous ? "LOW_CONFIDENCE" : "OPPOSITE_NORMAL")
@@ -5816,7 +5948,7 @@ namespace ADDIN.Commands
                     if (paired.Contains(index))
                         continue;
                     singleCount++;
-                    Debug.WriteLine(Prefix + " SINGLE component=" + occurrence
+                    WriteDetail(Prefix + " SINGLE component=" + occurrence
                         + ", body=" + bodyName
                         + ", loop=" + candidates[index].Local.LoopId
                         + ", status=SINGLE_MOUTH"
@@ -6195,6 +6327,7 @@ namespace ADDIN.Commands
             public string ComponentOccurrence;
             public string ComponentPath;
             public string BodyName;
+            public string RepeatedRoundKey;
             public HoleSource Source;
             public int RecoveredLoopIdA;
             public int RecoveredLoopIdB;
@@ -6218,6 +6351,7 @@ namespace ADDIN.Commands
                     ComponentOccurrence = ComponentOccurrence,
                     ComponentPath = ComponentPath,
                     BodyName = BodyName,
+                    RepeatedRoundKey = RepeatedRoundKey,
                     Source = Source,
                     RecoveredLoopIdA = RecoveredLoopIdA,
                     RecoveredLoopIdB = RecoveredLoopIdB,
@@ -6608,6 +6742,7 @@ namespace ADDIN.Commands
             public double[] AnchorDirection;
             public HoleAxis ExpectedHole;
             public HoleAxis ActualHole;
+            public HoleAxis[] RepeatedActualHoles;
             public double[] ExpectedCenter;
             public double[] ActualCenter;
             public double PositionErrorM;

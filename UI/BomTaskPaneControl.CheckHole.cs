@@ -76,13 +76,11 @@ namespace ADDIN
         private void SelectCheckHoleMode(bool stud)
         {
             if (!CanRunModelMacro(btnCheckAssemblyHole)) return;
-            var previous = checkHoleReportBeforeChoice;
             CloseCheckHoleModeChoice();
             if (stud) RunStudInspection();
             else
             {
                 ClearStudInspectionSketch();
-                if (previous is CheckHoleResultsForm && !previous.IsDisposed) ShowCheckHoleResultsView(previous);
                 RunCheckAssemblyHole();
             }
         }

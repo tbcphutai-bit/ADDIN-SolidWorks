@@ -276,12 +276,12 @@ namespace ADDIN.Commands
                 p1.Count(x => x.Cg33ObservedPairCount > 0), p1.Count(x => x.Cg33ObservedPairCount == 0)));
             foreach (var pair in p1.GroupBy(x => new { x.SourceOccurrence, x.TargetOccurrence })
                 .OrderByDescending(x => x.Count()).ThenBy(x => x.Key.SourceOccurrence))
-                Debug.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                WriteDetail(string.Format(CultureInfo.InvariantCulture,
                     "[CG33][PAIR] Source={0} Target={1} P1={2} ReferencePairsMax={3} RegularRowMax={4}",
                     pair.Key.SourceOccurrence, pair.Key.TargetOccurrence, pair.Count(),
                     pair.Max(x => x.Cg33ObservedPairCount), pair.Max(x => x.Cg33RowCount)));
             foreach (var row in p1)
-                Debug.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                WriteDetail(string.Format(CultureInfo.InvariantCulture,
                     "[CG33][ROW] Id={0} Source={1} Target={2} State={3} ReferencePairs={4} NearestPairedMm={5:F3} RowSize={6} PitchMm={7:F3} Intent=UNVERIFIED Verdict=REVIEW_ONLY",
                     row.Id, row.SourceOccurrence, row.TargetOccurrence, row.Cg33State,
                     row.Cg33ObservedPairCount, row.Cg33NearestPairedHoleMm,

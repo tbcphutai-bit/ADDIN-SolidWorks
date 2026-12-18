@@ -30,7 +30,7 @@ namespace ADDIN.Commands
         private bool reportDestroyed;
         private string reportState;
         private CheckHoleReport nativeSketchReport;
-        private string nativeRedSketchName, nativeOverviewSketchName, nativeDetailSketchName;
+        private string nativeRedSketchName, nativeOverviewSketchName;
         private readonly Dictionary<string, Component2> reportComponents =
             new Dictionary<string, Component2>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<int, MarkerRow> markerRows = new Dictionary<int, MarkerRow>();
@@ -47,6 +47,7 @@ namespace ADDIN.Commands
         {
             public int Zone;
             public string Name;
+            public bool MatingPath;
             public IReadOnlyList<CheckHoleReportRow> Rows;
             public double[] Normal;
         }
@@ -58,8 +59,8 @@ namespace ADDIN.Commands
         private double[] reviewBox;
         private int reviewLongAxis;
         private int reviewRegionIndex = -1;
-        private int? reviewDrawnPointId;
         private CheckHoleReportRow reviewPoint;
+        private CheckHoleReportRow focusedReviewRow;
         private double reviewScaleM;
 
         private void ResetReviewRegions()
@@ -70,7 +71,7 @@ namespace ADDIN.Commands
             reviewZones = Array.Empty<int>();
             reviewBox = null;
             reviewRegionIndex = -1;
-            reviewDrawnPointId = null;
+            focusedReviewRow = null;
             reviewPoint = null;
         }
 
@@ -78,7 +79,7 @@ namespace ADDIN.Commands
         {
             var previous = preserveViewed ? reviewedEvidenceIds.ToArray() : Array.Empty<int>();
             ResetReviewRegions();
-            var rows = lastReport.Rows.Where(r => r.MissingIntent?.Verdict == MissingHoleVerdict.REVIEW_REQUIRED).ToArray();
+            var rows = lastReport.Rows.Where(r => r.IsReview && !r.IsReviewGroup).ToArray();
             if (rows.Length != 0)
             {
                 reviewBox = ToDoubleArray((reportModel as AssemblyDoc)?.GetBox(0));
@@ -104,7 +105,7 @@ namespace ADDIN.Commands
                         reviewAnchors.Add(row.Id, mark);
                 }
 
-                foreach (var zone in rows.GroupBy(r => ReviewZoneOf(
+                foreach (var zone in rows.Where(r => r.ReviewGroupKey == null).GroupBy(r => ReviewZoneOf(
                     reviewAnchors.TryGetValue(r.Id, out CheckHoleDirectMark mark) ? mark.Entry : r.ActualCenter))
                     .OrderBy(g => g.Key))
                 {
@@ -118,6 +119,7 @@ namespace ADDIN.Commands
                             var seed = reviewAnchors[pending[0].Id];
                             var group = pending.Where(r =>
                             {
+                                if (ReferenceEquals(r, pending[0])) return true;
                                 var mark = reviewAnchors[r.Id];
                                 return Dot(seed.EntryNormal, mark.EntryNormal) >= 0.95
                                     && Math.Abs(Dot(Subtract(mark.Entry, seed.Entry), seed.EntryNormal)) <= 0.004
@@ -130,10 +132,25 @@ namespace ADDIN.Commands
                     }
                     var unplaced = zone.Where(r => !reviewAnchors.ContainsKey(r.Id)).ToArray();
                     if (unplaced.Length != 0)
-                        reviewRegions.Add(new ReviewRegion { Zone = zone.Key, Name = "Chưa định vị được", Rows = unplaced });
+                        reviewRegions.Add(new ReviewRegion { Zone = zone.Key, Name = "Theo tọa độ", Rows = unplaced });
+                }
+                int nextZone = reviewRegions.Select(region => region.Zone).DefaultIfEmpty(-1).Max() + 1;
+                foreach (var group in rows.Where(row => row.ReviewGroupKey != null).GroupBy(row => row.ReviewGroupKey))
+                {
+                    var members = group.ToArray();
+                    var anchor = members.Select(row => reviewAnchors.TryGetValue(row.Id, out var mark) ? mark : null)
+                        .FirstOrDefault(mark => mark != null);
+                    reviewRegions.Add(new ReviewRegion
+                    {
+                        Zone = nextZone++,
+                        Name = members[0].ActualComponent?.Split('/').LastOrDefault() ?? "Tấm đối ứng",
+                        Rows = members,
+                        Normal = anchor?.EntryNormal,
+                        MatingPath = true
+                    });
                 }
                 reviewZones = reviewRegions.Select(r => r.Zone).Distinct().ToArray();
-                var currentIds = new HashSet<int>(rows.Select(r => r.MissingIntent.Evidence.Id));
+                var currentIds = new HashSet<int>(rows.Select(ReviewProgressId));
                 reviewedEvidenceIds.UnionWith(previous.Where(currentIds.Contains));
                 Debug.WriteLine("[CH_REVIEW] total=" + rows.Length + " zones=" + reviewZones.Length
                     + " pages=" + reviewRegions.Count + " anchors=" + reviewAnchors.Count);
@@ -141,7 +158,9 @@ namespace ADDIN.Commands
             PublishReviewProgress();
         }
 
-        private bool IsReviewed(CheckHoleReportRow row) => reviewedEvidenceIds.Contains(row.MissingIntent.Evidence.Id);
+        // Pattern and slot rows are in the main report and do not have intent evidence.
+        private static int ReviewProgressId(CheckHoleReportRow row) => row.MissingIntent?.Evidence.Id ?? ~row.Id;
+        private bool IsReviewed(CheckHoleReportRow row) => reviewedEvidenceIds.Contains(ReviewProgressId(row));
 
         private int ReviewZoneOf(double[] point)
         {
@@ -156,12 +175,14 @@ namespace ADDIN.Commands
         {
             var labels = reviewZones.Select(zone =>
             {
-                var rows = reviewRegions.Where(region => region.Zone == zone).SelectMany(region => region.Rows).ToArray();
-                return "Vùng " + (zone + 1) + " · " + rows.Count(IsReviewed) + "/" + rows.Length;
+                var regions = reviewRegions.Where(region => region.Zone == zone).ToArray();
+                var rows = regions.SelectMany(region => region.Rows).ToArray();
+                string title = regions[0].MatingPath ? regions[0].Name : "Vùng " + (zone + 1);
+                return title + " · " + rows.Count(IsReviewed) + "/" + rows.Length;
             }).ToArray();
             var current = reviewRegionIndex >= 0 ? reviewRegions[reviewRegionIndex] : null;
             int index = current == null ? -1 : Array.IndexOf(reviewZones, current.Zone);
-            string point = reviewPoint != null ? "Điểm #" + reviewPoint.MarkNumber
+            string point = reviewPoint != null ? (reviewPoint.MarkNumber.HasValue ? "Điểm #" + reviewPoint.MarkNumber : reviewPoint.Kind)
                 + " · " + (IsReviewed(reviewPoint) ? "Đã xem" : "Chưa xem")
                 : current != null ? current.Name + " · " + current.Rows.Count + " điểm" : null;
             resultsForm?.SetReviewProgress(labels, index, reviewedEvidenceIds.Count, reviewRegions.Sum(r => r.Rows.Count),
@@ -169,67 +190,13 @@ namespace ADDIN.Commands
                 reviewRegions.Any(r => r.Rows.Any(row => !IsReviewed(row) && IsPoint(row.ActualCenter))));
         }
 
-        private static void AddReviewStroke(List<CheckHoleDirectMark> strokes, double[] start, double[] end, System.Drawing.Color color)
-        {
-            strokes.Add(new CheckHoleDirectMark
-            {
-                ConnectionStart = start, Entry = end, SketchColor = System.Drawing.ColorTranslator.ToWin32(color)
-            });
-        }
-
-        private Feature BuildReviewDetailSketch(CheckHoleDirectMark mark, HashSet<string> before)
-        {
-            var strokes = new List<CheckHoleDirectMark>();
-            BuildPerpendicularFrame(mark.EntryNormal, out double[] u, out double[] v);
-            double[] center = Add(mark.Entry, Scale(mark.EntryNormal, 0.00015));
-            double radius = Math.Max(0.003, Math.Min(reviewScaleM * .42, 0.014));
-            var axes = new[] { u, v, Scale(u, -1), Scale(v, -1) };
-            for (int i = 0; i < axes.Length; i++)
-                AddReviewStroke(strokes, Add(center, Scale(axes[i], radius)),
-                    Add(center, Scale(axes[(i + 1) % axes.Length], radius)), System.Drawing.Color.White);
-            return CreateHoleMarkerSketch(reportModel, strokes,
-                System.Drawing.Color.White, ReviewDetailPrefix, before);
-        }
-
-        private void SyncReviewSketch(CheckHoleReportRow point)
-        {
-            if (!HasNativeSketchReport || !ShowTransientMarkers || reviewDrawnPointId == point?.Id) return;
-            ValidateNativeSketchEditTarget();
-            var model = reportModel;
-            Feature feature = null;
-            if (point != null && reviewAnchors.TryGetValue(point.Id, out CheckHoleDirectMark mark))
-            {
-                var before = GetTopLevelFeatureNames(model);
-                try
-                {
-                    feature = BuildReviewDetailSketch(mark, before);
-                }
-                catch
-                {
-                    DeleteNewMarkerSketches(model, before);
-                    throw;
-                }
-            }
-            DeleteActiveReviewSketch(nativeDetailSketchName);
-            nativeDetailSketchName = null;
-            if (feature != null)
-            {
-                feature.Name = ReviewDetailPrefix + "-001";
-                nativeDetailSketchName = SafeFeatureName(feature);
-            }
-            reviewDrawnPointId = point?.Id;
-            SetNativeSketchVisibility(true);
-        }
-
         private void FocusReviewPoint(CheckHoleReportRow point)
         {
-            try
-            {
-                running = true;
-                SyncReviewSketch(point);
-                reviewPoint = point;
-            }
-            finally { running = false; FlushReportInvalidation(); }
+            int index = point == null ? -1 : reviewRegions.FindIndex(region => region.Rows.Contains(point));
+            if (index >= 0) reviewRegionIndex = index;
+            reviewPoint = index >= 0 ? point : null;
+            focusedReviewRow = point?.IsReview == true ? point : null;
+            RefreshReviewMarker();
         }
 
         private Feature GetActiveMarkerSketch(string name)
@@ -239,19 +206,6 @@ namespace ADDIN.Commands
             return feature != null && IsCheckHoleSketch(feature) ? feature : null;
         }
 
-        private void DeleteActiveReviewSketch(string name)
-        {
-            Feature sketch = GetActiveMarkerSketch(name);
-            if (sketch == null) return;
-            reportModel.ClearSelection2(true);
-            try
-            {
-                if (!sketch.Select2(false, 0) || !reportModel.Extension.DeleteSelection2(0))
-                    throw new InvalidOperationException("Không dọn được sketch vùng: " + name);
-            }
-            finally { reportModel.ClearSelection2(true); }
-        }
-
         private void OpenReviewRegion(int index)
         {
             if (index < -1 || index >= reviewRegions.Count || running) return;
@@ -259,7 +213,8 @@ namespace ADDIN.Commands
             {
                 ValidateReportView();
                 running = true;
-                SyncReviewSketch(null);
+                HideReviewMarker();
+                focusedReviewRow = null;
                 reviewRegionIndex = index;
                 reviewPoint = null;
                 if (index < 0) RestoreCheckHoleView();
@@ -300,7 +255,7 @@ namespace ADDIN.Commands
                 if (markViewed)
                 {
                     if (reviewPoint == null) return;
-                    reviewedEvidenceIds.Add(reviewPoint.MissingIntent.Evidence.Id);
+                    reviewedEvidenceIds.Add(ReviewProgressId(reviewPoint));
                 }
                 var queue = reviewRegions.SelectMany((region, i) => region.Rows.Select(row => new { Row = row, Region = i })).ToList();
                 int start = reviewPoint == null
@@ -315,6 +270,7 @@ namespace ADDIN.Commands
                 }
                 else if (markViewed) FocusReviewPoint(null);
                 PublishReviewProgress();
+                resultsForm?.FollowReviewPoint(reviewPoint);
             }
             catch (Exception ex) { PublishResultText("Chưa định vị được điểm Cần xem: " + ex.Message); }
         }
@@ -349,6 +305,7 @@ namespace ADDIN.Commands
                 rows => ExecuteResultAction(() => MarkReportRows(rows)));
             resultsForm.FormClosed += (s, e) =>
             {
+                closeResultsWindowAfterRun = false;
                 ClearHolePreview();
                 UnbindReportEvents();
                 resultsForm = null; lastReport = null; reportModel = null; reportState = null;
@@ -357,6 +314,7 @@ namespace ADDIN.Commands
                 markerRows.Clear(); reportComponents.Clear();
                 missingPatternBodies.Clear();
                 skippedPatternHoles.Clear();
+                if (ShowInResultsWindow) ResultsWindowVisibilityChanged?.Invoke(false);
             };
             resultsForm.SetOptions(EnableDiagnostics, AutoCreateMarkers);
             resultsForm.SetPreviewVisibleSilently(ShowTransientMarkers);
@@ -367,10 +325,15 @@ namespace ADDIN.Commands
             resultsForm.OpenReviewRegionAction = region => ExecuteResultAction(() => OpenReviewZone(region));
             resultsForm.ReviewStepAction = viewed => ExecuteResultAction(() => StepReview(viewed));
             resultsForm.PublishNotice = PublishResultText;
-            resultsForm.TopLevel = false;
-            resultsForm.FormBorderStyle = FormBorderStyle.None;
-            resultsForm.MinimumSize = System.Drawing.Size.Empty;
-            ResultsViewReady?.Invoke(resultsForm);
+            if (ShowInResultsWindow)
+                resultsForm.FormClosing += (s, e) => { if (running && e.Cancel) closeResultsWindowAfterRun = true; };
+            else
+            {
+                resultsForm.TopLevel = false;
+                resultsForm.FormBorderStyle = FormBorderStyle.None;
+                resultsForm.MinimumSize = System.Drawing.Size.Empty;
+                ResultsViewReady?.Invoke(resultsForm);
+            }
         }
 
         private bool CheckCanceled()
@@ -400,7 +363,7 @@ namespace ADDIN.Commands
         {
             if (resultsForm == null || resultsForm.IsDisposed) return;
             resultsForm.SetBusy(false, null);
-            if (closeRequested) resultsForm.Close();
+            if (closeRequested || closeResultsWindowAfterRun) resultsForm.Close();
         }
 
         private void ThrowIfCanceled()
@@ -548,6 +511,8 @@ namespace ADDIN.Commands
         {
             if (reportInvalidated || lastReport == null || reportModel == null || reportState == null)
                 throw new InvalidOperationException("Chưa có kết quả hoàn tất. Hãy chạy CHECK HOLE.");
+            if (checkHoleFrame != IntPtr.Zero && !IsCheckHoleFrameEnabled(checkHoleFrame))
+                throw new InvalidOperationException("Hãy đóng hộp thoại SOLIDWORKS trước khi định vị.");
             ModelDoc2 active = swApp.ActiveDoc as ModelDoc2;
             if (active == null || !active.Equals(reportModel))
                 throw new InvalidOperationException("Hãy kích hoạt đúng Assembly đã kiểm tra.");
@@ -581,7 +546,8 @@ namespace ADDIN.Commands
                     string reason = ng ? (offset > PositionToleranceM ? "Lệch tâm vượt dung sai" : "Lệch góc vượt dung sai") : "Trong dung sai đã đánh giá";
                     bool recoveredSlotRow = result.Stack.OutsideSlotM.HasValue;
                     if (recoveredSlotRow)
-                        reason = ng ? "Vượt biên slot " + FormatMm(result.Stack.OutsideSlotM.Value) + " mm · Ghép theo hàng"
+                        reason = result.Stack.OutsideSlotM.Value > PositionToleranceM ? "Vượt biên slot " + FormatMm(result.Stack.OutsideSlotM.Value) + " mm · Ghép theo hàng"
+                            : ng ? "Lỗ tròn nằm trong biên slot nhưng góc trục vượt dung sai"
                             : "Lỗ tròn nằm trong biên slot · Ghép theo hàng";
                     else if (deformed) reason += "; góc trong cụm có lỗ biến dạng chưa được kết luận";
                     var row = new CheckHoleReportRow { Id = report.Rows.Count, Status = ng ? "NG" : "OK",
@@ -600,7 +566,8 @@ namespace ADDIN.Commands
                 var row = new CheckHoleReportRow { Id = report.Rows.Count, Status = "NG", Kind = "Pattern",
                     ReferenceComponent = issue.FirstComponent, ActualComponent = issue.SecondComponent,
                     OffsetMm = issue.PositionErrorM * 1000.0,
-                    Reason = issue.Kind + "; pitch=" + FormatMm(issue.PitchErrorM) + " mm; lệch hàng=" + FormatMm(issue.RowErrorM) + " mm",
+                    Reason = issue.Kind == RepeatedHoleRowKind ? issue.Kind
+                        : issue.Kind + "; pitch=" + FormatMm(issue.PitchErrorM) + " mm; lệch hàng=" + FormatMm(issue.RowErrorM) + " mm",
                     ReferenceCenter = ClonePoint(issue.ExpectedCenter), ActualCenter = ClonePoint(issue.ActualCenter),
                     ViewAxis = issue.ExpectedHole == null ? null : ClonePoint(issue.ExpectedHole.Direction),
                     ViewRadiusM = issue.ExpectedHole == null ? 0 : issue.ExpectedHole.RadiusM, CanMark = true };
@@ -610,10 +577,9 @@ namespace ADDIN.Commands
             {
                 bool reviewSlotPair = slotRowReviews.Contains(hole);
                 report.Rows.Add(new CheckHoleReportRow { Id = report.Rows.Count, Status = reviewSlotPair ? "Xem lại" : "Chưa ghép",
-                    ReviewSlotPair = reviewSlotPair,
                     Kind = hole.IsSlot ? "SLOT" : hole.Source == HoleSource.RecoveredDeformed ? "Biến dạng" : "Tròn",
                     ActualComponent = hole.ComponentOccurrence, ActualCenter = ClonePoint(hole.Center), ViewAxis = ClonePoint(hole.Direction), ViewRadiusM = hole.RadiusM,
-                    Reason = reviewSlotPair ? "Có nhiều slot đối ứng theo hàng. Cần xác minh cặp lắp."
+                    Reason = reviewSlotPair ? "Có nhiều cách ghép theo hàng và có cặp lỗ–rãnh vượt dung sai lắp."
                         : "Chưa tìm được đối ứng; cần xem xét chức năng của lỗ." });
             }
             report.GroupedHoles = grouped.Count;
@@ -623,12 +589,11 @@ namespace ADDIN.Commands
 
         private void FindReportRow(CheckHoleReportRow row)
         {
+            if (row?.IsReview != true && focusedReviewRow != null) FocusReviewPoint(null);
             if (!TryFindReportRow(row)) return;
             try
             {
-                int index = reviewRegions.FindIndex(r => r.Rows.Contains(row));
-                if (index >= 0) reviewRegionIndex = index;
-                FocusReviewPoint(index >= 0 ? row : null);
+                FocusReviewPoint(row);
                 PublishReviewProgress();
             }
             catch (Exception ex) { PublishResultText("Chưa cập nhật dấu Cần xem: " + ex.Message); }
@@ -640,12 +605,23 @@ namespace ADDIN.Commands
             try
             {
                 ValidateReportView();
+                bool positionOnly = row.UsesPositionOnlyLocate && UseReviewMarker;
+                if (positionOnly)
+                {
+                    swApp.GetRunningCommandInfo(out _, out _, out bool commandActive);
+                    if (commandActive)
+                        throw new InvalidOperationException("Hãy hoàn tất lệnh SOLIDWORKS đang chạy trước khi định vị Cần xem.");
+                    Debug.WriteLine("[CH_REVIEW] locate begin row=" + row.Id);
+                }
                 RestoreOccludedView();
                 SaveCheckHoleView();
-                reportModel.ClearSelection2(true);
-                string target = row.ActualComponent ?? row.ReferenceComponent;
-                if (!string.IsNullOrEmpty(target) && reportComponents.TryGetValue(target, out Component2 component))
-                    component.Select4(false, null, false);
+                if (!positionOnly)
+                {
+                    reportModel.ClearSelection2(true);
+                    string target = row.ActualComponent ?? row.ReferenceComponent;
+                    if (!string.IsNullOrEmpty(target) && reportComponents.TryGetValue(target, out Component2 component))
+                        component.Select4(false, null, false);
+                }
                 double[] actual = row.ActualCenter;
                 if (!IsPoint(actual)) throw new InvalidOperationException("Không có tọa độ hợp lệ cho dòng này.");
                 double[] reference = IsPoint(row.ReferenceCenter) ? row.ReferenceCenter : actual;
@@ -653,6 +629,11 @@ namespace ADDIN.Commands
                 else OrientViewAlongHole(row.ViewAxis);
                 double margin = Math.Max(0.012, row.ViewRadiusM * 4);
                 ZoomToReportPoints(reference, actual, margin);
+                if (positionOnly && ShowTransientMarkers)
+                {
+                    Debug.WriteLine("[CH_REVIEW] locate end row=" + row.Id);
+                    return true;
+                }
                 reportModel.GraphicsRedraw2();
                 previewFocus = row;
                 RefreshProductionPreview("Selection", resolveSelectedVisibility: true);
@@ -774,7 +755,6 @@ namespace ADDIN.Commands
                 DeleteOldMarkers(reportModel);
                 reportState = CaptureModelState(reportModel);
                 nativeSketchReport = null;
-                reviewDrawnPointId = null;
                 lastReport.MarkerStatus = "Đã dọn sketch của Check Hole. Kiểm tra lại để vẽ dấu mới.";
                 RefreshProductionPreview();
                 resultsForm?.SetPreviewStatus(lastReport.MarkerStatus);
@@ -839,8 +819,6 @@ namespace ADDIN.Commands
                 if (review != null) review.Name = ReviewMarkerFeaturePrefix + "-001";
                 nativeRedSketchName = red == null ? null : SafeFeatureName(red);
                 nativeOverviewSketchName = review == null ? null : SafeFeatureName(review);
-                nativeDetailSketchName = null;
-                reviewDrawnPointId = null;
                 nativeSketchReport = lastReport;
                 if (keep.Length > 0) reportModel.GraphicsRedraw2();
                 lastReport.MarkerStatus = "Sketch 3D: " + redMarks.Length + " dấu NG đỏ, "
@@ -931,15 +909,7 @@ namespace ADDIN.Commands
                 bool selected = false;
                 if (HasNativeSketchReport)
                 {
-                    Feature overview = GetActiveMarkerSketch(nativeOverviewSketchName);
-                    if (visible && reviewDrawnPointId.HasValue && overview != null)
-                    {
-                        SelectMarker(overview, false);
-                        model.BlankSketch();
-                        model.ClearSelection2(true);
-                        overview = null;
-                    }
-                    foreach (Feature feature in new[] { GetActiveMarkerSketch(nativeRedSketchName), overview, GetActiveMarkerSketch(nativeDetailSketchName) })
+                    foreach (Feature feature in new[] { GetActiveMarkerSketch(nativeRedSketchName), GetActiveMarkerSketch(nativeOverviewSketchName) })
                     {
                         if (feature == null) continue;
                         SelectMarker(feature, selected);
@@ -955,11 +925,9 @@ namespace ADDIN.Commands
                         selected = true;
                     }
                 }
-                if (!selected)
-                {
-                    reportState = CaptureModelState(model);
-                    return;
-                }
+                if (!selected) return;
+
+                int stampBeforeVisibilityChange = model.GetUpdateStamp();
                 if (visible)
                 {
                     model.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swViewDisplayHideAllTypes, false);
@@ -968,7 +936,9 @@ namespace ADDIN.Commands
                 }
                 else model.BlankSketch();
                 model.GraphicsRedraw2();
-                reportState = CaptureModelState(model);
+                // Reuse the geometry snapshot while the document stamp is the same.
+                if (model.GetUpdateStamp() != stampBeforeVisibilityChange)
+                    reportState = CaptureModelState(model);
             }
             finally
             {

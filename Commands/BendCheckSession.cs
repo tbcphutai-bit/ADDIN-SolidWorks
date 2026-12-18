@@ -225,11 +225,8 @@ namespace ADDIN.Commands
     {
         internal static List<BendRow> CaptureForCheck(ISldWorks app, ModelDoc2 part, string config, Func<bool> current)
         {
-            double thickness; string table;
-            var features = CollectActiveBends(part, out table, out thickness);
-            if (features.Count == 0) return new List<BendRow>();
-            var tags = new VCutFeatureTagStore(app, part); string material = ReadMaterial(part, config);
-            var rows = features.Select(f => CreateRow(f, table, thickness, tags, material)).ToList();
+            var rows = ReadBendRows(app, part, config, out _, out _);
+            if (rows.Count == 0) return rows;
             var timer = Stopwatch.StartNew();
             foreach (var row in rows)
                 try { var id = part.Extension.GetPersistReference3(row.Feature) as byte[]; row.PersistentId = id == null ? "" : Convert.ToBase64String(id); } catch { }

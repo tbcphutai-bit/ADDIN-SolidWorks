@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -2893,95 +2893,15 @@ namespace ADDIN.Commands.AutoFrameJoint
         }
         internal static AfjJointSolution Solve(ISldWorks sw, ModelDoc2 assembly, Component2 ca, Component2 cb, int equalLengthCoverChoice=0)
         {
-            ModelDoc2 pa, pb;
-            MathTransform ta, tb;
-            var timing=new AfjStageTiming("solve_input");
-            timing.Mark("native_body_A_BEGIN");
-            Body2 a=NativeBody(ca, out pa, out ta);
-            timing.Mark("native_body_A_END");
-            timing.Mark("native_body_B_BEGIN");
-            Body2 b=NativeBody(cb, out pb, out tb);
-            timing.Mark("native_body_B_END");
-
-            // Acute (<90 deg) and obtuse (>90 deg) joints route directly to the principled
-            // Layer-by-Layer Solver (Winner straight 90-deg walls + Web miter + Loser 0.10mm fit).
-            if(AutoFrameJointLayerSolver.ShouldRouteDirectly(pa, pb, a, b, ta, tb))
-            {
-                timing.Mark("LayerSolver_non_orthogonal_BEGIN");
-                var layerNonOrtho=AutoFrameJointLayerSolver.Solve(sw, assembly, ca, cb, equalLengthCoverChoice);
-                timing.Mark("LayerSolver_non_orthogonal_END");
-                return layerNonOrtho;
-            }
-
+            var timing = new AfjStageTiming("solve_input");
+            timing.Mark("LayerSolver_BEGIN");
             try
             {
-                timing.Mark("profile_A_BEGIN");
-                AfjProfile pfa=AfjProfileAnalyzer.Analyze(pa, a);
-                timing.Mark("profile_A_END");
-                timing.Mark("profile_B_BEGIN");
-                AfjProfile pfb=AfjProfileAnalyzer.Analyze(pb, b);
-                timing.Mark("profile_B_END");
-                timing.Mark("assembly_orientation_BEGIN");
-                AfjMeasuredOrientationContext orientation;
-                try{orientation=AfjMeasuredAssemblyOrientation.Resolve(sw,assembly,ca,cb,pfa,pfb,a,b,ta,tb);}
-                catch(InvalidOperationException error)
-                {
-                    if(error.Message.StartsWith("UNVERIFIED_RULE",StringComparison.Ordinal))
-                        throw new InvalidOperationException("UNVERIFIED_ORIENTATION_RESOLUTION: "+error.Message,error);
-                    throw;
-                }
-                timing.Mark("assembly_orientation_END");
-                if(orientation!=null&&!orientation.SourceStillCurrent())
-                    throw new InvalidOperationException("UNVERIFIED_ORIENTATION: frozen remote source changed before planning");
-                timing.Mark("SolveBodies_BEGIN");
-                try
-                {
-                    var result=SolveBodies(sw, assembly, a, b, pfa, pfb, pa, pb, ta, tb, orientation, equalLengthCoverChoice);
-                    if (result.Plan.RuleId == AfjMeasuredContactRules.RuleId &&
-                        result.Plan.A.Operations.Concat(result.Plan.B.Operations)
-                            .SelectMany(operation => operation.Tools)
-                            .Any(tool => tool.SheetSlice != null && tool.SheetSlice.MeasuredUnequalWidthButtClosure))
-                    {
-                        try
-                        {
-                            // The miter and its closing slice both need stable seam references
-                            // when the two members slide relative to each other.
-                            var layered = AutoFrameJointLayerSolver.Solve(sw, assembly, ca, cb, equalLengthCoverChoice);
-                            if (layered.CoverA == result.CoverA)
-                            {
-                                Trace.WriteLine("[AFJ-LAYER] ORTHOGONAL_UNEQUAL_WIDTH_SEAM_LINKS");
-                                result = layered;
-                            }
-                        }
-                        catch (InvalidOperationException error) when (error.Message.StartsWith("UNVERIFIED_RULE", StringComparison.Ordinal))
-                        {
-                            Trace.WriteLine("[AFJ-LAYER] Unequal-width seam links unavailable: " + error.Message);
-                        }
-                    }
-                    timing.Mark("SolveBodies_END");
-                    return result;
-                }
-                catch(InvalidOperationException error)
-                {
-                    // An A/B-only failed-state cache cannot qualify a refusal that
-                    // depends on remote Assembly geometry not captured in that cache.
-                    if(orientation!=null&&error.Message.StartsWith("UNVERIFIED_RULE",StringComparison.Ordinal))
-                        throw new InvalidOperationException("UNVERIFIED_ORIENTATION_DEPENDENT_RULE: "+error.Message,error);
-                    throw;
-                }
+                return AutoFrameJointLayerSolver.Solve(sw, assembly, ca, cb, equalLengthCoverChoice);
             }
-            catch(InvalidOperationException r77Error)
+            finally
             {
-                // Preserve equal-length user choice prompt verbatim without re-running.
-                if(r77Error.Message.IndexOf("equal-length Frames require",StringComparison.Ordinal)>=0)
-                    throw;
-                if(r77Error.Message.StartsWith("UNVERIFIED_RULE",StringComparison.Ordinal)||
-                   r77Error.Message.StartsWith("UNVERIFIED_ORIENTATION",StringComparison.Ordinal))
-                {
-                    Trace.WriteLine("[AFJ-LAYER] R77 orthogonal gate declined ("+r77Error.Message+"); delegating to AutoFrameJointLayerSolver");
-                    return AutoFrameJointLayerSolver.Solve(sw, assembly, ca, cb, equalLengthCoverChoice);
-                }
-                throw;
+                timing.Mark("LayerSolver_END");
             }
         }
         internal static bool ResolveCoverPolicy(double actualLengthA,double actualLengthB,int equalLengthChoice,out bool equalActualLengths)

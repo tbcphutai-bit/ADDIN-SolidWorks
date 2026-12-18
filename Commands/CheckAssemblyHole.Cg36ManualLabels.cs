@@ -253,7 +253,7 @@ namespace ADDIN.Commands
                 foreach (var row in pending.Take(Cg36MaxLogRows))
                 {
                     double[] mid = Cg33CandidateMiddle(row);
-                    Debug.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                    WriteDetail(string.Format(CultureInfo.InvariantCulture,
                         "[CG36][PENDING] Source={0} Target={1} MidMm=({2:F3},{3:F3},{4:F3}) Intent=UNVERIFIED Action=HUMAN_DESIGN_REVIEW_REQUIRED",
                         row.SourceOccurrence, row.TargetOccurrence,
                         mid[0] * 1000.0, mid[1] * 1000.0, mid[2] * 1000.0));

@@ -73,11 +73,10 @@ namespace ADDIN.Commands
 
         private MissingHoleSnapshot BuildIntentSnapshot(ModelDoc2 model, List<HoleAxis> holes, List<HoleAxis> probes,
             List<HoleStackResult> stacks, List<PatternIssue> patterns, CheckHoleCg2Report relations,
-            Dictionary<int, PatternIssue> hints)
+            Dictionary<int, PatternIssue> hints, Dictionary<string, List<PatternAnchorPair>> matchedPairs)
         {
             Stopwatch timer = Stopwatch.StartNew();
             var evidence = new List<MissingHoleEvidence>();
-            var matchedPairs = BuildPatternAnchorPairs(stacks.Where(s => !s.IsNg && s.Stack != null && s.Stack.Holes.Count >= 2).ToList());
             int supportedRows = 0;
             var scope = new IntentScopeReader(this, model, intentAssemblyVersionTrusted);
             foreach (var row in relations.ExpectedHoleCandidates)
@@ -94,30 +93,71 @@ namespace ADDIN.Commands
                 bool supported = slab && IntentMatchesOverlap(row, probe, matchedPairs);
                 if (supported) supportedRows++;
                 if (gap.HasValue)
-                    Debug.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                    WriteDetail(string.Format(CultureInfo.InvariantCulture,
                         "[CH_INTENT_ROW] id={0} supported={1} gapMm={2:F3} source={3} target={4}",
                         row.Id, supported, gap.Value * 1000, row.SourceOccurrence, row.TargetOccurrence));
                 double[] center = slab ? Scale(Add(row.Cg23EntryWorldM, row.Cg23ExitWorldM), 0.5) : hint?.ExpectedCenter ?? probe?.Center;
                 string existingReference;
                 MissingHoleExisting existing = MatchIntentToExistingNg(row, observed, stacks, patterns, out existingReference);
-                // Keep the existing qualification for stored Missing Hole rules.
-                bool verified = gap.HasValue && gap.Value <= AdjacentFaceGapM + PositionToleranceM
-                    && IntentBlockedGeometry(row, observed, probe, hint);
+                bool solidLayer = gap.HasValue && gap.Value <= AdjacentFaceGapM + PositionToleranceM
+                    && IntentHasSolidMatingLayer(row, observed, probe);
+                // Stored decisions still require the same solid and topology evidence.
+                bool verified = solidLayer && row.Cg24State == "NO_NEAR_LOOP_DETECTED_NOT_PROOF_OF_MISSING"
+                    && (hint == null || IsPoint(hint.ExpectedCenter) &&
+                        Math.Min(Distance(hint.ExpectedCenter, row.Cg23EntryWorldM),
+                            Distance(hint.ExpectedCenter, row.Cg23ExitWorldM)) <= PositionToleranceM);
+                var matingPath = verified && existing == MissingHoleExisting.None && ObstructionIsOnMatedFace(row)
+                    ? row.MatingPath : null;
+                string contactGroup = verified && !supported && hint == null && matingPath == null
+                    && existing == MissingHoleExisting.None && gap <= SameHolePositionToleranceM
+                    ? ContactArrayGroup(row, probe, holes, matchedPairs) : null;
+                bool adjacentOpening = solidLayer && hint == null &&
+                    (row.Cg24State == "NEAR_CIRCULAR_INNER_LOOP_REVIEW"
+                        || row.Cg24State == "NEAR_COMPLEX_INNER_LOOP_REVIEW"
+                        || row.Cg24State == "NEAR_MIXED_INNER_LOOPS_REVIEW");
+                if (RecordReviewTrace) TraceReviewCandidate(row, probe, holes, center, gap, supported, solidLayer, adjacentOpening, existing, matchedPairs);
+                if (adjacentOpening)
+                {
+                    if (bossRings.Contains(row.Id)) MeasureLocalInterference(row, probe);
+                    if (localInterferenceById.TryGetValue(row.Id, out double localVolume) && localVolume > 1e-6)
+                        center = probe.Center;
+                    bool linked = FindRelatedLayer(row, probe, holes, patterns, out bool covered, out double? offset);
+                    adjacentReviewPoints.Add(new AdjacentReviewPoint { Candidate = row, Source = probe, Supported = supported || linked,
+                        Covered = covered || existing == MissingHoleExisting.Covered, OffsetMm = offset });
+                    if (covered)
+                    {
+                        existing = MissingHoleExisting.Covered;
+                        if (string.IsNullOrWhiteSpace(existingReference)) existingReference = "NG hàng lỗ trên cùng lớp";
+                    }
+                }
                 MissingHoleGeometry geometry = verified ? MissingHoleGeometry.VerifiedBlocked
                     : gap.HasValue || (hint != null && IsPoint(hint.ExpectedCenter)) ? MissingHoleGeometry.Ambiguous : MissingHoleGeometry.Unverified;
-                string reference = row.IntentHint ?? "Trục lỗ nguồn → BREP Part đích";
+                string reference = row.MaterialEvidence == "BREP_LOCAL_CORE_AT_OUTER_EDGE"
+                    ? "Mặt cắt xác nhận có vật liệu tại tâm, sát biên ngoài. Chưa xác định yêu cầu xuyên lớp."
+                    : matingPath != null
+                    ? "Hàng lỗ đã khớp " + matingPath.Upstream + " → " + row.SourceOccurrence + ", vật liệu cản tại mặt lắp kế tiếp"
+                    : contactGroup != null ? "Cụm lỗ cùng đường kính trên hai tấm tiếp xúc, đã ghép theo nhiều hướng"
+                    : row.IntentHint ?? "Trục lỗ nguồn → BREP Part đích";
                 string coverage = string.Join(" / ", new[] { row.MaterialEvidence, row.Cg22GeometryStatus, row.Cg22ProbeStatus,
                     row.Cg23State, row.Cg24State, "AdjacentSlab=" + row.IntentUniqueAdjacentSlab,
                     "SameSlabProbes=" + row.IntentSameSlabProbes.ToString(CultureInfo.InvariantCulture),
-                    "MatchedRowOverlap=" + supported }.Where(x => !string.IsNullOrEmpty(x)));
+                    "MatchedRowOverlap=" + supported, matingPath == null ? null : "MatingPathStations=" + matingPath.StationCount,
+                    contactGroup == null ? null : "MatchedContactArray=True"
+                    }.Where(x => !string.IsNullOrEmpty(x)));
                 double[] targetLocal = null;
                 MissingHoleScope key = verified && existing == MissingHoleExisting.None
                     ? scope.ForPosition(row, observed, probe, center, out targetLocal) : null;
                 evidence.Add(new MissingHoleEvidence(row.Id, row.SourceOccurrence, row.TargetOccurrence,
                     probe == null ? 0 : probe.RadiusM * 2000.0, center, targetLocal, row.Cg23EntryWorldM, row.Cg23ExitWorldM,
                     probe?.Direction, geometry, row.Cg31ReviewPriority, coverage, reference, existing, existingReference, key,
-                    supported ? null : "Chưa có hai cặp lỗ đã khớp bao quanh vị trí trên đúng hai mặt có khe tương ứng."));
+                    IntentReviewRejection(row, supported || matingPath != null || contactGroup != null || adjacentOpening, solidLayer))
+                { MatingPathGroupKey = matingPath?.GroupKey, ContactGroupKey = contactGroup, AdjacentOpeningDetected = adjacentOpening });
             }
+            ResolveAdjacentReviews(evidence, scope);
+            // A memory must address exactly one measured point, even for nested occurrences.
+            foreach (var duplicates in evidence.Where(e => e.ReviewScope != null)
+                .GroupBy(e => e.ReviewScope.Key).Where(g => g.Count() > 1))
+                foreach (var item in duplicates) item.ReviewScope = null;
             MissingHoleRuleBook book = null;
             string error = null;
             if (evidence.Any(x => x.Scope != null))
@@ -125,17 +165,36 @@ namespace ADDIN.Commands
                 try { book = intentStore.Read(scope.AssemblyKey); }
                 catch (Exception ex) { error = ex.Message; }
             }
-            // The policy keeps unresolved candidates for diagnosis and requires row support for review.
+            // Keep diagnostic candidates separate from verified obstructions and supported rows.
             var snapshot = MissingHolePolicy.Evaluate(evidence.OrderBy(e => e.ReviewPriority == 1 ? 0 : e.ReviewPriority == 2 ? 1 : 2)
                 .ThenBy(e => e.Source, StringComparer.OrdinalIgnoreCase).ThenBy(e => e.Target, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(e => e.Id), book, error, relations.CandidateCount - relations.ExpectedHoleCandidates.Count, DateTime.UtcNow);
+            snapshot = ApplyReviewMemory(snapshot);
             UpdateRuleNotice(snapshot, scope.AssemblyKey);
             Debug.WriteLine("[CH_INTENT_ROW] supported=" + supportedRows + " candidates=" + evidence.Count);
             WriteIntentSummary(snapshot, timer.ElapsedMilliseconds);
             return snapshot;
         }
 
-        private static bool IntentBlockedGeometry(CheckHoleCg2ExpectedHoleRow row, HoleAxis actual, HoleAxis probe, PatternIssue hint)
+        private static string IntentReviewRejection(CheckHoleCg2ExpectedHoleRow row, bool supported, bool solidLayer)
+        {
+            if (!supported) return "Chưa có hai cặp lỗ đã khớp bao quanh vị trí trên đúng hai mặt có khe tương ứng.";
+            if (!solidLayer) return "Chưa xác nhận được vật liệu chặn trục và các điểm xung quanh trên cùng lớp lắp.";
+            switch (row.Cg24State)
+            {
+                case "NO_NEAR_LOOP_DETECTED_NOT_PROOF_OF_MISSING":
+                case "NEAR_CIRCULAR_INNER_LOOP_REVIEW":
+                case "NEAR_COMPLEX_INNER_LOOP_REVIEW":
+                case "NEAR_MIXED_INNER_LOOPS_REVIEW":
+                    return null;
+                case "NEAR_OUTER_EDGE_ONLY_REVIEW":
+                    return "Dấu hiệu tại vùng đối ứng chỉ nằm ở biên ngoài chi tiết.";
+                default:
+                    return "Chưa xác minh được biên lỗ hoặc rãnh trên lớp đối ứng.";
+            }
+        }
+
+        private static bool IntentHasSolidMatingLayer(CheckHoleCg2ExpectedHoleRow row, HoleAxis actual, HoleAxis probe)
         {
             if (actual == null || probe == null || actual.Source != HoleSource.AnalyticCylinder || actual.IsSlot || actual.IsSlotEnd
                 || !IsPoint(actual.Center) || !IsDirection(probe.Direction) || !MissingHolePoint.Finite(probe.RadiusM)
@@ -144,10 +203,7 @@ namespace ADDIN.Commands
                 || row.Cg22GeometryStatus != "VALID_ENTRY_EXIT_DIAGNOSTIC_ONLY" || row.Cg22ProbeSolidCount != 4
                 || row.Cg22ProbeUnknownCount != 0 || row.Cg22ProbeVoidCount != 0
                 || !row.Cg22IncidenceDeg.HasValue || row.Cg22IncidenceDeg.Value > SearchAngleToleranceDeg
-                || row.Cg23State != "SOLID_NO_DETECTED_LOCAL_TARGET_AXIS"
-                || row.Cg24State != "NO_NEAR_LOOP_DETECTED_NOT_PROOF_OF_MISSING") return false;
-            if (hint != null && (!IsPoint(hint.ExpectedCenter) ||
-                Math.Min(Distance(hint.ExpectedCenter, row.Cg23EntryWorldM), Distance(hint.ExpectedCenter, row.Cg23ExitWorldM)) > PositionToleranceM)) return false;
+                || row.Cg23State != "SOLID_NO_DETECTED_LOCAL_TARGET_AXIS") return false;
             return true;
         }
 
@@ -231,7 +287,8 @@ namespace ADDIN.Commands
             for (int i = 0; i < patterns.Count; i++)
             {
                 var pattern = patterns[i];
-                if (!pattern.IsMissingHole && IntentSameNgPair(row, source, pattern.ExpectedHole, pattern.ActualHole))
+                if (!pattern.IsMissingHole && (IntentSameNgPair(row, source, pattern.ExpectedHole, pattern.ActualHole)
+                    || IsUnverifiedRepeatedRowCounterpart(row, source, pattern)))
                 { link = "Pattern NG #" + (i + 1).ToString(CultureInfo.InvariantCulture); return MissingHoleExisting.Covered; }
             }
             for (int i = 0; i < stacks.Count; i++)
@@ -268,12 +325,18 @@ namespace ADDIN.Commands
                 + ", review=" + snapshot.Review + ", unverified=" + snapshot.Unverified + ", notEnumerated=" + snapshot.NotEnumerated
                 + ", missingNG=" + snapshot.Confirmed + ", oneSidedOK=" + snapshot.OneSided + ", existingNG=" + snapshot.Existing
                 + ", ruleRevision=" + snapshot.RuleBookRevision + ", elapsedMs=" + milliseconds);
+            foreach (var result in snapshot.Rows.Where(row => row.Verdict == MissingHoleVerdict.REVIEW_REQUIRED))
+            {
+                var evidence = result.Evidence;
+                Debug.WriteLine("[CHECK HOLE REVIEW] source=" + evidence.Source + " target=" + evidence.Target
+                    + " positionMm=" + evidence.Position.Mm + " code=" + result.ReasonCode);
+            }
         }
 
         private void UpdateRuleNotice(MissingHoleSnapshot snapshot, string key)
         {
             string reason = "NoRule", notice = null;
-            int matched = snapshot.Confirmed + snapshot.OneSided;
+            int matched = snapshot.Confirmed + snapshot.OneSided + snapshot.Accepted;
             if (intentRecoveryIdentity)
             {
                 reason = "RecoveryIdentityUnverified";
@@ -306,10 +369,79 @@ namespace ADDIN.Commands
                 + " revision=" + snapshot.RuleBookRevision);
         }
 
+        private MissingHoleSnapshot ApplyReviewMemory(MissingHoleSnapshot original, MissingHoleRuleBook book = null)
+        {
+            var first = original.Rows.FirstOrDefault(r => r.Verdict == MissingHoleVerdict.REVIEW_REQUIRED
+                && r.Evidence.ReviewScope != null);
+            if (first == null) return original;
+            string assemblyKey = first.Evidence.ReviewScope.AssemblyKey;
+            try
+            {
+                book = book ?? intentStore.Read(assemblyKey);
+                if (book.AssemblyKey != assemblyKey) return original;
+                var byKey = book.Rules.ToLookup(rule => rule.Key, StringComparer.Ordinal);
+                var now = DateTime.UtcNow;
+                var rows = new List<MissingHoleResult>(original.Rows.Count);
+                foreach (var row in original.Rows)
+                {
+                    var scope = row.Evidence.ReviewScope;
+                    var value = row;
+                    if (row.Verdict == MissingHoleVerdict.REVIEW_REQUIRED && scope != null
+                        && scope.AssemblyKey == assemblyKey && byKey[scope.Key].Count() == 1)
+                    {
+                        var rule = byKey[scope.Key].First();
+                        if (rule.Active && rule.Decision == MissingHoleDecision.AcceptReview
+                            && rule.Fingerprint == scope.Fingerprint
+                            && MissingHoleRuleBook.TryDates(rule, out DateTime start, out DateTime end)
+                            && start <= now && now < end)
+                            value = new MissingHoleResult(row.Evidence, MissingHoleVerdict.REVIEW_ACCEPTED,
+                                "REVIEW_ACCEPTED", "Đã xác nhận hợp lệ. " + row.Reason, rule);
+                    }
+                    rows.Add(value);
+                }
+                return new MissingHoleSnapshot(original, rows, book.Revision);
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("[CH_REVIEW] Cannot read approved positions: " + ex.Message);
+                return original;
+            }
+        }
+
+        private string ChangeReviewMemory(CheckHoleReportRow row)
+        {
+            if (running || closeRequested) return "Đợi kiểm tra xong trước khi xác nhận.";
+            try
+            {
+                ValidateReportState();
+                var snapshot = lastReport.MissingIntent;
+                var current = row?.MissingIntent;
+                var scope = current?.Evidence.ReviewScope;
+                if (scope == null || snapshot?.BeforeReviewMemory == null || !lastReport.Rows.Contains(row)
+                    || !snapshot.Rows.Contains(current) || !row.CanChangeReviewMemory)
+                    return "Vị trí chưa đủ dữ liệu để ghi nhớ. Hãy kiểm tra lại.";
+                bool undo = current.Verdict == MissingHoleVerdict.REVIEW_ACCEPTED;
+                var book = intentStore.Apply(scope.AssemblyKey, snapshot.ReviewRevision, new[] { scope },
+                    undo ? MissingHoleDecision.Revoke : MissingHoleDecision.AcceptReview,
+                    "Check Hole", undo ? "Bỏ xác nhận tại vị trí này" : "Đã kiểm tra và chấp nhận vị trí này",
+                    System.Environment.UserName, DateTime.UtcNow);
+                var updated = ApplyReviewMemory(snapshot.BeforeReviewMemory, book);
+                lastReport.SetMissingIntent(updated);
+                previewFocus = null;
+                HideReviewMarker();
+                PrepareReviewRegions(preserveViewed: true);
+                resultsForm.SetReport(lastReport);
+                PublishResultText(lastReport.Summary);
+                return undo ? "Đã đưa vị trí trở lại Cần xem." : "Đã ghi nhớ. Chọn Đã duyệt để bỏ ghi nhớ.";
+            }
+            catch (Exception ex) { return "Hãy kiểm tra lại vị trí. " + ex.Message; }
+        }
+
         private string ApplyIntentDecisions(IList<int> ids, MissingHoleDecision decision, string reference, string reason)
         {
             try
             {
+                if (decision == MissingHoleDecision.AcceptReview) return "Chọn đúng dòng Cần xem để ghi nhớ.";
                 if (running) return "Đợi kiểm tra xong trước khi duyệt quy tắc.";
                 ValidateReportState();
                 var snapshot = lastReport.MissingIntent;
@@ -319,7 +451,7 @@ namespace ADDIN.Commands
                 DateTime now = DateTime.UtcNow;
                 var book = intentStore.Apply(selected[0].Scope.AssemblyKey, snapshot.RuleBookRevision, selected.Select(e => e.Scope), decision,
                     (reference ?? "").Trim(), (reason ?? "").Trim(), System.Environment.UserName, now);
-                lastReport.SetMissingIntent(MissingHolePolicy.Evaluate(snapshot.Rows.Select(r => r.Evidence), book, null, snapshot.NotEnumerated, now));
+                lastReport.SetMissingIntent(ApplyReviewMemory(MissingHolePolicy.Evaluate(snapshot.Rows.Select(r => r.Evidence), book, null, snapshot.NotEnumerated, now)));
                 UpdateRuleNotice(lastReport.MissingIntent, selected[0].Scope.AssemblyKey);
                 previewFocus = null;
                 PrepareReviewRegions(preserveViewed: true);

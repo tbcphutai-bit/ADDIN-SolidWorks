@@ -10,6 +10,7 @@ namespace ADDIN.Commands.Kadai
     internal sealed partial class KadaiNativePrototype
     {
         private const string PanelSurfaceKey = "Panel";
+        private const string RearSurfacePrefix = "RearSkin-";
         private const int IntersectionCurveCommand = 306; // swCommands_IntersectionCurve
         private const double DepthClearanceMeters = .0001;
         private const double SketchTolerance = .0000001;
@@ -328,7 +329,28 @@ namespace ADDIN.Commands.Kadai
             Require(active != null && app.IsSame(active, part) == 1, "Không mở được Part để tạo sketch: " + activationError);
             foreach (string key in surfaces.Keys.Where(key => key == PanelSurfaceKey ||
                 key.StartsWith(PanelSurfaceKey + "-", StringComparison.Ordinal)).ToArray())
+            {
                 surfaces[key] = FillReferenceHoles(part, surfaces[key]);
+                if (profile.UseBothSkins)
+                {
+                    // Bring the intersection at Z=-t to the front sketch without
+                    // offsetting along the panel's varying surface normal.
+                    var face = Items(surfaces[key].GetFaces()).OfType<Face2>().Single();
+                    var sheet = (Body2)face.GetBody();
+                    var data = ((SelectionMgr)part.SelectionManager).CreateSelectData();
+                    data.Mark = 1;
+                    part.ClearSelection2(true);
+                    Require(sheet.Select2(false, data), "Không chọn được mặt tham chiếu phía sau.");
+                    var moved = part.FeatureManager.InsertMoveCopyBody2(0, 0, profile.ThicknessMeters,
+                        0, 0, 0, 0, 0, 0, 0, true, 1);
+                    part.ClearSelection2(true);
+                    Require(moved != null && moved.GetErrorCode2(out bool warning) == 0 && !warning &&
+                        Items(moved.GetFaces()).OfType<Face2>().Count() == 1,
+                        "Không tạo được mặt tham chiếu phía sau của " + profile.RibId + ".");
+                    moved.Name = "Kadai_RearSkin_" + profile.RibId + "_" + key;
+                    surfaces.Add(RearSurfacePrefix + key, moved);
+                }
+            }
             return surfaces;
         }
 
@@ -413,7 +435,7 @@ namespace ADDIN.Commands.Kadai
         }
 
         private double[][] CutPanelSection(ModelDoc2 doc, Feature plane, KadaiProfile3D profile,
-            Feature[] surfaces, double width, double stockHeight)
+            Feature[] surfaces, Feature[] rearSurfaces, double width, double stockHeight)
         {
             doc.ClearSelection2(true);
             Require(plane.Select2(false, 0), "Không chọn được mặt phẳng giao tuyến " + profile.RibId + ".");
@@ -423,9 +445,26 @@ namespace ADDIN.Commands.Kadai
             double[][] ends;
             try
             {
-                var segments = Intersections(doc, sketch, surfaces);
+                var front = Intersections(doc, sketch, surfaces);
+                var segments = rearSurfaces.Length == 0 ? front :
+                    front.Concat(Intersections(doc, sketch, rearSurfaces)).ToArray();
                 var samples = segments.Select(segment => SampleIntersection(segment, sketch)).ToArray();
-                var pieces = KadaiPanelContact.Join(samples, 0, 1, 1);
+                // A radial plane can also intersect the far side of the same spiral.
+                // Resolve only curves crossing this blank, matching the preview window.
+                List<(int Curve, double[][] Points)> Chain(int offset, int count)
+                {
+                    var active = Enumerable.Range(offset, count).Where(i => !profile.FollowsGuide ||
+                        (samples[i].Min(p => p[0]) <= width + KadaiPreviewBackend.SectionJoinTolerance &&
+                         samples[i].Max(p => p[0]) >= -KadaiPreviewBackend.SectionJoinTolerance)).ToArray();
+                    return KadaiPanelContact.Join(active.Select(i => samples[i]).ToArray(), 0, 1, 1)
+                        .Select(piece => (Curve: active[piece.Curve], piece.Points)).ToList();
+                }
+                var pieces = Chain(0, front.Length);
+                if (rearSurfaces.Length > 0)
+                {
+                    pieces = KadaiPanelContact.SwitchSkins(pieces, Chain(front.Length, segments.Length - front.Length), 0, 1, 1);
+                    Require(pieces != null, "Giao tuyến hai phía khác Preview trên " + profile.RibId + ".");
+                }
                 Require(pieces.Count > 0, "Không có giao tuyến panel trên " + profile.RibId + ".");
                 var used = new HashSet<int>(pieces.Select(piece => piece.Curve));
                 for (int i = 0; i < segments.Length; i++)
@@ -452,6 +491,9 @@ namespace ADDIN.Commands.Kadai
                     var rightStart = Location(originalEnds[i][0]);
                     var joint = DistanceXY(leftEnd, finishes[i - 1]) <= SketchTolerance ? leftEnd :
                         DistanceXY(rightStart, starts[i]) <= SketchTolerance ? rightStart : finishes[i - 1];
+                    if (profile.UseBothSkins && (pieces[i-1].Curve < front.Length) != (pieces[i].Curve < front.Length))
+                        joint = GuideSwitchPoint(segments[pieces[i-1].Curve], segments[pieces[i].Curve],
+                            joint, surfaces, profile.ThicknessMeters);
                     finishes[i - 1] = starts[i] = joint;
                     joinFinish[i - 1] = joinStart[i] = true;
                 }
@@ -468,7 +510,8 @@ namespace ADDIN.Commands.Kadai
                         // Keep the native intersection as construction. A trimmed copy contributes
                         // only its retained interval to the contour, without any dangling tails.
                         segment.ConstructionGeometry = true;
-                        (segment, points) = TrimmedIntersection(doc, segment, starts[i], finishes[i], joinStart[i], joinFinish[i]);
+                        (segment, points) = TrimmedIntersection(doc, segment, starts[i], finishes[i], joinStart[i], joinFinish[i],
+                            profile.UseBothSkins);
                     }
                     extent.Add((points[0], points[1]));
                     contact.AddRange(SampleIntersection(segment, sketch).Where(point => point[1] > SketchTolerance));
@@ -538,6 +581,43 @@ namespace ADDIN.Commands.Kadai
             return ends;
         }
 
+        private double[] GuideSwitchPoint(SketchSegment left, SketchSegment right, double[] approximate,
+            Feature[] surfaces, double thickness)
+        {
+            // The sampled crossing only identifies the branch. Find the actual intersection
+            // before trimming either native spline, including nearly tangent crossings.
+            double[][] Ends(SketchSegment segment) => CurveEndpoints(segment)
+                .Select(endpoint => new[] { endpoint.X, endpoint.Y, 0d }).ToArray();
+            var a = Ends(left);
+            var b = Ends(right);
+            var first = (Curve)left.GetCurve();
+            var second = (Curve)right.GetCurve();
+            var hits = first.IntersectCurve(second, a[0], a[1], b[0], b[1]) as double[];
+            Require(hits != null && hits.Length >= 4, "Không xác định được điểm chuyển giao tuyến hai phía.");
+            var point = Enumerable.Range(0, hits.Length / 4).Select(i => new[] { hits[4*i], hits[4*i + 1] })
+                .OrderBy(p => DistanceXY(p, approximate)).First();
+
+            // A concave panel can dip between the two skins exactly at this switch.
+            // Probe the original offset face across the web and retain the lowest contact.
+            var modeler = (Modeler)app.GetModeler();
+            double y = point[1];
+            foreach (var feature in surfaces)
+            {
+                var face = Items(feature.GetFaces()).OfType<Face2>().Single();
+                var surface = (Surface)face.GetSurface();
+                for (int j = 0; j <= 8; j++)
+                {
+                    double z = -thickness * j / 8;
+                    var low = new[] { point[0], point[1] - thickness, z };
+                    var high = new[] { point[0], point[1] + thickness, z };
+                    var hit = KadaiPreviewBackend.IntersectTrimmedFace(face, surface, modeler, low, high,
+                        new[] { 0d, 1d, 0d }, 0);
+                    if (hit != null) y = Math.Min(y, hit[1]);
+                }
+            }
+            return new[] { point[0], y - SketchTolerance };
+        }
+
         private static Edge[] FindPanelStockEdges(ModelDoc2 doc, double width, double height)
         {
             var body = Items(((PartDoc)doc).GetBodies2((int)swBodyType_e.swSolidBody, false)).OfType<Body2>().Single();
@@ -585,7 +665,7 @@ namespace ADDIN.Commands.Kadai
         private static double[] Location(SketchPoint point) => new[] { point.X, point.Y };
 
         private static (SketchSegment Segment, SketchPoint[] Ends) TrimmedIntersection(ModelDoc2 doc, SketchSegment segment,
-            double[] start, double[] end, bool snapStart, bool snapEnd)
+            double[] start, double[] end, bool snapStart, bool snapEnd, bool switchingSkins)
         {
             var manager = doc.SketchManager;
             var original = CurveEndpoints(segment);
@@ -616,6 +696,13 @@ namespace ADDIN.Commands.Kadai
                         control[index + 1] = location[1] * weight;
                     }
                     int last = control.Length - dimension;
+                    // Rebuilding a trimmed B-curve can bulge into the panel between its
+                    // endpoints. Bias only interior poles by the existing 1 µm join tolerance.
+                    // The two contact ends and the measured switch remain constrained.
+                    if (switchingSkins)
+                        for (int index = dimension; index < last; index += dimension)
+                            control[index + 1] -= KadaiPreviewBackend.SectionJoinTolerance *
+                                (dimension == 4 ? control[index + 3] : 1d);
                     if (snapStart) Snap(reversed ? last : 0, start);
                     if (snapEnd) Snap(reversed ? 0 : last, end);
                     Require(parameters.SetControlPoints(control), "Không khép được đầu spline giao tuyến.");

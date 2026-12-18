@@ -12,7 +12,7 @@ namespace ADDIN.Commands
     {
         None, WrongBendTable, TableUnreadable, MissingValue, InvalidValue,
         MarkRequired, MarkNotAllowed, InvalidMark, RemainingNotBelowThickness,
-        KindValuesDiffer, VValuesEqual, ExternalMarkChanged
+        KindValuesDiffer, VValuesEqual, ExternalMarkChanged, KFactorUnreadable, WrongKFactor
     }
 
     // Assigns a manufacturing groove kind to each Bend Feature. On save, the
@@ -49,24 +49,19 @@ namespace ADDIN.Commands
             string config = part.ConfigurationManager.ActiveConfiguration.Name;
             string defaultTable;
             double modelThicknessMm;
-            List<Feature> features;
-            try { features = CollectActiveBends(part, out defaultTable, out modelThicknessMm); }
+            try { rows = ReadBendRows(app, part, config, out defaultTable, out modelThicknessMm); }
             catch (Exception ex)
             {
                 message = "Không đọc được Bend Feature: " + ex.Message;
                 return false;
             }
 
-            if (features.Count == 0)
+            if (rows.Count == 0)
             {
                 message = "Part không có Bend Feature được hỗ trợ.";
                 return false;
             }
 
-            VCutFeatureTagStore tags = new VCutFeatureTagStore(app, part);
-            string material = ReadMaterial(part, config);
-            rows = features.Select(feature =>
-                CreateRow(feature, defaultTable, modelThicknessMm, tags, material)).ToList();
             properties = new Dictionary<string, string>();
             foreach (string name in GroovePropertyNames)
                 properties[name] = ReadProperty(part, config, name);
@@ -390,12 +385,8 @@ namespace ADDIN.Commands
             {
                 string defaultTable;
                 double modelThicknessMm;
-                List<Feature> features = CollectActiveBends(loadedPart,
+                var freshRows = ReadBendRows(app, loadedPart, loadedConfiguration,
                     out defaultTable, out modelThicknessMm);
-                var tags = new VCutFeatureTagStore(app, loadedPart);
-                string material = ReadMaterial(loadedPart, loadedConfiguration);
-                var freshRows = features.Select(feature => CreateRow(feature,
-                    defaultTable, modelThicknessMm, tags, material)).ToList();
                 string reason = !string.Equals(defaultTable, loadedDefaultTable,
                     StringComparison.OrdinalIgnoreCase) ? "Bend Table của Sheet Metal đã thay đổi" :
                     Math.Abs(modelThicknessMm - loadedModelThicknessMm) > 0.000001
@@ -434,17 +425,27 @@ namespace ADDIN.Commands
             }
         }
 
-        private static List<Feature> CollectActiveBends(ModelDoc2 part,
+        private sealed class BendSettings
+        {
+            internal readonly Dictionary<int, Feature> Parents = new Dictionary<int, Feature>();
+            internal readonly List<BendAllowanceInfo> Defaults = new List<BendAllowanceInfo>();
+            internal string DefaultTable;
+            internal double ThicknessMm;
+        }
+
+        private static List<BendRow> ReadBendRows(ISldWorks app, ModelDoc2 part, string config,
             out string defaultTable, out double modelThicknessMm)
         {
             var features = new List<Feature>();
-            var defaults = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var settings = new BendSettings();
             var thicknesses = new HashSet<double>();
             for (Feature root = part.FirstFeature() as Feature; root != null;
                 root = root.GetNextFeature() as Feature)
-                Collect(root, features, defaults, thicknesses);
-            defaultTable = defaults.Count == 1 ? defaults.First() : "";
-            modelThicknessMm = thicknesses.Count == 1 ? thicknesses.First() : 0;
+                Collect(root, null, features, settings, thicknesses);
+            var tables = settings.Defaults.Where(a => a != null && a.HasBendTableFile())
+                .Select(a => a.GetBendTableFilePath()).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            defaultTable = settings.DefaultTable = tables.Count == 1 ? tables[0] : "";
+            modelThicknessMm = settings.ThicknessMm = thicknesses.Count == 1 ? thicknesses.First() : 0;
             // A subfeature can also be exposed by the top-level iterator. Its
             // document feature ID remains stable across rename/save/reopen.
             var unique = new Dictionary<int, Feature>();
@@ -454,7 +455,10 @@ namespace ADDIN.Commands
                 if (id <= 0) throw new InvalidOperationException("Bend Feature không có ID ổn định.");
                 if (!unique.ContainsKey(id)) unique.Add(id, feature);
             }
-            return unique.Values.ToList();
+            if (unique.Count == 0) return new List<BendRow>();
+            var tags = new VCutFeatureTagStore(app, part);
+            string material = ReadMaterial(part, config);
+            return unique.Values.Select(f => CreateRow(f, settings, tags, material)).ToList();
         }
 
         // Compare cached values only. This is also used by regression checks;
@@ -479,6 +483,9 @@ namespace ADDIN.Commands
                     EqualText(old.FeatureType, row.FeatureType) &&
                     EqualText(old.Material, row.Material) &&
                     EqualText(old.Table, row.Table) &&
+                    old.ArcAllowance?.Type == row.ArcAllowance?.Type &&
+                    old.ArcAllowance?.HasKFactor == row.ArcAllowance?.HasKFactor &&
+                    Nullable.Equals(old.ArcAllowance?.KFactor, row.ArcAllowance?.KFactor) &&
                     EqualText(old.TableSource, row.TableSource) &&
                     EqualText(old.TableRevision, row.TableRevision) &&
                     EqualText(old.TableError, row.TableError) &&
@@ -507,12 +514,13 @@ namespace ADDIN.Commands
                 Math.Abs(left.Value - right.Value) <= 0.000001;
         }
 
-        private static BendRow SnapshotRow(BendRow row)
+        internal static BendRow SnapshotRow(BendRow row)
         {
             return new BendRow { Feature = row.Feature, FeatureId = row.FeatureId,
                 FeatureName = row.FeatureName, FeatureType = row.FeatureType,
                 Material = row.Material, ModelThicknessMm = row.ModelThicknessMm,
                 BendAngleDeg = row.BendAngleDeg, BendRadiusMm = row.BendRadiusMm,
+                ArcAllowance = row.ArcAllowance,
                 Table = row.Table, TableSource = row.TableSource, TableRevision = row.TableRevision,
                 TableThicknessMm = row.TableThicknessMm, TableValueMm = row.TableValueMm,
                 TableError = row.TableError, WrongBendTable = row.WrongBendTable,
@@ -567,6 +575,15 @@ namespace ADDIN.Commands
             if (!string.IsNullOrEmpty(row.DraftConflict)) return VCutBendIssue.ExternalMarkChanged;
             string kind = row.Kind ?? "";
             if (VCutFeatureTagStore.Normalize(kind) != kind) return VCutBendIssue.InvalidMark;
+            if (row.IsArc)
+            {
+                var allowance = row.ArcAllowance;
+                if (allowance == null || !Enum.IsDefined(typeof(swBendAllowanceTypes_e), allowance.Type) ||
+                    (allowance.IsKFactorSetting() && !allowance.HasKFactor))
+                    return VCutBendIssue.KFactorUnreadable;
+                if (!allowance.HasArcKFactor()) return VCutBendIssue.WrongKFactor;
+                return kind.Length == 0 ? VCutBendIssue.None : VCutBendIssue.MarkNotAllowed;
+            }
             if (row.WrongBendTable) return VCutBendIssue.WrongBendTable;
             // Unknown table data is not an ordinary bend. It must never permit
             // a successful Save that silently clears the previous properties.
@@ -589,13 +606,17 @@ namespace ADDIN.Commands
         {
             switch (issue)
             {
+                case VCutBendIssue.KFactorUnreadable: return "NG — Cung R chưa đọc được K-factor, yêu cầu K = 0.5.";
+                case VCutBendIssue.WrongKFactor: return "NG — Cung R yêu cầu K = 0.5 (hiện tại " + row.ArcSetting + ").";
                 case VCutBendIssue.WrongBendTable: return "NG — " + (row == null ? "Sai Bend Table." : row.TableError);
                 case VCutBendIssue.TableUnreadable: return "NG — " + (row == null ? "Không đọc được Bend Table." : row.TableError);
                 case VCutBendIssue.MissingValue: return "NG — không đọc được bề dày còn lại từ Bend Table 溝.";
                 case VCutBendIssue.InvalidValue: return "NG — bề dày còn lại phải là số hữu hạn lớn hơn 0.";
                 case VCutBendIssue.MarkRequired: return "NG — chưa gán loại bào (Bend Table 溝=" +
                     Format(row.ValueMm.Value) + " mm). Hãy chọn V溝1, V溝2 hoặc C溝 rồi lưu lại.";
-                case VCutBendIssue.MarkNotAllowed: return "NG — Bend Table thường không xác nhận 溝; hãy bỏ Mark cũ.";
+                case VCutBendIssue.MarkNotAllowed: return row.IsArc
+                    ? "NG — Cung R không dùng Mark bào. Hãy bỏ Mark cũ."
+                    : "NG — Bend Table thường không xác nhận 溝; hãy bỏ Mark cũ.";
                 case VCutBendIssue.ExternalMarkChanged: return "NG — " + row.DraftConflict;
                 case VCutBendIssue.InvalidMark: return "NG — loại bào không hợp lệ.";
                 case VCutBendIssue.RemainingNotBelowThickness: return "NG — bề dày còn lại " + Format(row.ValueMm.Value) +
@@ -706,10 +727,11 @@ namespace ADDIN.Commands
                     StringComparison.OrdinalIgnoreCase);
         }
 
-        private static BendRow CreateRow(Feature feature, string defaultTable,
-            double modelThicknessMm,
+        private static BendRow CreateRow(Feature feature, BendSettings settings,
             VCutFeatureTagStore tags, string material)
         {
+            string defaultTable = settings.DefaultTable;
+            double modelThicknessMm = settings.ThicknessMm;
             BendRow row = new BendRow();
             row.Feature = feature;
             row.FeatureId = feature.GetID();
@@ -748,10 +770,18 @@ namespace ADDIN.Commands
                 bool useDefault = one != null ? one.UseDefaultBendAllowance :
                     flange != null ? flange.UseDefaultBendAllowance :
                     sketch.UseDefaultBendAllowance;
-                object allowanceObject = one != null ? one.GetCustomBendAllowance() :
-                    flange != null ? flange.GetCustomBendAllowance() :
-                    sketch.GetCustomBendAllowance();
-                BendAllowanceInfo allowance = BendAllowanceInfo.Capture(allowanceObject);
+                // An inherited arc's local allowance may be stale or unavailable.
+                BendAllowanceInfo allowance = row.IsArc && useDefault ? null : BendAllowanceInfo.Capture(
+                    one != null ? one.GetCustomBendAllowance() :
+                    flange != null ? flange.GetCustomBendAllowance() : sketch.GetCustomBendAllowance());
+                if (row.IsArc)
+                {
+                    bool usesSheet;
+                    row.ArcAllowance = KegakiChecker.ResolveEffectiveAllowance(feature, useDefault,
+                        allowance, settings.Parents, settings.Defaults, out usesSheet);
+                    row.TableSource = usesSheet ? "Sheet Metal" : useDefault ? "Feature cha" : "Bend Feature";
+                    return row;
+                }
                 if (one != null)
                     Debug.WriteLine("[VCUT SETUP] OneBend=" + feature.Name +
                         " bendAllowanceType=" + one.BendAllowanceType +
@@ -813,31 +843,40 @@ namespace ADDIN.Commands
                 if (row.IsGrooveTable)
                     row.ValueMm = tableValue;
             }
-            catch (Exception ex) { row.TableError = "Không đọc được thông số Bend Feature: " + ex.Message; }
+            catch (Exception ex)
+            {
+                if (!row.IsArc) row.TableError = "Không đọc được thông số Bend Feature: " + ex.Message;
+                else Debug.WriteLine("[VCUT SETUP] " + row.FeatureName + " K-factor: " + ex.Message);
+            }
             return row;
         }
 
-        private static void Collect(Feature feature, List<Feature> bends,
-            HashSet<string> defaults, HashSet<double> thicknesses)
+        private static void Collect(Feature feature, Feature parent, List<Feature> bends,
+            BendSettings settings, HashSet<double> thicknesses)
         {
             // A suppressed parent also makes its subfeatures unavailable in this
             // configuration, so do not descend into that branch of the tree.
             if (IsSuppressedInCurrentConfiguration(feature)) return;
 
+            if (parent != null)
+            {
+                int id = KegakiChecker.SafeFeatureId(feature);
+                if (id > 0 && !settings.Parents.ContainsKey(id)) settings.Parents.Add(id, parent);
+            }
             string type = feature.GetTypeName2() ?? "";
             if (string.Equals(type, "SheetMetal", StringComparison.OrdinalIgnoreCase))
             {
+                BendAllowanceInfo info = null;
                 try
                 {
                     ISheetMetalFeatureData data = feature.GetDefinition() as ISheetMetalFeatureData;
                     if (data != null && data.Thickness > 0)
                         thicknesses.Add(Math.Round(data.Thickness * 1000, 3));
-                    BendAllowanceInfo info = data == null ? null :
-                        BendAllowanceInfo.Capture(data.GetCustomBendAllowance());
-                    if (info != null && info.HasBendTableFile())
-                        defaults.Add(info.GetBendTableFilePath());
+                    if (data != null) info = BendAllowanceInfo.Capture(data.GetCustomBendAllowance());
                 }
                 catch { }
+                // An unreadable sheet must not make a different sheet's K appear unique.
+                settings.Defaults.Add(info);
             }
             else if (IsBendType(type) &&
                 (type == "OneBend" || !HasOneBendChild(feature, 0)))
@@ -845,7 +884,7 @@ namespace ADDIN.Commands
 
             for (Feature child = feature.GetFirstSubFeature() as Feature;
                 child != null; child = child.GetNextSubFeature() as Feature)
-                Collect(child, bends, defaults, thicknesses);
+                Collect(child, feature, bends, settings, thicknesses);
         }
 
         private static bool IsSuppressedInCurrentConfiguration(Feature feature)
@@ -937,6 +976,21 @@ namespace ADDIN.Commands
             public double? ModelThicknessMm;
             public double? BendAngleDeg;
             public double? BendRadiusMm;
+            internal BendAllowanceInfo ArcAllowance;
+            internal bool IsArc => BendRadiusMm.HasValue && IsFinite(BendRadiusMm.Value)
+                && KegakiChecker.IsLargeRadius(BendRadiusMm.Value);
+            internal string ArcSetting
+            {
+                get
+                {
+                    if (!IsArc) return "";
+                    if (ArcAllowance == null || !Enum.IsDefined(typeof(swBendAllowanceTypes_e), ArcAllowance.Type))
+                        return "K = ?";
+                    if (!ArcAllowance.IsKFactorSetting()) return ArcAllowance.Summary();
+                    return ArcAllowance.HasKFactor
+                        ? "K = " + ArcAllowance.KFactor.ToString("G", CultureInfo.InvariantCulture) : "K = ?";
+                }
+            }
             public string Table = "";
             public string TableSource = "";
             public string TableRevision = "";

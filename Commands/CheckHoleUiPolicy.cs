@@ -58,12 +58,13 @@ namespace ADDIN.Commands
 
         public static CheckHoleUiVerdict Verdict(CheckHoleReportRow row)
         {
-            if (row.ReviewSlotPair) return CheckHoleUiVerdict.Review;
+            if (row.IsReview) return CheckHoleUiVerdict.Review;
             switch (row.MissingIntent?.Verdict)
             {
                 case MissingHoleVerdict.MISSING_HOLE_NG: return CheckHoleUiVerdict.Ng;
                 case MissingHoleVerdict.REVIEW_REQUIRED: return CheckHoleUiVerdict.Review;
                 case MissingHoleVerdict.ONE_SIDED_OK: return CheckHoleUiVerdict.OneSidedOk;
+                case MissingHoleVerdict.REVIEW_ACCEPTED: return CheckHoleUiVerdict.MatchedOk;
                 case MissingHoleVerdict.EXISTING_NG_HANDLED: return CheckHoleUiVerdict.ExistingNgHandled;
                 case MissingHoleVerdict.UNVERIFIED: return CheckHoleUiVerdict.Unverified;
                 default: return row.CanMark ? CheckHoleUiVerdict.Ng
